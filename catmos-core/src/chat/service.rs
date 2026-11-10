@@ -1966,7 +1966,7 @@ mod tests {
     #[tokio::test]
     async fn chat_service_unified_client_executes_create_send_and_sync() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let did = "did:plc:catmoscliunifiedchat01";
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
         let db_path = tmp.path().join("catmos.db");
         let db = Arc::new(
             Database::open(&db_path, "test-sqlcipher-key-0123456789abcdef")
@@ -1990,8 +1990,12 @@ mod tests {
         );
 
         let unified = Arc::new(
-            crate::CliUnifiedMlsClient::open_for_testing(tmp.path().join("unified"), did, true)
-                .expect("open unified client"),
+            crate::CliUnifiedMlsClient::open_live_for_testing(
+                tmp.path().join("unified"),
+                did,
+                true,
+            )
+            .expect("open live unified client"),
         );
         unified
             .enable_and_enroll(None)
@@ -2032,5 +2036,79 @@ mod tests {
             messages[0].content,
             crate::types::MessageContent::Text(ref t) if t == "hello from unified cli"
         ));
+    }
+
+    #[tokio::test]
+    async fn unified_fetch_preserves_verified_data_when_another_conversation_fails_sync() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let db = Arc::new(
+            Database::open(
+                &tmp.path().join("catmos.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .expect("open db"),
+        );
+        let service = ChatService::new(
+            AuthMethod::OAuth {
+                did: did.to_string(),
+                nest_url: "https://swan.place".to_string(),
+                session_cookie: "mock-session-bearer".to_string(),
+            },
+            None,
+            Arc::new(MlsManager::new(&tmp.path().join("mls"), did).expect("open mls manager")),
+            db,
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        );
+        let unified = Arc::new(
+            crate::CliUnifiedMlsClient::open_live_for_testing(
+                tmp.path().join("unified"),
+                did,
+                true,
+            )
+            .expect("open unified client"),
+        );
+        unified.enable_and_enroll(None).expect("enroll");
+        service.set_unified_client(Arc::clone(&unified)).await;
+
+        let healthy = service
+            .create_conversation("healthy", &[], None)
+            .await
+            .expect("create healthy conversation");
+        service
+            .send_message(&healthy.conversation_id, "verified healthy data")
+            .await
+            .expect("send healthy message");
+        let failed = service
+            .create_conversation("failed", &[], None)
+            .await
+            .expect("create failed conversation");
+        unified.append_unverified_entry(&failed.conversation_id);
+
+        let messages = service
+            .fetch_messages(&healthy.conversation_id, 50)
+            .await
+            .expect("partial sync must still hydrate healthy verified data");
+        assert!(messages.iter().any(|message| {
+            matches!(
+                &message.content,
+                crate::types::MessageContent::Text(text) if text == "verified healthy data"
+            )
+        }));
+
+        let error = unified
+            .sdk()
+            .sync()
+            .expect_err("failed conversation remains visible");
+        match error {
+            catbird_mls::MLSError::SyncIncomplete { failures, .. } => {
+                assert!(failures
+                    .iter()
+                    .any(|failure| failure.conversation_id == failed.conversation_id));
+            }
+            other => panic!("unexpected sync error: {other}"),
+        }
     }
 }

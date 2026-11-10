@@ -159,6 +159,7 @@ impl PlatformKeyStore for CliPlatformKeyStore {
     }
 }
 
+#[cfg(test)]
 type SpaceRecordKey = (String, String, String);
 
 fn origin_key(url_str: &str) -> Option<(String, String, Option<u16>)> {
@@ -182,13 +183,19 @@ fn extract_xrpc_nsid(url_str: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 struct MockDsState {
     spaces: std::collections::BTreeMap<SpaceRecordKey, serde_json::Value>,
     pds_records: std::collections::BTreeMap<(String, String, String), serde_json::Value>,
-    conversations: std::collections::BTreeMap<String, (serde_json::Value, serde_json::Value, i64)>,
+    conversations: std::collections::BTreeMap<String, serde_json::Value>,
+    device_keys: std::collections::BTreeMap<(String, String), Vec<u8>>,
+    entries: std::collections::BTreeMap<String, Vec<serde_json::Value>>,
+    send_counters: std::collections::BTreeMap<(String, String, String, u64, u64), u64>,
+    omit_next_control_receipt: bool,
     receipt_sk: p256::ecdsa::SigningKey,
 }
 
+#[cfg(test)]
 impl MockDsState {
     fn new() -> Self {
         let receipt_sk = p256::ecdsa::SigningKey::from_bytes((&[0x42u8; 32]).into())
@@ -196,6 +203,10 @@ impl MockDsState {
         Self {
             spaces: std::collections::BTreeMap::new(),
             pds_records: std::collections::BTreeMap::new(),
+            device_keys: std::collections::BTreeMap::new(),
+            entries: std::collections::BTreeMap::new(),
+            send_counters: std::collections::BTreeMap::new(),
+            omit_next_control_receipt: false,
             conversations: std::collections::BTreeMap::new(),
             receipt_sk,
         }
@@ -208,10 +219,15 @@ pub struct CliPlatformTransport {
     pds_endpoint: RwLock<String>,
     home_ds_endpoint: RwLock<String>,
     home_ds_did: RwLock<String>,
+    #[cfg(test)]
     offline_spaces_probe_override: Option<bool>,
+    #[cfg(test)]
     mock_space_store: Option<Mutex<MockDsState>>,
+    #[cfg(test)]
+    offline_archive_for_test: bool,
 }
 
+#[cfg(test)]
 fn decode_query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=')?;
@@ -222,6 +238,7 @@ fn decode_query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn percent_decode_str(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -247,6 +264,7 @@ fn percent_decode_str(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(test)]
 fn decode_mock_json_bytes(val: &serde_json::Value) -> Option<Vec<u8>> {
     if let Some(s) = val.get("$bytes").and_then(|v| v.as_str()) {
         return BASE64_STANDARD.decode(s).ok();
@@ -257,23 +275,137 @@ fn decode_mock_json_bytes(val: &serde_json::Value) -> Option<Vec<u8>> {
     None
 }
 
+#[cfg(test)]
+fn mock_control_sequencer_receipt(
+    state: &MockDsState,
+    ds_did: &str,
+    entry: &serde_json::Value,
+    coordinate: &serde_json::Value,
+) -> serde_json::Value {
+    let signed_request = &entry["signedRequest"];
+    let body = &signed_request["body"];
+    let actor_did = body["actorDid"].as_str().expect("control actor DID");
+    let actor_device_id = body["actorDeviceId"]
+        .as_str()
+        .expect("control actor device");
+    let kind = catbird_mls::client::chat_wire::signed_entry_kind(entry)
+        .expect("known control mutation kind");
+    let public_key = state
+        .device_keys
+        .get(&(actor_did.to_string(), actor_device_id.to_string()))
+        .expect("enrolled control actor key");
+    let (_, request_digest) =
+        catbird_mls::client::chat_wire::verify_signed_mutation_body_and_digest(
+            signed_request,
+            kind,
+            public_key,
+        )
+        .expect("valid control mutation");
+    let conversation_id = entry["conversationId"]
+        .as_str()
+        .expect("control conversation");
+    let entry_id = entry["entryId"].as_str().expect("control entry ID");
+    let seq = entry["seq"].as_u64().expect("control seq");
+    let generation = coordinate["generation"]
+        .as_u64()
+        .expect("control generation");
+    let group_id = catbird_mls::client::chat_wire::json_bytes(&coordinate["groupId"])
+        .expect("control group ID");
+    let epoch = coordinate["epoch"].as_u64().expect("control epoch");
+    let issued_at_ms = chrono::DateTime::parse_from_rfc3339(
+        entry["receivedAt"].as_str().expect("control receivedAt"),
+    )
+    .expect("control timestamp")
+    .timestamp_millis();
+    let payload = labyrinth_protocol::receipt::SequencerReceiptPayload {
+        sequencer_did: ds_did.to_string(),
+        conversation_id: conversation_id.to_string(),
+        group_id,
+        epoch,
+        sender_device_did_url: format!("{actor_did}#{actor_device_id}"),
+        entry_id: entry_id.to_string(),
+        archive_commitment: request_digest,
+        seq,
+        issued_at_ms,
+    };
+    let signed = labyrinth_protocol::receipt::sign_sequencer_receipt(
+        &state.receipt_sk,
+        &format!("{ds_did}#mls-receipt-1"),
+        &payload,
+    )
+    .expect("sign control receipt");
+    serde_json::json!({
+        "kid": signed.key_id,
+        "sequencerDid": signed.payload.sequencer_did,
+        "conversationId": signed.payload.conversation_id,
+        "generation": generation,
+        "groupId": { "$bytes": BASE64_STANDARD.encode(&signed.payload.group_id) },
+        "epoch": signed.payload.epoch,
+        "seq": signed.payload.seq,
+        "entryId": signed.payload.entry_id,
+        "senderDid": actor_did,
+        "senderDeviceId": actor_device_id,
+        "archiveCommitment": { "$bytes": BASE64_STANDARD.encode(signed.payload.archive_commitment) },
+        "issuedAtMs": signed.payload.issued_at_ms,
+        "signature": { "$bytes": BASE64_STANDARD.encode(signed.signature) },
+    })
+}
 impl CliPlatformTransport {
-    pub fn new(offline_spaces_probe_override: Option<bool>) -> Self {
+    pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        let mock_space_store =
-            offline_spaces_probe_override.map(|_| Mutex::new(MockDsState::new()));
         Self {
             http,
             bearer_token: RwLock::new(None),
             pds_endpoint: RwLock::new("https://swan.place".to_string()),
             home_ds_endpoint: RwLock::new("https://chat.catbird.blue".to_string()),
             home_ds_did: RwLock::new("did:web:chat.catbird.blue".to_string()),
-            offline_spaces_probe_override,
-            mock_space_store,
+            #[cfg(test)]
+            offline_spaces_probe_override: None,
+            #[cfg(test)]
+            mock_space_store: None,
+            #[cfg(test)]
+            offline_archive_for_test: false,
         }
+    }
+
+    #[cfg(test)]
+    fn new_mock(supports_spaces: bool, offline_archive_for_test: bool) -> Self {
+        let mut transport = Self::new();
+        transport.offline_spaces_probe_override = Some(supports_spaces);
+        transport.mock_space_store = Some(Mutex::new(MockDsState::new()));
+        transport.offline_archive_for_test = offline_archive_for_test;
+        transport
+    }
+
+    #[cfg(test)]
+    fn append_unverified_entry(&self, conversation_id: &str) {
+        let mut state = self
+            .mock_space_store
+            .as_ref()
+            .expect("mock state")
+            .lock()
+            .expect("mock state lock");
+        let seq = state
+            .entries
+            .get(conversation_id)
+            .map(Vec::len)
+            .unwrap_or(0) as u64
+            + 1;
+        state
+            .entries
+            .entry(conversation_id.to_string())
+            .or_default()
+            .push(serde_json::json!({
+                "$type": "blue.catbird.chat.defs#applicationEntry",
+                "entryId": uuid::Uuid::new_v4().to_string(),
+                "conversationId": conversation_id,
+                "seq": seq,
+                "signedRequest": {},
+                "receivedAt": "2026-11-11T00:00:00.000Z"
+            }));
     }
 
     pub fn configure_endpoints(
@@ -303,6 +435,16 @@ impl CliPlatformTransport {
         }
     }
 
+    #[cfg(test)]
+    fn omit_next_control_receipt(&self) {
+        if let Some(store) = &self.mock_space_store {
+            store
+                .lock()
+                .expect("mock DS lock")
+                .omit_next_control_receipt = true;
+        }
+    }
+    #[cfg(test)]
     fn execute_mock_http(
         &self,
         supports_spaces: bool,
@@ -576,20 +718,54 @@ impl CliPlatformTransport {
         }
 
         if path.ends_with("/xrpc/blue.catbird.chat.enrollDevice") {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
+                    .map_err(|e| MLSError::Internal(format!("parse mock enrollDevice: {e}")))?;
+            let body = &parsed["signedRequest"]["body"];
+            let did = body["actorDid"].as_str().unwrap_or_default().to_string();
+            let device_id = body["deviceId"].as_str().unwrap_or_default().to_string();
+            let signature_public_key =
+                catbird_mls::client::chat_wire::json_bytes(&body["signaturePublicKey"])
+                    .map_err(|e| MLSError::Internal(format!("mock enrollment key: {e}")))?;
+            state
+                .device_keys
+                .insert((did.clone(), device_id.clone()), signature_public_key);
+            let device = serde_json::json!({
+                "deviceId": device_id,
+                "keyId": body["keyId"],
+                "signaturePublicKey": body["signaturePublicKey"],
+                "authGeneration": 1,
+                "status": "active",
+                "createdAt": body["signedAt"],
+                "updatedAt": body["signedAt"],
+                "availablePackageCount": body["keyPackages"].as_array().map(Vec::len).unwrap_or(0),
+                "reservedPackageCount": 0,
+            });
             return Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: b"{\"authGeneration\":1,\"device\":{\"authGeneration\":1}}".to_vec(),
+                body: serde_json::to_vec(&serde_json::json!({ "device": device }))
+                    .unwrap_or_default(),
             });
         }
 
         if path.ends_with("/xrpc/blue.catbird.chat.publishDirectRequestKeys")
             || path.ends_with("/xrpc/blue.catbird.chat.replenishKeyPackages")
         {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
+                    .unwrap_or_else(|_| serde_json::json!({}));
+            let body = &parsed["signedRequest"]["body"];
+            let accepted_count = body["keys"]
+                .as_array()
+                .or_else(|| body["keyPackages"].as_array())
+                .map(Vec::len)
+                .unwrap_or(0);
             return Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: b"{\"accepted\":true}".to_vec(),
+                body: serde_json::to_vec(&serde_json::json!({ "acceptedCount": accepted_count }))
+                    .unwrap_or_default(),
             });
         }
 
@@ -598,34 +774,65 @@ impl CliPlatformTransport {
                 serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}")).map_err(|e| {
                     MLSError::Internal(format!("parse mock createConversation: {e}"))
                 })?;
-            let body_obj = parsed
-                .get("signedRequest")
-                .and_then(|sr| sr.get("body"))
-                .cloned()
-                .unwrap_or(parsed);
-            let coords = body_obj
-                .get("next")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
-            let cid = coords
-                .get("conversationId")
-                .and_then(|v| v.as_str())
+            let signed_request = parsed["signedRequest"].clone();
+            let body = &signed_request["body"];
+            let coordinates = body["next"].clone();
+            let conversation_id = body["conversationId"]
+                .as_str()
                 .unwrap_or_default()
                 .to_string();
-            let meta_snap = body_obj
-                .get("metadataSnapshot")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
+            let mut entry = serde_json::json!({
+                "$type": "blue.catbird.chat.defs#creationEntry",
+                "entryId": body["transitionId"],
+                "conversationId": conversation_id,
+                "seq": 1,
+                "signedRequest": signed_request,
+                "receivedAt": body["signedAt"],
+            });
+            let ds_did = self
+                .home_ds_did
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
+            let omit_receipt = std::mem::take(&mut state.omit_next_control_receipt);
+            if !omit_receipt {
+                entry["sequencerReceipt"] =
+                    mock_control_sequencer_receipt(&state, &ds_did, &entry, &coordinates);
+            }
+            let mut participants = body["manifest"]["participants"].clone();
+            let creator_did = body["manifest"]["actorLeaf"]["userDid"].as_str();
+            if let Some(items) = participants.as_array_mut() {
+                for participant in items {
+                    participant["leafCount"] = serde_json::json!(usize::from(
+                        participant["userDid"].as_str() == creator_did
+                    ));
+                }
+            }
+            state.conversations.insert(
+                conversation_id.clone(),
+                serde_json::json!({
+                    "conversationKind": "group",
+                    "sequencerDid": ds_did,
+                    "coordinates": coordinates,
+                    "participants": participants,
+                    "leaves": [body["manifest"]["actorLeaf"]],
+                    "metadataSnapshot": body["metadataSnapshot"],
+                    "snapshotSeq": 1,
+                }),
+            );
             state
-                .conversations
-                .insert(cid, (coords.clone(), meta_snap, 1));
+                .entries
+                .entry(conversation_id)
+                .or_default()
+                .push(entry.clone());
             return Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: serde_json::to_vec(&serde_json::json!({
-                    "seq": 1,
-                    "state": { "coordinates": coords },
-                }))
+                body: serde_json::to_vec(&serde_json::json!({ "result": {
+                    "$type": "blue.catbird.chat.defs#conversationCreatedResult",
+                    "coordinates": coordinates,
+                    "entry": entry,
+                }}))
                 .unwrap_or_default(),
             });
         }
@@ -634,110 +841,178 @@ impl CliPlatformTransport {
             let parsed: serde_json::Value =
                 serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
                     .map_err(|e| MLSError::Internal(format!("parse mock sendMessage: {e}")))?;
-            let body_obj = parsed
-                .get("signedRequest")
-                .and_then(|sr| sr.get("body"))
-                .ok_or_else(|| {
-                    MLSError::Internal("mock sendMessage missing signedRequest.body".into())
-                })?;
-            let prior = body_obj
-                .get("prior")
-                .ok_or_else(|| MLSError::Internal("mock sendMessage missing prior".into()))?;
-            let cid = prior
-                .get("conversationId")
-                .and_then(|v| v.as_str())
+            let signed_request = parsed["signedRequest"].clone();
+            let body = &signed_request["body"];
+            let prior = &body["prior"];
+            let conversation_id = prior["conversationId"]
+                .as_str()
                 .unwrap_or_default()
                 .to_string();
-            let generation = prior
-                .get("generation")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let epoch = prior.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
-            let group_id = prior
-                .get("groupId")
-                .and_then(decode_mock_json_bytes)
-                .unwrap_or_else(|| vec![0u8; 32]);
-            let entry_id = body_obj
-                .get("messageId")
-                .and_then(|v| v.as_str())
+            let message_id = body["messageId"].as_str().unwrap_or_default();
+            if let Some(entry) = state.entries.get(&conversation_id).and_then(|entries| {
+                entries.iter().find(|entry| {
+                    entry["signedRequest"]["body"]["messageId"].as_str() == Some(message_id)
+                })
+            }) {
+                return Ok(PlatformHttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "entry": entry,
+                        "sequencerReceipt": entry["sequencerReceipt"],
+                    }))
+                    .unwrap_or_default(),
+                });
+            }
+            let generation = prior["generation"].as_u64().unwrap_or(0);
+            let epoch = prior["epoch"].as_u64().unwrap_or(0);
+            let group_id = decode_mock_json_bytes(&prior["groupId"])
+                .ok_or_else(|| MLSError::Internal("mock send groupId".into()))?;
+            let sender_did = body["actorDid"].as_str().unwrap_or_default().to_string();
+            let sender_device_id = body["actorDeviceId"]
+                .as_str()
                 .unwrap_or_default()
                 .to_string();
-            let sender_did = body_obj
-                .get("actorDid")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let sender_dev_id = body_obj
-                .get("actorDeviceId")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let commitment_vec = body_obj
-                .get("aad")
-                .and_then(|a| a.get("archiveCommitment"))
-                .and_then(decode_mock_json_bytes)
-                .unwrap_or_else(|| vec![0u8; 32]);
-            let archive_commitment: [u8; 32] = commitment_vec
-                .as_slice()
+            let send_counter = body["sendCounter"]
+                .as_u64()
+                .ok_or_else(|| MLSError::Internal("mock sendCounter".into()))?;
+            let counter_key = (
+                conversation_id.clone(),
+                sender_did.clone(),
+                sender_device_id.clone(),
+                generation,
+                epoch,
+            );
+            let expected_counter = state.send_counters.get(&counter_key).copied().unwrap_or(0) + 1;
+            if send_counter != expected_counter {
+                return Ok(PlatformHttpResponse {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: br#"{"error":"StaleSend","message":"sendCounter is not contiguous"}"#
+                        .to_vec(),
+                });
+            }
+            let commitment: [u8; 32] = decode_mock_json_bytes(&body["aad"]["archiveCommitment"])
+                .ok_or_else(|| MLSError::Internal("mock archiveCommitment".into()))?
                 .try_into()
                 .map_err(|_| MLSError::Internal("mock archiveCommitment len".into()))?;
-
-            let next_seq = state
-                .conversations
-                .get_mut(&cid)
-                .map(|entry| {
-                    entry.2 += 1;
-                    entry.2
-                })
-                .unwrap_or(2);
+            let seq = state
+                .entries
+                .get(&conversation_id)
+                .map(Vec::len)
+                .unwrap_or(0) as u64
+                + 1;
+            let entry_id = uuid::Uuid::new_v4().to_string();
             let ds_did = self
                 .home_ds_did
                 .read()
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
-            let kid = format!("{ds_did}#mls-receipt-1");
-            let issued_at_ms = chrono::Utc::now().timestamp_millis();
+            let issued_at_ms =
+                chrono::DateTime::parse_from_rfc3339(body["signedAt"].as_str().unwrap_or_default())
+                    .map_err(|e| MLSError::Internal(format!("mock signedAt: {e}")))?
+                    .timestamp_millis();
             let payload = labyrinth_protocol::receipt::SequencerReceiptPayload {
                 sequencer_did: ds_did.clone(),
-                conversation_id: cid.clone(),
+                conversation_id: conversation_id.clone(),
                 group_id: group_id.clone(),
                 epoch,
-                sender_device_did_url: format!("{sender_did}#{sender_dev_id}"),
+                sender_device_did_url: format!("{sender_did}#{sender_device_id}"),
                 entry_id: entry_id.clone(),
-                archive_commitment,
-                seq: next_seq as u64,
+                archive_commitment: commitment,
+                seq,
                 issued_at_ms,
             };
             let signed = labyrinth_protocol::receipt::sign_sequencer_receipt(
                 &state.receipt_sk,
-                &kid,
+                &format!("{ds_did}#mls-receipt-1"),
                 &payload,
             )
             .map_err(|e| MLSError::Internal(format!("mock sign receipt: {e}")))?;
-
-            let resp = serde_json::json!({
-                "seq": next_seq,
-                "receivedAt": chrono::Utc::now().to_rfc3339(),
-                "sequencerReceipt": {
-                    "conversationId": cid,
-                    "generation": generation,
-                    "groupId": { "$bytes": BASE64_STANDARD.encode(&group_id) },
-                    "epoch": epoch,
-                    "entryId": entry_id,
-                    "seq": next_seq,
-                    "senderDid": sender_did,
-                    "senderDeviceId": sender_dev_id,
-                    "archiveCommitment": { "$bytes": BASE64_STANDARD.encode(archive_commitment) },
-                    "issuedAtMs": issued_at_ms,
-                    "sequencerDid": ds_did,
-                    "kid": kid,
-                    "signature": { "$bytes": BASE64_STANDARD.encode(signed.signature) },
-                }
+            let receipt = serde_json::json!({
+                "kid": signed.key_id,
+                "sequencerDid": signed.payload.sequencer_did,
+                "conversationId": signed.payload.conversation_id,
+                "generation": generation,
+                "groupId": { "$bytes": BASE64_STANDARD.encode(&signed.payload.group_id) },
+                "epoch": signed.payload.epoch,
+                "seq": signed.payload.seq,
+                "entryId": signed.payload.entry_id,
+                "senderDid": sender_did,
+                "senderDeviceId": sender_device_id,
+                "archiveCommitment": { "$bytes": BASE64_STANDARD.encode(signed.payload.archive_commitment) },
+                "issuedAtMs": signed.payload.issued_at_ms,
+                "signature": { "$bytes": BASE64_STANDARD.encode(signed.signature) },
             });
+            let entry = serde_json::json!({
+                "$type": "blue.catbird.chat.defs#applicationEntry",
+                "entryId": entry_id,
+                "conversationId": conversation_id,
+                "seq": seq,
+                "signedRequest": signed_request,
+                "sequencerReceipt": receipt,
+                "receivedAt": body["signedAt"],
+            });
+            state.send_counters.insert(counter_key, send_counter);
+            state
+                .entries
+                .entry(conversation_id.clone())
+                .or_default()
+                .push(entry.clone());
+            if let Some(conversation) = state.conversations.get_mut(&conversation_id) {
+                conversation["snapshotSeq"] = serde_json::json!(seq);
+            }
             return Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: serde_json::to_vec(&resp).unwrap_or_default(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "entry": entry,
+                    "sequencerReceipt": receipt,
+                }))
+                .unwrap_or_default(),
+            });
+        }
+
+        if path.ends_with("/xrpc/blue.catbird.chat.getConversations") {
+            let conversations: Vec<serde_json::Value> =
+                state.conversations.values().cloned().collect();
+            return Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&serde_json::json!({ "conversations": conversations }))
+                    .unwrap_or_default(),
+            });
+        }
+
+        if path.ends_with("/xrpc/blue.catbird.chat.getPendingWelcomes") {
+            return Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{\"welcomes\":[]}".to_vec(),
+            });
+        }
+
+        if path.ends_with("/xrpc/blue.catbird.chat.getConversationState") {
+            let conversation_id = decode_query_param(query, "conversationId").unwrap_or_default();
+            let Some(conversation) = state.conversations.get(&conversation_id).cloned() else {
+                return Ok(PlatformHttpResponse {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: br#"{"error":"ConversationNotFound","message":"conversation not found"}"#
+                        .to_vec(),
+                });
+            };
+            return Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "state": conversation,
+                    "pendingLeafRecoveryRequests": [],
+                    "pendingResetRequests": [],
+                    "pendingLeaveRequests": [],
+                    "accountDeletions": [],
+                }))
+                .unwrap_or_default(),
             });
         }
 
@@ -745,12 +1020,12 @@ impl CliPlatformTransport {
             let convos: Vec<serde_json::Value> = state
                 .conversations
                 .iter()
-                .map(|(cid, (coords, snap, seq))| {
+                .map(|(conversation_id, conversation)| {
                     serde_json::json!({
-                        "conversationId": cid,
-                        "coordinates": coords,
-                        "metadataSnapshot": snap,
-                        "latestSeq": seq,
+                        "conversationId": conversation_id,
+                        "coordinates": conversation["coordinates"],
+                        "metadataSnapshot": conversation["metadataSnapshot"],
+                        "latestSeq": conversation["snapshotSeq"],
                     })
                 })
                 .collect();
@@ -767,51 +1042,99 @@ impl CliPlatformTransport {
         }
 
         if path.ends_with("/xrpc/blue.catbird.chat.getEntries") {
+            let conversation_id = decode_query_param(query, "conversationId").unwrap_or_default();
+            let after_seq = decode_query_param(query, "afterSeq")
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            let entries: Vec<serde_json::Value> = state
+                .entries
+                .get(&conversation_id)
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry["seq"].as_u64().unwrap_or(0) > after_seq)
+                .cloned()
+                .collect();
             return Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: b"{\"entries\":[],\"hasMore\":false}".to_vec(),
+                body: serde_json::to_vec(
+                    &serde_json::json!({ "entries": entries, "hasMore": false }),
+                )
+                .unwrap_or_default(),
             });
         }
 
         if path.ends_with("/xrpc/blue.catbird.chat.acknowledgeEntries") {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
+                    .unwrap_or_else(|_| serde_json::json!({}));
             return Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: b"{\"acknowledgedUpToSeq\":1}".to_vec(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "acknowledgedUpToSeq": parsed["upToSeq"],
+                }))
+                .unwrap_or_default(),
             });
         }
 
         if path.ends_with("/xrpc/blue.catbird.chat.submitTransition") {
             let parsed: serde_json::Value =
                 serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
-                    .unwrap_or_else(|_| serde_json::json!({}));
-            let coords = parsed
-                .get("signedRequest")
-                .and_then(|sr| sr.get("body"))
-                .and_then(|b| b.get("next"))
+                    .map_err(|e| MLSError::Internal(format!("parse mock transition: {e}")))?;
+            let signed_request = parsed["signedRequest"].clone();
+            let body = &signed_request["body"];
+            let coordinates = body
+                .get("next")
+                .or_else(|| body.get("prior"))
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
-            let cid = coords
-                .get("conversationId")
-                .and_then(|v| v.as_str())
+            let conversation_id = coordinates["conversationId"]
+                .as_str()
                 .unwrap_or_default()
                 .to_string();
-            let next_seq = state
-                .conversations
-                .get_mut(&cid)
-                .map(|entry| {
-                    entry.0 = coords.clone();
-                    entry.2 += 1;
-                    entry.2
-                })
-                .unwrap_or(2);
+            let entry_kind = body["$type"]
+                .as_str()
+                .and_then(catbird_mls::chat_v2::transcript::SignedMutationKind::from_type_id)
+                .and_then(catbird_mls::client::chat_wire::entry_kind_of)
+                .ok_or_else(|| MLSError::Internal("mock unknown control kind".into()))?;
+            let seq = state
+                .entries
+                .get(&conversation_id)
+                .map(Vec::len)
+                .unwrap_or(0) as u64
+                + 1;
+            let mut entry = serde_json::json!({
+                "$type": entry_kind,
+                "entryId": body["transitionId"],
+                "conversationId": conversation_id,
+                "seq": seq,
+                "signedRequest": signed_request,
+                "receivedAt": body["signedAt"],
+            });
+            let ds_did = self
+                .home_ds_did
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
+            entry["sequencerReceipt"] =
+                mock_control_sequencer_receipt(&state, &ds_did, &entry, &coordinates);
+            state
+                .entries
+                .entry(conversation_id.clone())
+                .or_default()
+                .push(entry.clone());
+            if let Some(conversation) = state.conversations.get_mut(&conversation_id) {
+                conversation["coordinates"] = coordinates.clone();
+                conversation["snapshotSeq"] = serde_json::json!(seq);
+            }
             return Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
                 body: serde_json::to_vec(&serde_json::json!({
-                    "seq": next_seq,
-                    "state": { "coordinates": coords },
+                    "coordinates": coordinates,
+                    "entry": entry,
+                    "welcomes": [],
                 }))
                 .unwrap_or_default(),
             });
@@ -825,8 +1148,15 @@ impl CliPlatformTransport {
     }
 }
 
+impl Default for CliPlatformTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PlatformTransport for CliPlatformTransport {
     fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+        #[cfg(test)]
         if let (Some(supports), Some(ref store_mutex)) =
             (self.offline_spaces_probe_override, &self.mock_space_store)
         {
@@ -1029,7 +1359,7 @@ impl CliUnifiedMlsClient {
             home_ds_endpoint,
             pds_endpoint,
             Arc::new(CliPlatformKeyStore::new_os_keyring()),
-            Arc::new(CliPlatformTransport::new(None)),
+            Arc::new(CliPlatformTransport::new()),
         )
     }
 
@@ -1037,6 +1367,7 @@ impl CliUnifiedMlsClient {
         self.transport.set_bearer_token(token);
     }
 
+    #[cfg(test)]
     pub fn open_for_testing(
         storage_root: PathBuf,
         account_did: &str,
@@ -1049,7 +1380,24 @@ impl CliUnifiedMlsClient {
             "https://chat.catbird.blue".to_string(),
             "https://swan.place".to_string(),
             Arc::new(CliPlatformKeyStore::new_in_memory()),
-            Arc::new(CliPlatformTransport::new(Some(pds_supports_spaces))),
+            Arc::new(CliPlatformTransport::new_mock(pds_supports_spaces, true)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_live_for_testing(
+        storage_root: PathBuf,
+        account_did: &str,
+        pds_supports_spaces: bool,
+    ) -> anyhow::Result<Self> {
+        Self::open_inner(
+            storage_root,
+            account_did,
+            "did:web:chat.catbird.blue".to_string(),
+            "https://chat.catbird.blue".to_string(),
+            "https://swan.place".to_string(),
+            Arc::new(CliPlatformKeyStore::new_in_memory()),
+            Arc::new(CliPlatformTransport::new_mock(pds_supports_spaces, false)),
         )
     }
 
@@ -1093,13 +1441,19 @@ impl CliUnifiedMlsClient {
             pds_endpoint,
         };
         let observer: Arc<dyn PlatformChangeObserver> = Arc::new(CliChangeObserver);
-        // Unit tests drive Space-only flows over the offline test transport, so they open
-        // catbird-mls's explicit offline archive harness; every other build opens the live client.
         #[cfg(test)]
-        let open = CatbirdMlsClient::open_offline_archive_for_test;
+        let sdk = if transport.offline_archive_for_test {
+            CatbirdMlsClient::open_offline_archive_for_test(
+                cfg,
+                keystore,
+                transport.clone(),
+                Some(observer),
+            )?
+        } else {
+            CatbirdMlsClient::open(cfg, keystore, transport.clone(), Some(observer))?
+        };
         #[cfg(not(test))]
-        let open = CatbirdMlsClient::open;
-        let sdk = open(cfg, keystore, transport.clone(), Some(observer))?;
+        let sdk = CatbirdMlsClient::open(cfg, keystore, transport.clone(), Some(observer))?;
         Ok(Self {
             storage_root,
             normalized_did,
@@ -1143,6 +1497,11 @@ impl CliUnifiedMlsClient {
 
     pub fn did_hash(&self) -> &str {
         &self.did_hash
+    }
+
+    #[cfg(test)]
+    pub(crate) fn append_unverified_entry(&self, conversation_id: &str) {
+        self.transport.append_unverified_entry(conversation_id);
     }
 
     pub fn status(&self) -> anyhow::Result<LabyrinthBackupStatus> {
@@ -1221,7 +1580,7 @@ mod tests {
 
     #[test]
     fn cli_unified_client_restores_recovery_code_on_fresh_device_from_space_records() {
-        let shared_transport = Arc::new(CliPlatformTransport::new(Some(true)));
+        let shared_transport = Arc::new(CliPlatformTransport::new_mock(true, true));
         let did = "did:plc:catmosclifreshdev00002";
 
         let dev_a_dir = tempfile::tempdir().expect("dev_a tempdir");
@@ -1256,5 +1615,38 @@ mod tests {
             .restore_recovery_code(&code)
             .expect("restore on fresh dev_b from Space listRecords");
         assert!(restored_b.epoch_seq >= 2);
+    }
+
+    #[test]
+    fn live_mock_proves_control_receipts_are_required() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let transport = Arc::new(CliPlatformTransport::new_mock(true, false));
+        let client = CliUnifiedMlsClient::open_inner(
+            tmp.path().to_path_buf(),
+            did,
+            "did:web:chat.catbird.blue".to_string(),
+            "https://chat.catbird.blue".to_string(),
+            "https://swan.place".to_string(),
+            Arc::new(CliPlatformKeyStore::new_in_memory()),
+            transport.clone(),
+        )
+        .expect("open live client");
+        client.enable_and_enroll(None).expect("enroll live client");
+        transport.omit_next_control_receipt();
+        let error = client
+            .sdk()
+            .create_group(
+                &uuid::Uuid::new_v4().to_string(),
+                "did:web:chat.catbird.blue",
+                Vec::new(),
+                Some("receipt control".to_string()),
+                None,
+            )
+            .expect_err("Task 5 must reject a receiptless creation answer");
+        assert!(
+            error.to_string().contains("sequencerReceipt"),
+            "unexpected strict-receipt error: {error}"
+        );
     }
 }

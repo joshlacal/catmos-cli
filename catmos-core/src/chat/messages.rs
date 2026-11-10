@@ -560,15 +560,31 @@ impl ChatService {
         Ok(())
     }
 
+    async fn sync_unified_preserving_partial(
+        &self,
+        unified: &std::sync::Arc<crate::CliUnifiedMlsClient>,
+        operation: &str,
+    ) -> Result<()> {
+        let sdk = std::sync::Arc::clone(unified.sdk());
+        let result = tokio::task::spawn_blocking(move || sdk.sync())
+            .await
+            .map_err(|error| CatmosError::Other(format!("join unified {operation}: {error}")))?;
+        match result {
+            Ok(_) => Ok(()),
+            Err(error @ catbird_mls::MLSError::SyncIncomplete { .. }) => {
+                warn!(%error, %operation, "MLS sync incomplete; hydrating verified conversations");
+                Ok(())
+            }
+            Err(error) => Err(CatmosError::Other(error.to_string())),
+        }
+    }
+
     /// Fetch all conversations from the server, decrypt metadata, and cache locally.
     pub async fn fetch_conversations(&self) -> Result<Vec<Conversation>> {
         if let Some(unified) = self.unified_client().await {
             self.refresh_unified_bearer(&unified).await;
-            let sdk = std::sync::Arc::clone(unified.sdk());
-            let _ = tokio::task::spawn_blocking(move || sdk.sync())
-                .await
-                .map_err(|e| CatmosError::Other(format!("join unified sync: {e}")))?
-                .map_err(|e| CatmosError::Other(e.to_string()))?;
+            self.sync_unified_preserving_partial(&unified, "sync")
+                .await?;
             return self.hydrate_unified_conversations(&unified).await;
         }
         self.fetch_conversations_with_states()
@@ -885,11 +901,8 @@ impl ChatService {
     pub async fn sync_conversation(&self, convo_id: &str) -> Result<()> {
         if let Some(unified) = self.unified_client().await {
             self.refresh_unified_bearer(&unified).await;
-            let sdk = std::sync::Arc::clone(unified.sdk());
-            let _ = tokio::task::spawn_blocking(move || sdk.sync())
-                .await
-                .map_err(|e| CatmosError::Other(format!("join unified sync_conversation: {e}")))?
-                .map_err(|e| CatmosError::Other(e.to_string()))?;
+            self.sync_unified_preserving_partial(&unified, "sync_conversation")
+                .await?;
             let _ = self.hydrate_unified_conversations(&unified).await;
             let _ = self.hydrate_unified_messages(&unified, convo_id, 200).await;
             return Ok(());
@@ -1101,11 +1114,8 @@ impl ChatService {
     pub async fn fetch_messages(&self, convo_id: &str, limit: u32) -> Result<Vec<Message>> {
         if let Some(unified) = self.unified_client().await {
             self.refresh_unified_bearer(&unified).await;
-            let sdk = std::sync::Arc::clone(unified.sdk());
-            let _ = tokio::task::spawn_blocking(move || sdk.sync())
-                .await
-                .map_err(|e| CatmosError::Other(format!("join unified fetch_messages sync: {e}")))?
-                .map_err(|e| CatmosError::Other(e.to_string()))?;
+            self.sync_unified_preserving_partial(&unified, "fetch_messages sync")
+                .await?;
             let _ = self.hydrate_unified_conversations(&unified).await;
             return self
                 .hydrate_unified_messages(&unified, convo_id, limit)
