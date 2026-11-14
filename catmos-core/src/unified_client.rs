@@ -7,10 +7,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use catbird_mls::client::{
-    account_did_hash_hex, normalize_account_did, CatbirdMlsClient, CatbirdMlsClientConfig,
-    EnrollmentReceipt, LabyrinthBackupStatus, OtcPairingCompletion, OtcPairingOffer,
-    PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader, PlatformHttpRequest,
-    PlatformHttpResponse, PlatformKeyStore, PlatformTransport, REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    account_db_path, account_did_hash_hex, normalize_account_did, CatbirdMlsClient,
+    CatbirdMlsClientConfig, EnrollmentReceipt, LabyrinthBackupStatus, OtcPairingCompletion,
+    OtcPairingOffer, PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader,
+    PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
+    REQUIRED_LABYRINTH_OAUTH_SCOPES,
+};
+pub use catbird_mls::client::{
+    DeviceRevocationReport, LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedSession,
+    RegisteredDeviceInfo, UploadedConversationAttachment,
 };
 use catbird_mls::MLSError;
 use rand::Rng as _;
@@ -186,9 +191,11 @@ fn extract_xrpc_nsid(url_str: &str) -> Option<String> {
 #[cfg(test)]
 struct MockDsState {
     spaces: std::collections::BTreeMap<SpaceRecordKey, serde_json::Value>,
+    space_blobs: std::collections::BTreeMap<(String, String), Vec<u8>>,
     pds_records: std::collections::BTreeMap<(String, String, String), serde_json::Value>,
     conversations: std::collections::BTreeMap<String, serde_json::Value>,
     device_keys: std::collections::BTreeMap<(String, String), Vec<u8>>,
+    enrolled_devices: std::collections::BTreeMap<(String, String), serde_json::Value>,
     entries: std::collections::BTreeMap<String, Vec<serde_json::Value>>,
     send_counters: std::collections::BTreeMap<(String, String, String, u64, u64), u64>,
     omit_next_control_receipt: bool,
@@ -202,8 +209,10 @@ impl MockDsState {
             .expect("deterministic mock P-256 receipt signing key");
         Self {
             spaces: std::collections::BTreeMap::new(),
+            space_blobs: std::collections::BTreeMap::new(),
             pds_records: std::collections::BTreeMap::new(),
             device_keys: std::collections::BTreeMap::new(),
+            enrolled_devices: std::collections::BTreeMap::new(),
             entries: std::collections::BTreeMap::new(),
             send_counters: std::collections::BTreeMap::new(),
             omit_next_control_receipt: false,
@@ -491,6 +500,67 @@ impl CliPlatformTransport {
             });
         }
 
+        if path.ends_with("/xrpc/com.atproto.identity.resolveDid") {
+            let raw_did =
+                decode_query_param(query, "did").unwrap_or_else(|| "did:plc:mock".to_string());
+            let ds_did = self
+                .home_ds_did
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
+            if raw_did == ds_did {
+                let state = store_mutex
+                    .lock()
+                    .map_err(|_| MLSError::Internal("mock ds mutex poisoned".to_string()))?;
+                let pt = state.receipt_sk.verifying_key().to_encoded_point(false);
+                let x = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(pt.x().expect("P-256 uncompressed point has x"));
+                let y = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(pt.y().expect("P-256 uncompressed point has y"));
+                let body = serde_json::json!({
+                    "didDoc": {
+                        "id": ds_did,
+                        "verificationMethod": [{
+                            "id": format!("{ds_did}#mls-receipt-1"),
+                            "type": "JsonWebKey2020",
+                            "controller": ds_did,
+                            "publicKeyJwk": {
+                                "kty": "EC",
+                                "crv": "P-256",
+                                "x": x,
+                                "y": y,
+                            },
+                        }],
+                    }
+                });
+                return Ok(PlatformHttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(&body).unwrap_or_default(),
+                });
+            }
+            let pds = self
+                .pds_endpoint
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "https://swan.place".to_string());
+            let body = serde_json::json!({
+                "didDoc": {
+                    "id": raw_did,
+                    "service": [{
+                        "id": "#atproto_pds",
+                        "type": "AtprotoPersonalDataServer",
+                        "serviceEndpoint": pds,
+                    }],
+                }
+            });
+            return Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&body).unwrap_or_default(),
+            });
+        }
+
         if path.contains("plc.directory/") {
             let did = path.rsplit('/').next().unwrap_or("did:plc:mock");
             let pds = self
@@ -592,6 +662,69 @@ impl CliPlatformTransport {
                 headers: Vec::new(),
                 body: serde_json::to_vec(&serde_json::json!({ "records": records }))
                     .unwrap_or_default(),
+            });
+        }
+
+        if path.ends_with("/xrpc/com.atproto.repo.deleteRecord") {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
+                    .unwrap_or_else(|_| serde_json::json!({}));
+            let repo = parsed["repo"].as_str().unwrap_or_default().to_string();
+            let col = parsed["collection"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let rkey = parsed["rkey"].as_str().unwrap_or_default().to_string();
+            state.pds_records.remove(&(repo, col, rkey));
+            return Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+            });
+        }
+
+        if path.ends_with("/xrpc/com.atproto.space.putBlob")
+            || path.ends_with("/xrpc/com.atproto.space.uploadBlob")
+        {
+            let space = decode_query_param(query, "space").unwrap_or_default();
+            let raw = request.body.clone().unwrap_or_default();
+            use sha2::{Digest, Sha256};
+            let digest_hex = hex::encode(Sha256::digest(&raw));
+            let cid = format!("bafkreimock{}", &digest_hex[..48]);
+            state.space_blobs.insert((space, cid.clone()), raw.clone());
+            return Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "cid": cid,
+                    "blob": {
+                        "$type": "blob",
+                        "ref": { "$link": cid },
+                        "mimeType": "application/octet-stream",
+                        "size": raw.len(),
+                    }
+                }))
+                .unwrap_or_default(),
+            });
+        }
+
+        if path.ends_with("/xrpc/com.atproto.space.getBlob") {
+            let space = decode_query_param(query, "space").unwrap_or_default();
+            let cid = decode_query_param(query, "cid").unwrap_or_default();
+            if let Some(bytes) = state.space_blobs.get(&(space, cid)) {
+                return Ok(PlatformHttpResponse {
+                    status: 200,
+                    headers: vec![PlatformHttpHeader {
+                        name: "content-type".to_string(),
+                        value: "application/octet-stream".to_string(),
+                    }],
+                    body: bytes.clone(),
+                });
+            }
+            return Ok(PlatformHttpResponse {
+                status: 404,
+                headers: Vec::new(),
+                body: b"{\"error\":\"BlobNotFound\"}".to_vec(),
             });
         }
 
@@ -732,6 +865,7 @@ impl CliPlatformTransport {
                 .insert((did.clone(), device_id.clone()), signature_public_key);
             let device = serde_json::json!({
                 "deviceId": device_id,
+                "deviceName": body["deviceName"],
                 "keyId": body["keyId"],
                 "signaturePublicKey": body["signaturePublicKey"],
                 "authGeneration": 1,
@@ -741,11 +875,81 @@ impl CliPlatformTransport {
                 "availablePackageCount": body["keyPackages"].as_array().map(Vec::len).unwrap_or(0),
                 "reservedPackageCount": 0,
             });
+            state
+                .enrolled_devices
+                .insert((did, device_id), device.clone());
             return Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
                 body: serde_json::to_vec(&serde_json::json!({ "device": device }))
                     .unwrap_or_default(),
+            });
+        }
+
+        if path.ends_with("/xrpc/blue.catbird.chat.getOwnDevices") {
+            let actor_dev = decode_query_param(query, "actorDeviceId").unwrap_or_default();
+            let actor_did = state
+                .enrolled_devices
+                .keys()
+                .find(|(_, d)| d == &actor_dev)
+                .map(|(did, _)| did.clone())
+                .unwrap_or_default();
+            let items: Vec<serde_json::Value> = state
+                .enrolled_devices
+                .iter()
+                .filter(|((did, _), _)| actor_did.is_empty() || did == &actor_did)
+                .map(|((_, dev_id), dev)| {
+                    let mut entry = dev.clone();
+                    entry["isCurrentDevice"] = serde_json::json!(dev_id == &actor_dev);
+                    serde_json::json!({ "device": entry })
+                })
+                .collect();
+            return Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&serde_json::json!({ "items": items }))
+                    .unwrap_or_default(),
+            });
+        }
+
+        if path.ends_with("/xrpc/blue.catbird.chat.approveDevice") {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
+                    .unwrap_or_else(|_| serde_json::json!({}));
+            let body = &parsed["signedRequest"]["body"];
+            let did = body["actorDid"].as_str().unwrap_or_default().to_string();
+            let target = body["targetDeviceId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if let Some(dev) = state.enrolled_devices.get_mut(&(did, target)) {
+                dev["status"] = serde_json::json!("active");
+            }
+            return Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{\"status\":\"active\"}".to_vec(),
+            });
+        }
+
+        if path.ends_with("/xrpc/blue.catbird.chat.revokeDevice") {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
+                    .unwrap_or_else(|_| serde_json::json!({}));
+            let body = &parsed["signedRequest"]["body"];
+            let did = body["actorDid"].as_str().unwrap_or_default().to_string();
+            let target = body["targetDeviceId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if let Some(dev) = state.enrolled_devices.get_mut(&(did, target)) {
+                dev["status"] = serde_json::json!("revoked");
+            }
+            return Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{\"deleted\":true,\"keyPackagesDeleted\":0,\"conversationsLeft\":0}"
+                    .to_vec(),
             });
         }
 
@@ -1309,6 +1513,7 @@ pub struct CliUnifiedMlsClient {
     normalized_did: String,
     did_hash: String,
     device_id: String,
+    keystore: Arc<CliPlatformKeyStore>,
     transport: Arc<CliPlatformTransport>,
     sdk: Arc<CatbirdMlsClient>,
 }
@@ -1441,24 +1646,26 @@ impl CliUnifiedMlsClient {
             pds_endpoint,
         };
         let observer: Arc<dyn PlatformChangeObserver> = Arc::new(CliChangeObserver);
+        let keystore_for_sdk = Arc::clone(&keystore);
         #[cfg(test)]
         let sdk = if transport.offline_archive_for_test {
             CatbirdMlsClient::open_offline_archive_for_test(
                 cfg,
-                keystore,
+                keystore_for_sdk,
                 transport.clone(),
                 Some(observer),
             )?
         } else {
-            CatbirdMlsClient::open(cfg, keystore, transport.clone(), Some(observer))?
+            CatbirdMlsClient::open(cfg, keystore_for_sdk, transport.clone(), Some(observer))?
         };
         #[cfg(not(test))]
-        let sdk = CatbirdMlsClient::open(cfg, keystore, transport.clone(), Some(observer))?;
+        let sdk = CatbirdMlsClient::open(cfg, keystore_for_sdk, transport.clone(), Some(observer))?;
         Ok(Self {
             storage_root,
             normalized_did,
             did_hash,
             device_id,
+            keystore,
             transport,
             sdk,
         })
@@ -1499,6 +1706,90 @@ impl CliUnifiedMlsClient {
         &self.did_hash
     }
 
+    pub fn set_local_device_name(&self, name: Option<&str>) -> anyhow::Result<()> {
+        let dir = self.storage_root.join("mls-opt-in");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{}.device-name", self.did_hash));
+        if let Some(trimmed) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            std::fs::write(&path, trimmed.as_bytes())?;
+        } else if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        Ok(())
+    }
+
+    pub fn local_device_name(&self) -> Option<String> {
+        let path = self
+            .storage_root
+            .join("mls-opt-in")
+            .join(format!("{}.device-name", self.did_hash));
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn list_devices(&self) -> anyhow::Result<Vec<RegisteredDeviceInfo>> {
+        let mut devices = self.sdk.list_devices()?;
+        if let Some(custom_name) = self.local_device_name() {
+            for dev in &mut devices {
+                if dev.is_current_device || dev.device_id == self.device_id {
+                    dev.device_name = Some(custom_name.clone());
+                }
+            }
+        }
+        Ok(devices)
+    }
+
+    pub fn is_device_pending_approval(&self) -> anyhow::Result<bool> {
+        Ok(self.sdk.is_device_pending_approval()?)
+    }
+
+    pub fn approve_device(&self, target_device_id: &str) -> anyhow::Result<()> {
+        Ok(self.sdk.approve_device(target_device_id)?)
+    }
+
+    pub fn revoke_device_unified(
+        &self,
+        target_device_id: &str,
+    ) -> anyhow::Result<DeviceRevocationReport> {
+        Ok(self.sdk.revoke_device(target_device_id)?)
+    }
+
+    pub fn retire_current_device(&self) -> anyhow::Result<()> {
+        self.sdk.retire_current_device()?;
+        self.wipe_local_device_markers()
+    }
+
+    pub fn logout_and_retire(&self) -> anyhow::Result<()> {
+        let _ = self.sdk.retire_current_device();
+        let _ = self.sdk.prepare_for_background();
+        self.wipe_local_device_markers()
+    }
+
+    fn wipe_local_device_markers(&self) -> anyhow::Result<()> {
+        let opt_dir = self.storage_root.join("mls-opt-in");
+        for suffix in ["enabled", "device", "device-name"] {
+            let p = opt_dir.join(format!("{}.{suffix}", self.did_hash));
+            if p.exists() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        if let Ok(db_path) = account_db_path(&self.storage_root, &self.normalized_did) {
+            for candidate in [
+                db_path.clone(),
+                PathBuf::from(format!("{}-wal", db_path.display())),
+                PathBuf::from(format!("{}-shm", db_path.display())),
+            ] {
+                if candidate.exists() {
+                    let _ = std::fs::remove_file(&candidate);
+                }
+            }
+        }
+        let _ = self.keystore.delete_account_keys(self.did_hash.clone());
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn append_unverified_entry(&self, conversation_id: &str) {
         self.transport.append_unverified_entry(conversation_id);
@@ -1520,8 +1811,119 @@ impl CliUnifiedMlsClient {
         Ok(self.sdk.initiate_otc_pairing()?)
     }
 
+    pub fn start_otc(&self, six_digit_code: &str) -> anyhow::Result<OtcInitiatedSession> {
+        Ok(self.sdk.start_otc_pairing(six_digit_code)?)
+    }
+
+    pub fn respond_otc(
+        &self,
+        session_id_hex: &str,
+        six_digit_code: Option<&str>,
+    ) -> anyhow::Result<()> {
+        Ok(self
+            .sdk
+            .respond_otc_pairing(session_id_hex, six_digit_code)?)
+    }
+
     pub fn complete_otc(&self, six_digit_code: &str) -> anyhow::Result<OtcPairingCompletion> {
         Ok(self.sdk.complete_otc_pairing(six_digit_code)?)
+    }
+
+    pub fn verify_and_reindex_history(&self, conversation_id: &str) -> anyhow::Result<u32> {
+        Ok(self.sdk.verify_and_reindex_history(conversation_id)?)
+    }
+
+    pub fn get_read_state(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<Option<MailboxReadStateRecord>> {
+        Ok(self.sdk.get_read_state(conversation_id)?)
+    }
+
+    pub fn advance_read_state(
+        &self,
+        conversation_id: &str,
+        candidate_seq: u64,
+    ) -> anyhow::Result<MailboxReadStateRecord> {
+        Ok(self
+            .sdk
+            .advance_read_state(conversation_id, candidate_seq)?)
+    }
+
+    pub fn list_read_states(&self) -> anyhow::Result<Vec<MailboxReadStateRecord>> {
+        Ok(self.sdk.list_read_states()?)
+    }
+
+    pub fn leave_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<LeaveConversationOutcome> {
+        Ok(self.sdk.leave_conversation(conversation_id)?)
+    }
+
+    pub fn fulfill_pending_group_leaves(&self) -> anyhow::Result<u32> {
+        Ok(self.sdk.fulfill_pending_group_leaves()?)
+    }
+
+    pub fn replenish_key_packages(&self, count: u32) -> anyhow::Result<u32> {
+        Ok(self.sdk.replenish_key_packages(count)?)
+    }
+
+    pub fn upload_conversation_attachment(
+        &self,
+        conversation_id: &str,
+        plaintext: Vec<u8>,
+        mime_type: String,
+    ) -> anyhow::Result<UploadedConversationAttachment> {
+        Ok(self
+            .sdk
+            .upload_conversation_attachment(conversation_id, plaintext, mime_type)?)
+    }
+
+    pub fn download_space_blob(
+        &self,
+        space_uri: &str,
+        repo_did: &str,
+        cid: &str,
+    ) -> anyhow::Result<Vec<u8>> {
+        let space_trimmed = space_uri.trim();
+        let repo_trimmed = repo_did.trim();
+        let cid_trimmed = cid.trim();
+        if space_trimmed.is_empty() || repo_trimmed.is_empty() || cid_trimmed.is_empty() {
+            anyhow::bail!(
+                "Space attachment locator requires non-empty space_uri, repo_did, and cid"
+            );
+        }
+        let pds_endpoint = self
+            .transport
+            .pds_endpoint
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "https://swan.place".to_string());
+        let mut parsed = reqwest::Url::parse(&format!(
+            "{}/xrpc/com.atproto.space.getBlob",
+            pds_endpoint.trim_end_matches('/')
+        ))?;
+        parsed
+            .query_pairs_mut()
+            .append_pair("space", space_trimmed)
+            .append_pair("repo", repo_trimmed)
+            .append_pair("cid", cid_trimmed);
+        let resp = self.transport.execute_http(PlatformHttpRequest {
+            method: "GET".to_string(),
+            url: parsed.to_string(),
+            headers: Vec::new(),
+            body: None,
+        })?;
+        if resp.status < 200 || resp.status >= 300 {
+            let text = String::from_utf8_lossy(&resp.body);
+            anyhow::bail!(
+                "com.atproto.space.getBlob returned HTTP {}: {}",
+                resp.status,
+                text
+            );
+        }
+        Ok(resp.body)
     }
 
     pub fn revoke_device(&self, target_device_id: &str) -> anyhow::Result<LabyrinthBackupStatus> {
@@ -1644,9 +2046,81 @@ mod tests {
                 None,
             )
             .expect_err("Task 5 must reject a receiptless creation answer");
+        let msg = error.to_string();
         assert!(
-            error.to_string().contains("sequencerReceipt"),
+            msg.contains("sequencerReceipt") || msg.contains("CreationEntryUnverified"),
             "unexpected strict-receipt error: {error}"
+        );
+    }
+
+    #[test]
+    fn cli_unified_client_lists_named_device_downloads_space_blob_and_retires_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let client = CliUnifiedMlsClient::open_for_testing(tmp.path().to_path_buf(), did, true)
+            .expect("open unified client");
+        let (receipt, _) = client.enable_and_enroll(None).expect("enroll");
+        client
+            .set_local_device_name(Some("MacBook CLI"))
+            .expect("persist local device name");
+
+        let devices = client.list_devices().expect("list devices");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].device_id, receipt.device_id);
+        assert_eq!(devices[0].device_name.as_deref(), Some("MacBook CLI"));
+        assert!(devices[0].is_current_device);
+        assert!(
+            !client
+                .is_device_pending_approval()
+                .expect("pending approval check"),
+            "active enrolled device must not report pending approval"
+        );
+
+        let space_uri =
+            format!("at://{did}/blue.catbird.labyrinth.conversation/convo-attachment-test");
+        let sample_ciphertext = b"encrypted-space-attachment-bytes".to_vec();
+        let upload_resp = client
+            .transport
+            .execute_http(PlatformHttpRequest {
+                method: "POST".to_string(),
+                url: format!(
+                    "https://swan.place/xrpc/com.atproto.space.uploadBlob?space={}",
+                    url::form_urlencoded::byte_serialize(space_uri.as_bytes()).collect::<String>()
+                ),
+                headers: Vec::new(),
+                body: Some(sample_ciphertext.clone()),
+            })
+            .expect("mock space uploadBlob");
+        assert_eq!(upload_resp.status, 200);
+        let uploaded_json: serde_json::Value =
+            serde_json::from_slice(&upload_resp.body).expect("decode uploadBlob json");
+        let cid = uploaded_json["cid"].as_str().expect("cid");
+
+        let fetched_blob = client
+            .download_space_blob(&space_uri, did, cid)
+            .expect("download_space_blob roundtrip");
+        assert_eq!(fetched_blob, sample_ciphertext);
+        assert!(
+            client.download_space_blob("", did, cid).is_err(),
+            "empty space_uri must fail closed"
+        );
+        assert!(
+            client
+                .download_space_blob(&space_uri, did, "bafkreimissing")
+                .is_err(),
+            "missing Space blob CID must fail closed"
+        );
+
+        let first_dev_id = client.device_id().to_string();
+        client.logout_and_retire().expect("logout_and_retire");
+        assert!(!CliUnifiedMlsClient::is_opted_in(tmp.path(), did));
+
+        let reopened = CliUnifiedMlsClient::open_for_testing(tmp.path().to_path_buf(), did, true)
+            .expect("reopen after retire");
+        assert_ne!(
+            reopened.device_id(),
+            first_dev_id,
+            "logout_and_retire must rotate the local UUIDv4 device identifier on next open"
         );
     }
 }

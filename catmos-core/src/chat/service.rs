@@ -11,7 +11,6 @@ use tracing::{debug, info, warn};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use catbird_mls::orchestrator::credentials::CredentialStore;
 use catbird_mls::orchestrator::types::CommitKind;
 use catbird_mls::{GroupConfig, KeyPackageData};
 
@@ -25,7 +24,6 @@ use crate::storage::aliases::AliasStore;
 use crate::storage::config::Config;
 use crate::storage::db::Database;
 use crate::types::{BlobUsage, Conversation, Device, KeyPackageStatus};
-use crate::CliOrchestrator;
 
 #[derive(Debug, Clone)]
 pub enum QuarantineEvent {
@@ -114,12 +112,7 @@ struct ProfileBasic {
     handle: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UploadBlobResp {
-    blob_id: String,
-    size: i64,
-}
+type ReadStateOverrideFn = dyn Fn(&str, u64) -> Result<crate::MailboxReadStateRecord> + Send + Sync;
 
 #[derive(Clone)]
 pub struct ChatService {
@@ -139,8 +132,9 @@ pub struct ChatService {
     pub(crate) own_commits: Arc<Mutex<HashMap<[u8; 32], Instant>>>,
     pub(crate) inventory_session: Arc<RwLock<Option<(String, String)>>>,
     pub(crate) quarantine_events: tokio::sync::broadcast::Sender<QuarantineEvent>,
-    pub(crate) orchestrator: Arc<RwLock<Option<Arc<CliOrchestrator>>>>,
     pub(crate) unified_client: Arc<RwLock<Option<Arc<crate::CliUnifiedMlsClient>>>>,
+    pub(crate) last_advanced_read_seq: Arc<Mutex<HashMap<String, u64>>>,
+    pub(crate) read_state_override: Arc<Mutex<Option<Arc<ReadStateOverrideFn>>>>,
 }
 
 impl ChatService {
@@ -169,8 +163,9 @@ impl ChatService {
             epoch_divergence_counts: Arc::new(Mutex::new(HashMap::new())),
             inventory_session: Arc::new(RwLock::new(None)),
             quarantine_events: tokio::sync::broadcast::channel(32).0,
-            orchestrator: Arc::new(RwLock::new(None)),
             unified_client: Arc::new(RwLock::new(None)),
+            last_advanced_read_seq: Arc::new(Mutex::new(HashMap::new())),
+            read_state_override: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -183,20 +178,21 @@ impl ChatService {
         self.quarantine_events.subscribe()
     }
 
-    pub async fn set_orchestrator(&self, orchestrator: Arc<CliOrchestrator>) {
-        *self.orchestrator.write().await = Some(orchestrator);
-    }
-
-    pub async fn orchestrator(&self) -> Option<Arc<CliOrchestrator>> {
-        self.orchestrator.read().await.clone()
-    }
-
     pub async fn set_unified_client(&self, client: Arc<crate::CliUnifiedMlsClient>) {
         *self.unified_client.write().await = Some(client);
     }
 
     pub async fn unified_client(&self) -> Option<Arc<crate::CliUnifiedMlsClient>> {
         self.unified_client.read().await.clone()
+    }
+
+    pub async fn require_unified_client(&self) -> Result<Arc<crate::CliUnifiedMlsClient>> {
+        self.unified_client().await.ok_or_else(|| {
+            CatmosError::Other(
+                "MLS/Spaces client is disabled by default (ctl #2). Run `catmos labyrinth enable` first."
+                    .to_string(),
+            )
+        })
     }
 
     pub(crate) async fn refresh_unified_bearer(&self, unified: &crate::CliUnifiedMlsClient) {
@@ -659,13 +655,6 @@ Body: {}",
                 return Ok(dev_id.to_string());
             }
         }
-        if let Some(orch) = self.orchestrator().await {
-            if let Ok(Some(uuid)) = orch.credentials().get_device_uuid(self.did()).await {
-                if !uuid.trim().is_empty() {
-                    return Ok(uuid);
-                }
-            }
-        }
         if let Some(id) = self.db.get_session_value("mls_device_id").await? {
             if !id.trim().is_empty() {
                 return Ok(id);
@@ -1013,14 +1002,16 @@ Body: {}",
 
     pub async fn leave_conversation(&self, convo_id: &str) -> Result<()> {
         if let Some(unified) = self.unified_client().await {
-            let cid = convo_id.to_string();
-            let self_did = self.did().to_string();
-            let sdk = unified.sdk().clone();
+            self.refresh_unified_bearer(&unified).await;
+            let canonical_cid = self
+                .resolve_unified_conversation_id(&unified, convo_id)
+                .await?;
+            let sdk = Arc::clone(unified.sdk());
             tokio::task::spawn_blocking(
                 move || -> std::result::Result<(), catbird_mls::MLSError> {
                     if let Ok(reqs) = sdk.list_requests(None) {
                         if let Some(pending) = reqs.into_iter().find(|r| {
-                            (r.conversation_id == cid || r.request_id == cid)
+                            (r.conversation_id == canonical_cid || r.request_id == canonical_cid)
                                 && (r.consent == "incomingPending"
                                     || r.consent == "outgoingPending"
                                     || r.consent == "incoming_pending"
@@ -1029,16 +1020,14 @@ Body: {}",
                             return sdk.decline_direct_request(&pending.request_id);
                         }
                     }
-                    sdk.remove_group_member(
-                        catbird_mls::groups::lifecycle::MemberRole::Admin,
-                        &cid,
-                        &self_did,
-                    )
+                    let _ = sdk.leave_conversation(&canonical_cid)?;
+                    Ok(())
                 },
             )
             .await
             .map_err(|e| CatmosError::Other(format!("join error: {e}")))?
             .map_err(CatmosError::Mls)?;
+            let _ = self.hydrate_unified_conversations(&unified).await;
             return Ok(());
         }
 
@@ -1053,7 +1042,124 @@ Body: {}",
         Ok(())
     }
 
+    pub async fn accept_conversation_unified(&self, convo_or_req_id: &str) -> Result<()> {
+        let unified = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&unified).await;
+        let target = convo_or_req_id.trim().to_string();
+        let sdk = Arc::clone(unified.sdk());
+        tokio::task::spawn_blocking(move || -> std::result::Result<(), catbird_mls::MLSError> {
+            let _ = sdk.sync();
+            let resolved_req_id = sdk
+                .list_requests(None)
+                .ok()
+                .and_then(|reqs| {
+                    reqs.into_iter()
+                        .find(|r| r.request_id == target || r.conversation_id == target)
+                        .map(|r| r.request_id)
+                })
+                .unwrap_or(target);
+            sdk.accept_direct_request(&resolved_req_id)
+        })
+        .await
+        .map_err(|e| CatmosError::Other(format!("join unified accept_direct_request: {e}")))?
+        .map_err(CatmosError::Mls)?;
+        let _ = self.hydrate_unified_conversations(&unified).await;
+        Ok(())
+    }
+
+    pub async fn decline_conversation_unified(&self, convo_or_req_id: &str) -> Result<()> {
+        let unified = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&unified).await;
+        let target = convo_or_req_id.trim().to_string();
+        let sdk = Arc::clone(unified.sdk());
+        tokio::task::spawn_blocking(move || -> std::result::Result<(), catbird_mls::MLSError> {
+            let resolved_req_id = sdk
+                .list_requests(None)
+                .ok()
+                .and_then(|reqs| {
+                    reqs.into_iter()
+                        .find(|r| r.request_id == target || r.conversation_id == target)
+                        .map(|r| r.request_id)
+                })
+                .unwrap_or(target);
+            sdk.decline_direct_request(&resolved_req_id)
+        })
+        .await
+        .map_err(|e| CatmosError::Other(format!("join unified decline_direct_request: {e}")))?
+        .map_err(CatmosError::Mls)?;
+        let _ = self.hydrate_unified_conversations(&unified).await;
+        Ok(())
+    }
+
+    pub async fn fulfill_pending_leaves_unified(&self) -> Result<u32> {
+        let unified = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&unified).await;
+        let u = Arc::clone(&unified);
+        let count = tokio::task::spawn_blocking(move || {
+            let _ = u.sdk().sync();
+            u.fulfill_pending_group_leaves()
+        })
+        .await
+        .map_err(|e| CatmosError::Other(format!("join unified fulfill_pending_group_leaves: {e}")))?
+        .map_err(|e| CatmosError::Other(e.to_string()))?;
+        let _ = self.hydrate_unified_conversations(&unified).await;
+        Ok(count)
+    }
+
+    pub async fn sync_and_join_welcome_unified(&self, convo_hint: &str) -> Result<Conversation> {
+        let unified = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&unified).await;
+        let sdk = Arc::clone(unified.sdk());
+        tokio::task::spawn_blocking(move || sdk.sync())
+            .await
+            .map_err(|e| CatmosError::Other(format!("join unified sync: {e}")))?
+            .map_err(CatmosError::Mls)?;
+        let convos = self.hydrate_unified_conversations(&unified).await?;
+        let trimmed = convo_hint.trim();
+        convos
+            .into_iter()
+            .find(|c| {
+                c.conversation_id.eq_ignore_ascii_case(trimmed)
+                    || c.group_id.eq_ignore_ascii_case(trimmed)
+                    || c.conversation_id.starts_with(trimmed)
+                    || c.group_id.starts_with(trimmed)
+                    || c.name.as_deref() == Some(trimmed)
+            })
+            .ok_or_else(|| {
+                CatmosError::Other(format!(
+                    "No Welcome or active conversation found matching `{trimmed}` after sync"
+                ))
+            })
+    }
+
     pub async fn list_devices(&self) -> Result<Vec<Device>> {
+        if let Some(unified) = self.unified_client().await {
+            self.refresh_unified_bearer(&unified).await;
+            let self_did = self.did().to_string();
+            let u = Arc::clone(&unified);
+            let infos = tokio::task::spawn_blocking(move || u.list_devices())
+                .await
+                .map_err(|e| CatmosError::Other(format!("join unified list_devices: {e}")))?
+                .map_err(|e| CatmosError::Other(e.to_string()))?;
+            return Ok(infos
+                .into_iter()
+                .map(|d| {
+                    let base_name = d.device_name.unwrap_or_else(|| d.device_id.clone());
+                    let current_tag = if d.is_current_device {
+                        " [current]"
+                    } else {
+                        ""
+                    };
+                    let device_name = format!("{base_name} [{}]{current_tag}", d.status);
+                    Device {
+                        mls_did: format!("{self_did}#{}", d.device_id),
+                        device_id: d.device_id,
+                        device_name,
+                    }
+                })
+                .collect());
+        }
+
         let actor_device_id = self.actor_device_id().await?;
         let resp: serde_json::Value = self
             .xrpc_query(
@@ -1511,6 +1617,25 @@ Body: {}",
                 "action": action,
             }
         });
+        if let Some(unified) = self.unified_client().await {
+            self.refresh_unified_bearer(&unified).await;
+            let canonical_id = self
+                .resolve_unified_conversation_id(&unified, convo_id)
+                .await?;
+            let payload_str = serde_json::to_string(&payload)?;
+            let msg_id = uuid::Uuid::new_v4().hyphenated().to_string();
+            let sdk = Arc::clone(unified.sdk());
+            tokio::task::spawn_blocking(move || {
+                sdk.send_message(&canonical_id, &msg_id, &payload_str)?;
+                let _ = sdk.flush_labyrinth_queue();
+                Ok::<_, catbird_mls::MLSError>(())
+            })
+            .await
+            .map_err(|e| CatmosError::Other(format!("join unified send_reaction: {e}")))?
+            .map_err(CatmosError::Mls)?;
+            return Ok(());
+        }
+
         let plaintext = serde_json::to_vec(&payload)?;
 
         let group_id_bytes = hex::decode(convo_id)
@@ -1572,144 +1697,112 @@ Body: {}",
     }
 
     pub async fn upload_blob(&self, convo_id: &str, file_path: &str) -> Result<String> {
+        let unified = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&unified).await;
         let data = tokio::fs::read(file_path)
             .await
             .map_err(|e| CatmosError::Other(format!("Failed to read file {file_path}: {e}")))?;
+        let canonical_id = self
+            .resolve_unified_conversation_id(&unified, convo_id)
+            .await?;
+        let mime_type = infer_attachment_mime_type(file_path).to_string();
+        let u = Arc::clone(&unified);
+        let uploaded = tokio::task::spawn_blocking(move || {
+            u.upload_conversation_attachment(&canonical_id, data, mime_type)
+        })
+        .await
+        .map_err(|e| {
+            CatmosError::Other(format!("join unified upload_conversation_attachment: {e}"))
+        })?
+        .map_err(|e| CatmosError::Other(e.to_string()))?;
 
-        let actor_device_id = self.actor_device_id().await?;
-        let nsid = "blue.catbird.chat.uploadBlob";
-        let bearer = self.get_service_token(nsid).await?;
-        let (url, headers) = self.build_request(nsid, &bearer)?;
-        debug!("XRPC POST {nsid} -> {url}");
-
-        let params = [
-            ("actorDeviceId", actor_device_id.as_str()),
-            ("convoId", convo_id),
-            ("conversationId", convo_id),
-        ];
-
-        let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .query(&params)
-            .header("content-type", "application/octet-stream")
-            .body(data.clone())
-            .send()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let status = resp.status();
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let body_bytes = if self.should_retry_after_refresh(status, &body_bytes) {
-            let new_bearer = self.refresh_bearer().await?;
-            let fresh_bearer = self.get_service_token(nsid).await.unwrap_or(new_bearer);
-            let (url, headers) = self.build_request(nsid, &fresh_bearer)?;
-            let retry_resp = self
-                .http
-                .post(&url)
-                .headers(headers)
-                .query(&params)
-                .header("content-type", "application/octet-stream")
-                .body(data)
-                .send()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
-            let retry_status = retry_resp.status();
-            let retry_bytes = retry_resp
-                .bytes()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
-            if !retry_status.is_success() {
-                let body_str = String::from_utf8_lossy(&retry_bytes);
-                return Err(CatmosError::Xrpc(format!(
-                    "{nsid} returned {retry_status}: {body_str}"
-                )));
-            }
-            retry_bytes
-        } else {
-            if !status.is_success() {
-                let body_str = String::from_utf8_lossy(&body_bytes);
-                return Err(CatmosError::Xrpc(format!(
-                    "{nsid} returned {status}: {body_str}"
-                )));
-            }
-            body_bytes
-        };
-
-        let resp: UploadBlobResp = serde_json::from_slice(&body_bytes)
-            .map_err(|e| CatmosError::Xrpc(format!("Failed to parse {nsid} response: {e}")))?;
-
-        debug!("Uploaded blob {} ({} bytes)", resp.blob_id, resp.size);
-        Ok(resp.blob_id)
+        let descriptor = serde_json::json!({
+            "locator": uploaded.locator,
+            "spaceUri": uploaded.space_uri,
+            "repoDid": uploaded.repo_did,
+            "cid": uploaded.cid,
+            "rkey": uploaded.rkey,
+            "symmetricKey": BASE64.encode(&uploaded.symmetric_key),
+            "iv": BASE64.encode(&uploaded.iv),
+            "ciphertextSha256": hex::encode(&uploaded.ciphertext_sha256),
+            "ciphertextSize": uploaded.ciphertext_size,
+            "mimeType": uploaded.mime_type,
+        });
+        Ok(serde_json::to_string(&descriptor)?)
     }
 
-    pub async fn download_blob(&self, blob_id: &str, output_path: &str) -> Result<()> {
-        let actor_device_id = self.actor_device_id().await?;
-        let nsid = "blue.catbird.chat.getBlob";
-        let bearer = self.get_service_token(nsid).await?;
-        let (url, headers) = self.build_request(nsid, &bearer)?;
-        debug!("XRPC GET {nsid} -> {url}");
+    pub async fn download_blob(&self, locator_or_json: &str, output_path: &str) -> Result<()> {
+        struct AttachmentDecryptParams {
+            key: Vec<u8>,
+            iv: Vec<u8>,
+            expected_sha256_hex: String,
+        }
 
-        let params = [
-            ("actorDeviceId", actor_device_id.as_str()),
-            ("blobId", blob_id),
-        ];
+        let unified = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&unified).await;
 
-        let resp = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .query(&params)
-            .send()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let status = resp.status();
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let body_bytes = if self.should_retry_after_refresh(status, &body_bytes) {
-            let new_bearer = self.refresh_bearer().await?;
-            let fresh_bearer = self.get_service_token(nsid).await.unwrap_or(new_bearer);
-            let (url, headers) = self.build_request(nsid, &fresh_bearer)?;
-            let retry_resp = self
-                .http
-                .get(&url)
-                .headers(headers)
-                .query(&params)
-                .send()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
-            let retry_status = retry_resp.status();
-            let retry_bytes = retry_resp
-                .bytes()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
-            if !retry_status.is_success() {
-                let body_str = String::from_utf8_lossy(&retry_bytes);
-                return Err(CatmosError::Xrpc(format!(
-                    "{nsid} returned {retry_status}: {body_str}"
-                )));
-            }
-            retry_bytes
+        let trimmed = locator_or_json.trim();
+        let (locator, decrypt_params) = if trimmed.starts_with('{') {
+            let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+                CatmosError::Other(format!("Invalid Space attachment JSON descriptor: {e}"))
+            })?;
+            let loc = parsed["locator"]
+                .as_str()
+                .ok_or_else(|| {
+                    CatmosError::Other("Attachment JSON descriptor missing `locator`".to_string())
+                })?
+                .to_string();
+            let key_opt = parsed["symmetricKey"]
+                .as_str()
+                .and_then(|s| BASE64.decode(s).ok());
+            let iv_opt = parsed["iv"].as_str().and_then(|s| BASE64.decode(s).ok());
+            let sha_opt = parsed["ciphertextSha256"].as_str().map(str::to_string);
+            let dec = match (key_opt, iv_opt, sha_opt) {
+                (Some(key), Some(iv), Some(expected_sha256_hex)) => Some(AttachmentDecryptParams {
+                    key,
+                    iv,
+                    expected_sha256_hex,
+                }),
+                _ => None,
+            };
+            (loc, dec)
         } else {
-            if !status.is_success() {
-                let body_str = String::from_utf8_lossy(&body_bytes);
-                return Err(CatmosError::Xrpc(format!(
-                    "{nsid} returned {status}: {body_str}"
-                )));
-            }
-            body_bytes
+            (trimmed.to_string(), None)
         };
 
-        tokio::fs::write(output_path, &body_bytes)
+        let mut parts = locator.splitn(3, '|');
+        let (Some(space_uri), Some(repo_did), Some(cid)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(CatmosError::Other(
+                "Attachment locator must be a Space locator `{spaceURI}|{repoDID}|{cid}`; mls-ds getBlob is retired"
+                    .to_string(),
+            ));
+        };
+        let space_owned = space_uri.to_string();
+        let repo_owned = repo_did.to_string();
+        let cid_owned = cid.to_string();
+        let u = Arc::clone(&unified);
+        let raw_bytes = tokio::task::spawn_blocking(move || {
+            u.download_space_blob(&space_owned, &repo_owned, &cid_owned)
+        })
+        .await
+        .map_err(|e| CatmosError::Other(format!("join unified download_space_blob: {e}")))?
+        .map_err(|e| CatmosError::Other(e.to_string()))?;
+
+        let out_bytes = if let Some(params) = decrypt_params {
+            catbird_mls::blob_crypto::decrypt_blob(
+                &raw_bytes,
+                &params.key,
+                &params.iv,
+                &params.expected_sha256_hex,
+            )
+            .map_err(|e| CatmosError::Other(format!("Attachment decryption failed: {e}")))?
+        } else {
+            raw_bytes
+        };
+
+        tokio::fs::write(output_path, &out_bytes)
             .await
             .map_err(|e| CatmosError::Other(format!("Failed to write {output_path}: {e}")))?;
 
@@ -1717,26 +1810,133 @@ Body: {}",
     }
 
     pub async fn get_blob_usage(&self) -> Result<BlobUsage> {
-        let actor_device_id = self.actor_device_id().await?;
-        let resp: serde_json::Value = self
-            .xrpc_query(
-                "blue.catbird.chat.getBlobUsage",
-                &[("actorDeviceId", &actor_device_id)],
-            )
-            .await?;
+        let _ = BlobUsage {
+            used_bytes: 0,
+            quota_bytes: 0,
+            blob_count: 0,
+        };
+        Err(CatmosError::Other(
+            "mls-ds BlobStore (blue.catbird.chat.getBlobUsage) is retired; attachments live in ATProto Spaces"
+                .to_string(),
+        ))
+    }
 
-        let used_bytes = resp.get("usedBytes").and_then(|v| v.as_i64()).unwrap_or(0);
-        let quota_bytes = resp.get("quotaBytes").and_then(|v| v.as_i64()).unwrap_or(0);
-        let blob_count = resp.get("blobCount").and_then(|v| v.as_i64()).unwrap_or(0);
+    pub async fn approve_device_unified(&self, device_id: &str) -> Result<()> {
+        let unified = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&unified).await;
+        let target = device_id.to_string();
+        let u = Arc::clone(&unified);
+        tokio::task::spawn_blocking(move || u.approve_device(&target))
+            .await
+            .map_err(|e| CatmosError::Other(format!("join unified approve_device: {e}")))?
+            .map_err(|e| CatmosError::Other(e.to_string()))
+    }
 
-        Ok(BlobUsage {
-            used_bytes,
-            quota_bytes,
-            blob_count,
+    /// Return the highest positive sequence number (`seq > 0`) among viewed messages.
+    pub fn max_viewed_message_seq(messages: &[crate::types::Message]) -> Option<u64> {
+        messages.iter().map(|m| m.seq).filter(|&seq| seq > 0).max()
+    }
+
+    #[doc(hidden)]
+    pub async fn set_read_state_override_for_testing(
+        &self,
+        hook: Option<Arc<ReadStateOverrideFn>>,
+    ) {
+        *self.read_state_override.lock().await = hook;
+    }
+
+    #[doc(hidden)]
+    pub async fn last_advanced_read_seq_for_testing(&self, convo_id: &str) -> Option<u64> {
+        self.last_advanced_read_seq
+            .lock()
+            .await
+            .get(convo_id)
+            .copied()
+    }
+
+    /// Advance `OwnerMailbox` `readState` monotonically (`MAX`) when viewing messages.
+    pub async fn advance_read_state(
+        &self,
+        convo_id: &str,
+        candidate_seq: u64,
+    ) -> Result<Option<crate::MailboxReadStateRecord>> {
+        if candidate_seq == 0 || convo_id.trim().is_empty() {
+            return Ok(None);
+        }
+
+        let unified_opt = self.unified_client().await;
+        let target_convo_id = if let Some(ref unified) = unified_opt {
+            self.resolve_unified_conversation_id(unified, convo_id)
+                .await
+                .unwrap_or_else(|_| convo_id.trim().to_string())
+        } else {
+            convo_id.trim().to_string()
+        };
+
+        {
+            let guard = self.last_advanced_read_seq.lock().await;
+            if let Some(&existing) = guard.get(&target_convo_id) {
+                if existing >= candidate_seq {
+                    return Ok(Some(crate::MailboxReadStateRecord {
+                        conversation_id: target_convo_id,
+                        read_through_seq: existing,
+                        updated_at: chrono::Utc::now().to_rfc3339(),
+                    }));
+                }
+            }
+        }
+
+        if let Some(hook) = self.read_state_override.lock().await.clone() {
+            let record = hook(&target_convo_id, candidate_seq)?;
+            let effective = record.read_through_seq.max(candidate_seq);
+            self.last_advanced_read_seq
+                .lock()
+                .await
+                .insert(target_convo_id, effective);
+            return Ok(Some(record));
+        }
+
+        let Some(unified) = unified_opt else {
+            return Ok(None);
+        };
+        self.refresh_unified_bearer(&unified).await;
+        let target_for_sdk = target_convo_id.clone();
+        let u = Arc::clone(&unified);
+        let record = tokio::task::spawn_blocking(move || {
+            u.advance_read_state(&target_for_sdk, candidate_seq)
         })
+        .await
+        .map_err(|e| CatmosError::Other(format!("join unified advance_read_state: {e}")))?
+        .map_err(|e| CatmosError::Other(e.to_string()))?;
+
+        let effective = record.read_through_seq.max(candidate_seq);
+        self.last_advanced_read_seq
+            .lock()
+            .await
+            .insert(target_convo_id, effective);
+        Ok(Some(record))
+    }
+
+    pub async fn revoke_device_unified(
+        &self,
+        device_id: &str,
+    ) -> Result<crate::unified_client::DeviceRevocationReport> {
+        let unified = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&unified).await;
+        let target = device_id.to_string();
+        let u = Arc::clone(&unified);
+        tokio::task::spawn_blocking(move || u.revoke_device_unified(&target))
+            .await
+            .map_err(|e| CatmosError::Other(format!("join unified revoke_device: {e}")))?
+            .map_err(|e| CatmosError::Other(e.to_string()))
     }
 
     pub async fn remove_device(&self, device_id: &str) -> Result<(bool, i64, i64)> {
+        if self.unified_client().await.is_some() {
+            let report = self.revoke_device_unified(device_id).await?;
+            return Ok((report.ds_revoked, 0, i64::from(report.groups_updated)));
+        }
+
         let req = serde_json::json!({
             "deviceId": device_id,
         });
@@ -1762,6 +1962,17 @@ Body: {}",
     }
 
     pub async fn replenish_key_packages(&self) -> Result<u32> {
+        if let Some(unified) = self.unified_client().await {
+            self.refresh_unified_bearer(&unified).await;
+            let u = Arc::clone(&unified);
+            return tokio::task::spawn_blocking(move || u.replenish_key_packages(25))
+                .await
+                .map_err(|e| {
+                    CatmosError::Other(format!("join unified replenish_key_packages: {e}"))
+                })?
+                .map_err(|e| CatmosError::Other(e.to_string()));
+        }
+
         let actor_device_id = self.actor_device_id().await?;
         let identity = format!("{}#{}", self.did(), actor_device_id);
         let packages = self.mls.create_key_packages(identity.as_bytes(), 25)?;
@@ -1820,6 +2031,25 @@ Body: {}",
         };
 
         Ok((url, headers))
+    }
+}
+
+fn infer_attachment_mime_type(file_path: &str) -> &'static str {
+    let ext = std::path::Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "ogg" | "opus" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "mp4" => "video/mp4",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
     }
 }
 
@@ -1965,6 +2195,7 @@ mod tests {
 
     #[tokio::test]
     async fn chat_service_unified_client_executes_create_send_and_sync() {
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
         let tmp = tempfile::tempdir().expect("tempdir");
         let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
         let db_path = tmp.path().join("catmos.db");
@@ -2040,6 +2271,7 @@ mod tests {
 
     #[tokio::test]
     async fn unified_fetch_preserves_verified_data_when_another_conversation_fails_sync() {
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
         let tmp = tempfile::tempdir().expect("tempdir");
         let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
         let db = Arc::new(
@@ -2110,5 +2342,114 @@ mod tests {
             }
             other => panic!("unexpected sync error: {other}"),
         }
+    }
+
+    #[tokio::test]
+    async fn viewing_messages_advances_read_state_monotonically_without_regressing() {
+        use crate::auth::AuthMethod;
+        use crate::mls::MlsManager;
+        use crate::storage::aliases::AliasStore;
+        use crate::storage::config::Config;
+        use crate::storage::db::Database;
+        use crate::types::{Message, MessageContent};
+
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let db = Arc::new(
+            Database::open(
+                &tmp.path().join("read-state.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .expect("open db"),
+        );
+        let service = ChatService::new(
+            AuthMethod::OAuth {
+                did: did.to_string(),
+                nest_url: "https://swan.place".to_string(),
+                session_cookie: "mock-session-bearer".to_string(),
+            },
+            None,
+            Arc::new(MlsManager::new(&tmp.path().join("mls"), did).expect("open mls manager")),
+            db,
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        );
+
+        let observed = Arc::new(std::sync::Mutex::new(Vec::<(String, u64)>::new()));
+        let observed_ref = Arc::clone(&observed);
+        service
+            .set_read_state_override_for_testing(Some(Arc::new(move |convo_id, seq| {
+                observed_ref
+                    .lock()
+                    .unwrap()
+                    .push((convo_id.to_string(), seq));
+                Ok(crate::MailboxReadStateRecord {
+                    conversation_id: convo_id.to_string(),
+                    read_through_seq: seq,
+                    updated_at: "2026-11-14T10:00:00Z".to_string(),
+                })
+            })))
+            .await;
+
+        let now = chrono::Utc::now();
+        let unconfirmed = vec![Message {
+            id: "m0".to_string(),
+            convo_id: "convo-1".to_string(),
+            sender_did: Some(did.to_string()),
+            content: MessageContent::Text("unconfirmed".to_string()),
+            epoch: 1,
+            seq: 0,
+            created_at: now,
+        }];
+        assert_eq!(ChatService::max_viewed_message_seq(&unconfirmed), None);
+        assert!(service
+            .advance_read_state("convo-1", 0)
+            .await
+            .unwrap()
+            .is_none());
+
+        let batch = vec![
+            Message {
+                id: "m1".to_string(),
+                convo_id: "convo-1".to_string(),
+                sender_did: Some(did.to_string()),
+                content: MessageContent::Text("one".to_string()),
+                epoch: 1,
+                seq: 4,
+                created_at: now,
+            },
+            Message {
+                id: "m2".to_string(),
+                convo_id: "convo-1".to_string(),
+                sender_did: Some(did.to_string()),
+                content: MessageContent::Text("two".to_string()),
+                epoch: 1,
+                seq: 9,
+                created_at: now,
+            },
+        ];
+        let max_seq = ChatService::max_viewed_message_seq(&batch).expect("max seq");
+        assert_eq!(max_seq, 9);
+
+        let r1 = service
+            .advance_read_state("convo-1", max_seq)
+            .await
+            .unwrap()
+            .expect("record");
+        assert_eq!(r1.read_through_seq, 9);
+
+        // Lower or equal candidate sequence must preserve MAX without issuing duplicate Space writes.
+        let r2 = service
+            .advance_read_state("convo-1", 5)
+            .await
+            .unwrap()
+            .expect("cached max");
+        assert_eq!(r2.read_through_seq, 9);
+        assert_eq!(
+            observed.lock().unwrap().as_slice(),
+            &[("convo-1".to_string(), 9)]
+        );
     }
 }

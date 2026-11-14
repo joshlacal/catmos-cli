@@ -73,17 +73,18 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
 
         let timestamp = msg.created_at.format("%H:%M").to_string();
         let sender = msg.sender_did.as_deref().unwrap_or("unknown");
+        let bare_sender = sender.split('#').next().unwrap_or(sender);
 
-        let sender_display = if sender == my_did {
+        let sender_display = if bare_sender == my_did {
             "you".to_string()
         } else {
-            app.display_name(sender)
+            app.display_name(bare_sender)
         };
 
-        let color = if sender == my_did {
+        let color = if bare_sender == my_did {
             Color::Cyan
         } else {
-            did_color(sender)
+            did_color(bare_sender)
         };
 
         let content_text = match &msg.content {

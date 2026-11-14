@@ -1,10 +1,9 @@
 //! Recovery state machine for catmos-cli (spec §8).
 //!
 //! This is the platform-layer implementation of the 7-state conversation
-//! recovery machine described in `docs/MLS_CLIENT_PROTOCOL.md §8`. catmos-cli
-//! uses `MLSContext` directly (no `MLSOrchestrator`), so the invariants the
-//! Rust orchestrator enforces internally for catmos / WASM clients are
-//! reimplemented here in the catmos-core layer.
+//! recovery machine described in `docs/MLS_CLIENT_PROTOCOL.md §8`. The legacy
+//! fallback layer uses `MLSContext` directly while primary flows run through
+//! `CatbirdMlsClient`.
 //!
 //! The shape mirrors:
 //! - iOS: `MLSRecoveryManager` + `MLSConversationModel.persistedRecoveryState`

@@ -245,25 +245,6 @@ impl MlsManager {
         Ok(result.group_id)
     }
 
-    /// Join a conversation via external commit.
-    ///
-    /// 1. Fetch group info from the server
-    /// 2. Create an external commit via the MLS context
-    /// 3. Send the commit to the server
-    /// 4. On failure, discard the pending join and optionally retry once
-    ///
-    /// NOTE: The §8.4 recovery path in `recovery_ops.rs` does NOT call this —
-    /// it must fetch GroupInfo BEFORE deleting local state, so it uses
-    /// `external_commit_with_group_info` directly after its own fetch.
-    pub async fn join_via_external_commit(
-        &self,
-        service: &ChatService,
-        convo_id: &str,
-        did: &str,
-    ) -> Result<()> {
-        self.try_external_commit(service, convo_id, did).await
-    }
-
     /// Steps 3-5 of §8.4 EXTERNAL_COMMIT_REJOIN: given an already-fetched
     /// base64 GroupInfo blob, create the External Commit, send it, and merge.
     /// On any failure the half-built `MlsGroup` is discarded via
@@ -357,182 +338,6 @@ impl MlsManager {
                 Err(e)
             }
         }
-    }
-
-    async fn try_external_commit(
-        &self,
-        service: &ChatService,
-        convo_id: &str,
-        did: &str,
-    ) -> Result<()> {
-        self.try_external_commit_with_retry(service, convo_id, did, 1)
-            .await
-    }
-
-    async fn try_external_commit_with_retry(
-        &self,
-        service: &ChatService,
-        convo_id: &str,
-        did: &str,
-        max_retries: u32,
-    ) -> Result<()> {
-        let convo_label = &convo_id[..12.min(convo_id.len())];
-        let mut retries_left = max_retries;
-
-        loop {
-            info!("try_external_commit: fetching groupInfo for convo {convo_label} (retries_left={retries_left})");
-
-            // 1. Fetch group info (with retry on GroupInfoUnavailable)
-            let group_info_b64 = match self.fetch_group_info(service, convo_id).await {
-                Ok(info) => info,
-                Err(e) if Self::is_group_info_unavailable(&e) && retries_left > 0 => {
-                    warn!(
-                        "try_external_commit: GroupInfo unavailable for {convo_label}, \
-                         requesting refresh and retrying ({retries_left} retries left)"
-                    );
-
-                    // Request a GroupInfo refresh from other devices via SSE
-                    if let Err(refresh_err) =
-                        self.request_group_info_refresh(service, convo_id).await
-                    {
-                        warn!(
-                            "try_external_commit: failed to request GroupInfo refresh for {convo_label}: {refresh_err}"
-                        );
-                        return Err(e);
-                    }
-
-                    info!(
-                        "try_external_commit: GroupInfo refresh requested for {convo_label}, \
-                         waiting 5s for iOS devices to publish"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-
-                    // Retry fetch
-                    match self.fetch_group_info(service, convo_id).await {
-                        Ok(info) => {
-                            info!("try_external_commit: GroupInfo now available for {convo_label} after refresh");
-                            info
-                        }
-                        Err(retry_err) => {
-                            warn!(
-                                "try_external_commit: GroupInfo still unavailable for {convo_label} after refresh: {retry_err}"
-                            );
-                            return Err(retry_err);
-                        }
-                    }
-                }
-                Err(e) => return Err(e),
-            };
-
-            let group_info_bytes = BASE64
-                .decode(&group_info_b64)
-                .map_err(|e| CatmosError::Other(format!("Invalid base64 groupInfo: {e}")))?;
-
-            info!(
-                "try_external_commit: decoded groupInfo for {convo_label} — {} bytes",
-                group_info_bytes.len()
-            );
-
-            // 2. Create external commit
-            let identity = did.as_bytes().to_vec();
-            let ext_result = self.with_context(|ctx| {
-                ctx.create_external_commit(group_info_bytes.clone(), identity)
-            })?;
-
-            debug!(
-                "Created external commit for {convo_label} ({} bytes), group_id={}",
-                ext_result.commit_data.len(),
-                hex::encode(&ext_result.group_id)
-            );
-
-            // 3. Send the commit to the server (with GroupInfo so other clients can join).
-            //
-            // Build CommitGroupChange<'static> directly (via
-            // `chat::service::build_commit_group_change`) to bypass the
-            // double-encoding trap in `catbird_atproto::catbird::mls_chat::
-            // commit_group_change::InputData`. That wrapper types bytes fields
-            // as `Option<String>` and maps them via `bytes::Bytes::from(String)`
-            // which takes the UTF-8 bytes of the string verbatim — passing a
-            // pre-base64-encoded string (the old pattern here) resulted in
-            // `{"$bytes": base64(ASCII-of-base64)}` on the wire, which the
-            // server then decodes into ASCII-of-base64 garbage instead of the
-            // raw commit. That's the root of the MLS-joining blocker tracked
-            // in `project_catmos_cli_status.md`. See #64 commit for the full
-            // rationale; the fix applies identically to this external-commit
-            // path.
-
-            // Get confirmation tag from the new local group state after external commit
-            let tag_bytes = self
-                .with_context(|ctx| ctx.get_confirmation_tag(ext_result.group_id.clone()))
-                .ok();
-
-            let req = crate::chat::service::build_commit_group_change(
-                convo_id,
-                "externalCommit",
-                Some(ext_result.commit_data.clone()),
-                None, // welcome: none for externalCommit (server
-                // enforce_non_add_action_contract rejects it)
-                ext_result.group_info.clone(),
-                tag_bytes,
-                None, // member_dids: none for externalCommit (same gate)
-                None, // idempotency_key
-            );
-
-            match service
-                .xrpc_procedure::<_, serde_json::Value>("blue.catbird.chat.submitTransition", &req)
-                .await
-            {
-                Ok(_) => {
-                    // Server accepted — merge the pending external join locally
-                    // to finalize the new group state (spec compliance).
-                    match self
-                        .with_context(|ctx| ctx.merge_pending_commit(ext_result.group_id.clone()))
-                    {
-                        Ok(result) => {
-                            info!(
-                                "Joined conversation {convo_id} via external commit (epoch {})",
-                                result.new_epoch
-                            );
-                        }
-                        Err(e) => {
-                            // Non-fatal: the group state may still be usable after
-                            // the next sync processes the commit we just sent.
-                            warn!(
-                                "merge_pending_commit failed after external commit for {convo_label}: {e}"
-                            );
-                        }
-                    }
-                    return Ok(());
-                }
-                Err(e) => {
-                    // Discard the pending join to avoid orphaned crypto state
-                    warn!("External commit rejected for {convo_label}: {e}");
-                    if let Err(discard_err) = self
-                        .with_context(|ctx| ctx.discard_pending_external_join(ext_result.group_id))
-                    {
-                        warn!("Failed to discard pending join: {discard_err}");
-                    }
-
-                    // On 409 (epoch conflict), retry with fresh GroupInfo
-                    if Self::is_epoch_conflict(&e) && retries_left > 0 {
-                        retries_left -= 1;
-                        warn!(
-                            "try_external_commit: 409 epoch conflict for {convo_label}, \
-                             retrying with fresh GroupInfo ({retries_left} retries left)"
-                        );
-                        continue;
-                    }
-
-                    return Err(e);
-                }
-            }
-        }
-    }
-
-    /// Check whether an error indicates a 409 epoch conflict.
-    fn is_epoch_conflict(err: &CatmosError) -> bool {
-        let msg = err.to_string();
-        msg.contains("returned 409") || msg.contains("EpochMismatch")
     }
 
     /// Fetch the base64-encoded GroupInfo for a conversation from the server.
@@ -631,32 +436,6 @@ impl MlsManager {
         }
         Ok(None)
     }
-
-    /// Ask the server to request a GroupInfo refresh from other devices.
-    /// This sends an SSE event so that iOS clients can publish fresh GroupInfo.
-    async fn request_group_info_refresh(
-        &self,
-        service: &ChatService,
-        convo_id: &str,
-    ) -> Result<()> {
-        let req = serde_json::json!({
-            "convoId": convo_id,
-            "action": "refreshGroupInfo"
-        });
-        let _: serde_json::Value = service
-            .xrpc_procedure("blue.catbird.chat.submitTransition", &req)
-            .await?;
-        info!(
-            "request_group_info_refresh: sent refreshGroupInfo for {}",
-            &convo_id[..12.min(convo_id.len())]
-        );
-        Ok(())
-    }
-
-    // `decrypt_group_metadata` (legacy 0xff00 plaintext reader) removed in
-    // Phase F. Encrypted metadata is fetched via
-    // `chat/metadata.rs::bootstrap_group_metadata` which decodes the
-    // ciphertext blob from the DS using the per-epoch exporter-derived key.
 
     /// Main entry point: ensure this device is registered and has joined all
     /// available conversations.
@@ -801,23 +580,29 @@ impl ChatService {
                 continue;
             }
 
-            info!(
-                "join_missing_conversations: {convo_label} — still no local MLS state, attempting external commit"
-            );
-            match self
-                .mls
-                .join_via_external_commit(self, &convo.group_id, did)
-                .await
-            {
-                Ok(()) => {
-                    joined += 1;
-                    info!("join_missing_conversations: {convo_label} — joined via external commit");
+            info!("join_missing_conversations: {convo_label} — checking retained Welcome");
+            match self.mls.fetch_pending_welcome(self, &convo.group_id).await {
+                Ok(Some(welcome_b64)) => match self.mls.process_welcome_b64(&welcome_b64, did) {
+                    Ok(_) => {
+                        joined += 1;
+                        info!("join_missing_conversations: {convo_label} — joined via Welcome");
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        warn!(
+                            "join_missing_conversations: {convo_label} — Welcome join failed: {e}"
+                        );
+                    }
+                },
+                Ok(None) => {
+                    skipped += 1;
+                    debug!(
+                        "join_missing_conversations: {convo_label} — no Welcome available; awaiting invite"
+                    );
                 }
                 Err(e) => {
                     failed += 1;
-                    warn!(
-                        "join_missing_conversations: {convo_label} — external commit failed: {e}"
-                    );
+                    warn!("join_missing_conversations: {convo_label} — Welcome lookup failed: {e}");
                 }
             }
         }

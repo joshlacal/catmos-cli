@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 /// Canonical sequence owns confirmed display order. Zero represents an
 /// unconfirmed or legacy row, retained at the end in timestamp/ID order.
+#[allow(dead_code)]
 pub(crate) fn message_order_key<'a>(
     sequence: u64,
     timestamp: &'a DateTime<Utc>,

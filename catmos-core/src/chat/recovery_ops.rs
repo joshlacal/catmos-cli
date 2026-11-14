@@ -51,8 +51,7 @@ fn is_remote_data_error_str(msg: &str) -> bool {
 
 /// Phase 2.5 (`docs/plans/phase-2-5-indirect-funneling.md` §3): resolve the
 /// candidate `new_group_id` that this client will race-bootstrap to. Mirrors
-/// `MLSOrchestrator::record_reset_requested` in
-/// `catbird-mls/src/orchestrator/recovery.rs:1430-1456`.
+/// `record_reset_requested` in `catbird-mls/src/orchestrator/recovery.rs:1430-1456`.
 ///
 /// - When the server supplied a non-empty `expected_new_mls_group_id` (the
 ///   admin/bootstrap direct flow), use it as-is — the server has authority.
@@ -1011,16 +1010,13 @@ impl ChatService {
     /// `resetRequestedEvent` SSE event. Called from the WebSocket layer when a
     /// `WsEvent::ResetRequested` arrives.
     ///
-    /// **Architectural note.** catmos-cli does not instantiate
-    /// `MLSOrchestrator`; it talks to `MLSContext` directly via
-    /// `MlsManager::with_context`. The orchestrator-side equivalent of this
-    /// function is `MLSOrchestrator::record_reset_requested` in
-    /// `catbird-mls/src/orchestrator/recovery.rs:1387`. We mirror its
-    /// observable contract here (idempotency on `(convo_id, generation)`,
-    /// candidate-id minting when `expected_new_mls_group_id` is `None`,
-    /// `RESET_PENDING` persistence + tracker clears) so a future refactor
-    /// that introduces an orchestrator instance can drop in
-    /// `record_reset_requested` and delete this helper.
+    /// **Architectural note.** Primary flows run through `CatbirdMlsClient`;
+    /// the legacy fallback path talks to `MLSContext` directly via
+    /// `MlsManager::with_context` and mirrors `record_reset_requested` in
+    /// `catbird-mls/src/orchestrator/recovery.rs:1387` (idempotency on
+    /// `(convo_id, generation)`, candidate-id minting when
+    /// `expected_new_mls_group_id` is `None`, `RESET_PENDING` persistence +
+    /// tracker clears).
     ///
     /// **`expected_new_mls_group_id == None` is the Phase 2.5 case** — the
     /// server never mints group ids for indirect triggers (locked decision
@@ -1048,7 +1044,7 @@ impl ChatService {
     ) {
         // Idempotency check: if we already persisted RESET_PENDING at this
         // generation, drop the duplicate. Mirrors
-        // `MLSOrchestrator::record_reset_requested` recovery.rs:1400-1411.
+        // `record_reset_requested` recovery.rs:1400-1411.
         match self.db.get_recovery_flags(convo_id).await {
             Ok(flags) => {
                 if let Some(payload) = flags.reset.as_ref() {

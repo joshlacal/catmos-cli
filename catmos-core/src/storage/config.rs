@@ -1,8 +1,23 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::{CatmosError, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedAccountInfo {
+    pub did: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    pub dir_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedAccountMeta {
+    did: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handle: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -44,7 +59,7 @@ impl Default for Config {
 }
 
 impl Config {
-    /// XDG config directory: ~/.config/catmos/
+    /// XDG config directory: `~/.config/catmos-cli/` (or platform equivalent).
     pub fn config_dir() -> Result<PathBuf> {
         let dir = dirs::config_dir()
             .ok_or_else(|| CatmosError::Config("Cannot determine config directory".into()))?
@@ -53,7 +68,7 @@ impl Config {
         Ok(dir)
     }
 
-    /// XDG data directory: ~/.local/share/catmos/
+    /// XDG data directory: `~/.local/share/catmos-cli/` (or platform equivalent).
     pub fn data_dir() -> Result<PathBuf> {
         let dir = dirs::data_dir()
             .ok_or_else(|| CatmosError::Config("Cannot determine data directory".into()))?
@@ -62,14 +77,220 @@ impl Config {
         Ok(dir)
     }
 
-    /// Per-account data directory, using SHA-256 hash of DID for the directory name.
-    pub fn account_data_dir(did: &str) -> Result<PathBuf> {
+    /// Compute the 16-hex-char directory key used under `{data_dir}/accounts/`.
+    pub fn account_dir_hash(did: &str) -> String {
+        let normalized = catbird_mls::client::normalize_account_did(did)
+            .unwrap_or_else(|_| did.trim().to_string());
         let mut hasher = Sha256::new();
-        hasher.update(did.as_bytes());
+        hasher.update(normalized.as_bytes());
         let hash = hex::encode(hasher.finalize());
-        let dir = Self::data_dir()?.join("accounts").join(&hash[..16]);
+        hash[..16].to_string()
+    }
+
+    /// Per-account data directory, using SHA-256 hash prefix of DID for the directory name.
+    pub fn account_data_dir(did: &str) -> Result<PathBuf> {
+        Self::account_data_dir_at(&Self::data_dir()?, did)
+    }
+
+    /// Per-account data directory rooted at an explicit `data_dir`.
+    pub fn account_data_dir_at(data_dir: &Path, did: &str) -> Result<PathBuf> {
+        let hash_prefix = Self::account_dir_hash(did);
+        let dir = data_dir.join("accounts").join(hash_prefix);
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+
+    /// Persist `{did, handle}` metadata inside `{data_dir}/accounts/{16-hex}/account.json` (`0o600` on Unix)
+    /// so `catmos accounts` and `catmos switch <handle>` can resolve saved accounts without opening SQLCipher.
+    pub fn save_account_metadata(did: &str, handle: Option<&str>) -> Result<()> {
+        let data_dir = Self::data_dir()?;
+        Self::save_account_metadata_at(&data_dir, did, handle)
+    }
+
+    pub fn canonicalize_did_input(raw: &str) -> Result<String> {
+        let bare = raw.trim().split('#').next().unwrap_or("").trim();
+        let mut parts = bare.splitn(3, ':');
+        let (Some(scheme), Some(method), Some(rest)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(CatmosError::Config(format!("Invalid DID `{raw}`")));
+        };
+        let pre = format!(
+            "{}:{}:{}",
+            scheme.to_ascii_lowercase(),
+            method.to_ascii_lowercase(),
+            rest
+        );
+        catbird_mls::client::normalize_account_did(&pre)
+            .map_err(|e| CatmosError::Config(format!("Invalid DID `{raw}`: {e}")))
+    }
+
+    pub fn save_account_metadata_at(
+        data_dir: &Path,
+        did: &str,
+        handle: Option<&str>,
+    ) -> Result<()> {
+        let canonical_did = Self::canonicalize_did_input(did)?;
+        let dir = Self::account_data_dir_at(data_dir, &canonical_did)?;
+        let clean_handle = handle
+            .map(|h| h.trim().trim_start_matches('@').trim().to_string())
+            .filter(|h| !h.is_empty());
+        let meta = PersistedAccountMeta {
+            did: canonical_did,
+            handle: clean_handle,
+        };
+        let path = dir.join("account.json");
+        let json = serde_json::to_vec_pretty(&meta)
+            .map_err(|e| CatmosError::Config(format!("Serialize account metadata: {e}")))?;
+        std::fs::write(&path, json)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(metadata) = std::fs::metadata(&path) {
+                let mut perms = metadata.permissions();
+                perms.set_mode(0o600);
+                let _ = std::fs::set_permissions(&path, perms);
+            }
+        }
+        Ok(())
+    }
+
+    /// Enumerate saved accounts under `{data_dir}/accounts/*`.
+    pub fn list_saved_accounts_at(
+        data_dir: &Path,
+        default_account: Option<&str>,
+    ) -> Result<Vec<SavedAccountInfo>> {
+        let accounts_dir = data_dir.join("accounts");
+        if !accounts_dir.exists() {
+            return Ok(Vec::new());
+        }
+        let normalized_default = default_account.and_then(|d| {
+            catbird_mls::client::normalize_account_did(d)
+                .ok()
+                .or_else(|| Some(d.trim().to_string()).filter(|s| !s.is_empty()))
+        });
+        let default_hash = normalized_default.as_deref().map(Self::account_dir_hash);
+
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&accounts_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let dir_hash = entry.file_name().to_string_lossy().to_string();
+            let meta_path = entry.path().join("account.json");
+            if let Ok(raw) = std::fs::read(&meta_path) {
+                if let Ok(parsed) = serde_json::from_slice::<PersistedAccountMeta>(&raw) {
+                    out.push(SavedAccountInfo {
+                        did: parsed.did,
+                        handle: parsed.handle,
+                        dir_hash,
+                    });
+                    continue;
+                }
+            }
+            if let (Some(ref def_did), Some(ref def_hash)) = (&normalized_default, &default_hash) {
+                if &dir_hash == def_hash {
+                    out.push(SavedAccountInfo {
+                        did: def_did.clone(),
+                        handle: None,
+                        dir_hash,
+                    });
+                    continue;
+                }
+            }
+            out.push(SavedAccountInfo {
+                did: format!("account:{dir_hash}"),
+                handle: None,
+                dir_hash,
+            });
+        }
+        out.sort_by(|a, b| a.did.cmp(&b.did));
+        Ok(out)
+    }
+
+    /// Resolve a `catmos switch <HANDLE_OR_DID>` argument to a canonical ATProto `did:...`.
+    /// Checks DID syntax first, then saved local accounts by handle, then ATProto HTTP
+    /// `com.atproto.identity.resolveHandle` across `resolver_base_urls`.
+    pub async fn resolve_switch_target(
+        input: &str,
+        saved_accounts: &[SavedAccountInfo],
+        resolver_base_urls: &[String],
+    ) -> Result<String> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(CatmosError::Config(
+                "Account handle or DID cannot be empty".into(),
+            ));
+        }
+
+        if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("did:") {
+            return Self::canonicalize_did_input(trimmed);
+        }
+
+        let clean_handle = trimmed.trim_start_matches('@').trim();
+        if clean_handle.is_empty() {
+            return Err(CatmosError::Config(format!("Invalid handle `{trimmed}`")));
+        }
+
+        if let Some(found) = saved_accounts.iter().find(|acc| {
+            acc.handle
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(clean_handle))
+                && acc.did.starts_with("did:")
+        }) {
+            return catbird_mls::client::normalize_account_did(&found.did)
+                .map_err(|e| CatmosError::Config(format!("Invalid saved DID: {e}")));
+        }
+
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| CatmosError::Network(format!("Build HTTP client: {e}")))?;
+
+        let mut last_err: Option<String> = None;
+        for base in resolver_base_urls {
+            let trimmed_base = base.trim().trim_end_matches('/');
+            if trimmed_base.is_empty() {
+                continue;
+            }
+            let url = format!("{trimmed_base}/xrpc/com.atproto.identity.resolveHandle");
+            match http
+                .get(&url)
+                .query(&[("handle", clean_handle)])
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(json) = resp.json::<serde_json::Value>().await {
+                        if let Some(did) = json.get("did").and_then(|v| v.as_str()) {
+                            return catbird_mls::client::normalize_account_did(did).map_err(|e| {
+                                CatmosError::Config(format!(
+                                    "Resolver returned invalid DID `{did}`: {e}"
+                                ))
+                            });
+                        }
+                    }
+                    last_err = Some(format!(
+                        "{trimmed_base} returned malformed resolveHandle JSON"
+                    ));
+                }
+                Ok(resp) => {
+                    last_err = Some(format!(
+                        "{trimmed_base} returned HTTP {}",
+                        resp.status().as_u16()
+                    ));
+                }
+                Err(err) => {
+                    last_err = Some(format!("{trimmed_base}: {err}"));
+                }
+            }
+        }
+
+        Err(CatmosError::Config(format!(
+            "Could not resolve handle `{clean_handle}` to a DID ({})",
+            last_err.unwrap_or_else(|| "no resolver configured".into())
+        )))
     }
 
     /// Load config from disk, falling back to defaults.
@@ -92,5 +313,66 @@ impl Config {
             toml::to_string_pretty(self).map_err(|e| CatmosError::Config(e.to_string()))?;
         std::fs::write(&path, contents)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{extract::Query, routing::get, Json, Router};
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn saved_accounts_and_switch_target_resolve_handles_and_dids_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let alice_did = "did:plc:alice1234567890abcdef";
+        let bob_did = "did:plc:bob9876543210fedcba";
+
+        Config::save_account_metadata_at(tmp.path(), alice_did, Some("@alice.bsky.social"))
+            .expect("save alice metadata");
+        let saved = Config::list_saved_accounts_at(tmp.path(), Some(alice_did))
+            .expect("list saved accounts");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].did, alice_did);
+        assert_eq!(saved[0].handle.as_deref(), Some("alice.bsky.social"));
+
+        // 1. Saved handle resolves offline without network calls (with or without leading '@').
+        let resolved_saved = Config::resolve_switch_target("@Alice.Bsky.Social", &saved, &[])
+            .await
+            .expect("resolve saved handle");
+        assert_eq!(resolved_saved, alice_did);
+
+        // 2. DID input normalizes directly without network calls.
+        let resolved_did = Config::resolve_switch_target("DID:WEB:Example.COM#dev-1", &saved, &[])
+            .await
+            .expect("resolve did:web");
+        assert_eq!(resolved_did, "did:web:example.com");
+
+        // 3. Unsaved handle resolves via com.atproto.identity.resolveHandle HTTP endpoint.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let app = Router::new().route(
+            "/xrpc/com.atproto.identity.resolveHandle",
+            get(
+                move |Query(params): Query<HashMap<String, String>>| async move {
+                    if params.get("handle").map(String::as_str) == Some("bob.example") {
+                        Json(serde_json::json!({ "did": bob_did }))
+                    } else {
+                        Json(serde_json::json!({}))
+                    }
+                },
+            ),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let resolved_http =
+            Config::resolve_switch_target("@bob.example", &saved, &[format!("http://{addr}")])
+                .await
+                .expect("resolve via HTTP");
+        assert_eq!(resolved_http, bob_did);
     }
 }

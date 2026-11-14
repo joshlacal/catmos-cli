@@ -15,7 +15,8 @@ rewrite_fixture() {
 
 rewrite_fixture \
   -e 's#path = "../catbird-mls"#path = "../.codex-workspaces/security-w1-catbird-mls-resolved-context"#' \
-  -e 's#path = "../catbird-atproto"#path = "../.codex-workspaces/catbird-atproto"#'
+  -e 's#path = "../catbird-atproto"#path = "../.codex-workspaces/catbird-atproto"#' \
+  -e 's#path = "../../dec1-w0/wave1-catbird-atproto"#path = "../.codex-workspaces/catbird-atproto"#'
 
 run_expect_failure() {
   local output status

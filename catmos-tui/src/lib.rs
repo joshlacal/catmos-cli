@@ -385,160 +385,199 @@ async fn main_loop(
 
         // Handle events
         if let Some(event) = events.next().await {
-            match event {
-                AppEvent::Key(key) => {
-                    // Only handle key press events (not release/repeat)
-                    if key.kind != KeyEventKind::Press {
-                        continue;
-                    }
-
-                    match app.screen {
-                        Screen::Chat => handle_chat_key(app, key, &event_tx).await,
-                        Screen::CommandPalette => {
-                            // Command palette is a future enhancement
-                            if map_key(key) == Action::Cancel {
-                                app.screen = Screen::Chat;
-                            }
-                        }
-                        Screen::NewConvo => {
-                            // New convo screen is a future enhancement
-                            if map_key(key) == Action::Cancel {
-                                app.screen = Screen::Chat;
-                            }
-                        }
-                    }
-                }
-                AppEvent::Tick => {
-                    // Nothing to do on tick for now (future: refresh, animate)
-                }
-                AppEvent::ChatMessage(msg) => {
-                    // Persist to SQLCipher so it survives conversation switches
-                    if let Err(e) = app.service.db.store_message(&msg).await {
-                        error!("Failed to store WS message {}: {e}", msg.id);
-                    }
-                    // Append to in-memory list if it belongs to the active conversation
-                    if let Some(convo) = app.active_conversation() {
-                        if msg.convo_id == convo.conversation_id {
-                            app.messages.push(msg);
-                        }
-                    }
-                }
-                AppEvent::EpochAdvanced {
-                    convo_id,
-                    new_epoch,
-                } => {
-                    info!(
-                        "Epoch advanced for {} to {new_epoch}",
-                        &convo_id[..12.min(convo_id.len())]
-                    );
-                    // Non-blocking: messages arrive via WebSocket ChatMessage events
-                }
-                AppEvent::ConvoListUpdated(convos) => {
-                    app.set_status(format!("list refreshed · {} conversations", convos.len()));
-                    app.conversations = convos;
-                }
-                AppEvent::GroupReset {
-                    convo_id,
-                    new_group_id,
-                    reset_generation,
-                } => {
-                    let label = &convo_id[..12.min(convo_id.len())];
-                    info!(
-                        "Group reset for {} to {} (gen {}) — persisting RESET_PENDING",
-                        label,
-                        &new_group_id[..12.min(new_group_id.len())],
-                        reset_generation
-                    );
-                    // Spec §8.6: persist the RESET_PENDING payload so the
-                    // next deferred-recovery cycle (Phase 1) adopts the new
-                    // group id. We do NOT call External Commit inline here —
-                    // that's the deferred-recovery loop's job, which already
-                    // gates on RecoveryTracker / circuit breaker.
-                    let svc = Arc::clone(&app.service);
-                    let cid = convo_id.clone();
-                    let new_gid = new_group_id.clone();
-                    tokio::spawn(async move {
-                        svc.handle_group_reset_event(&cid, &new_gid, reset_generation)
-                            .await;
-                    });
-                    app.set_status("recovery pending · waiting for canonical reset flow");
-                }
-                AppEvent::ResetRequested {
-                    convo_id,
-                    crypto_session_id,
-                    generation,
-                    trigger,
-                    request_event_id,
-                    expected_new_mls_group_id,
-                } => {
-                    let label = &convo_id[..12.min(convo_id.len())];
-                    info!(
-                        phase_2_5_path = "request_only",
-                        "Reset requested for {} (gen {}, trigger {}) — persisting RESET_PENDING",
-                        label,
-                        generation,
-                        trigger
-                    );
-                    // Phase 2.5 (plan §3, §5 Stage 2): persist RESET_PENDING so
-                    // the existing deferred-recovery loop drives the
-                    // first-responder bootstrap. We do NOT call External
-                    // Commit inline — same invariant as `GroupReset`.
-                    let svc = Arc::clone(&app.service);
-                    let cid = convo_id.clone();
-                    let csid = crypto_session_id.clone();
-                    let trig = trigger.clone();
-                    let req_id = request_event_id.clone();
-                    let exp = expected_new_mls_group_id.clone();
-                    tokio::spawn(async move {
-                        svc.handle_reset_requested_event(
-                            &cid,
-                            &csid,
-                            generation,
-                            &trig,
-                            &req_id,
-                            exp.as_deref(),
-                        )
-                        .await;
-                    });
-                    app.set_status("recovery requested · waiting for server transition");
-                }
-                AppEvent::TreeDiverged { convo_id } => {
-                    // Spec: treeChanged should NOT trigger an immediate External
-                    // Commit. Flag the conversation as NEEDS_REJOIN and let
-                    // deferred recovery (post-sync) handle it.
-                    let label = &convo_id[..12.min(convo_id.len())];
-                    warn!("Tree diverged for {label} — flagging NEEDS_REJOIN (deferred recovery)");
-                    let svc = Arc::clone(&app.service);
-                    let cid = convo_id.clone();
-                    tokio::spawn(async move {
-                        svc.flag_needs_rejoin(&cid).await;
-                    });
-                }
-                AppEvent::MessageSent(msg) => {
-                    app.set_status(format!("sent · seq {}", msg.seq));
-                    if let Some(convo) = app.active_conversation() {
-                        if msg.convo_id == convo.conversation_id {
-                            app.messages.push(msg);
-                            app.scroll_offset = 0;
-                        }
-                    }
-                }
-                AppEvent::SendFailed(e) => {
-                    error!("Send failed: {e}");
-                    app.set_status(format!("send paused: {e}"));
-                }
-                AppEvent::SyncCompleted => {
-                    // No-op: background sync now sends ConvoListUpdated directly
-                }
-                AppEvent::Error(e) => {
-                    error!("Event error: {e}");
-                    app.set_status(e);
-                }
-            }
+            dispatch_app_event(app, event, &event_tx).await;
         }
 
         if app.should_quit {
             return Ok(());
+        }
+    }
+}
+
+pub(crate) async fn dispatch_app_event(
+    app: &mut App,
+    event: AppEvent,
+    event_tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
+) {
+    match event {
+        AppEvent::Key(key) => {
+            // Only handle key press events (not release/repeat)
+            if key.kind != KeyEventKind::Press {
+                return;
+            }
+
+            match app.screen {
+                Screen::Chat => handle_chat_key(app, key, event_tx).await,
+                Screen::CommandPalette => {
+                    // Command palette is a future enhancement
+                    if map_key(key) == Action::Cancel {
+                        app.screen = Screen::Chat;
+                    }
+                }
+                Screen::NewConvo => {
+                    // New convo screen is a future enhancement
+                    if map_key(key) == Action::Cancel {
+                        app.screen = Screen::Chat;
+                    }
+                }
+            }
+        }
+        AppEvent::Tick => {
+            // Nothing to do on tick for now (future: refresh, animate)
+        }
+        AppEvent::ChatMessage(msg) => {
+            // Persist to SQLCipher so it survives conversation switches
+            if let Err(e) = app.service.db.store_message(&msg).await {
+                error!("Failed to store WS message {}: {e}", msg.id);
+            }
+            // Append to in-memory list if it belongs to the active conversation
+            let active_id = app.active_conversation().map(|c| c.conversation_id.clone());
+            if active_id.as_deref() == Some(msg.convo_id.as_str()) {
+                let seq = msg.seq;
+                let cid = msg.convo_id.clone();
+                app.messages.push(msg);
+                if seq > 0 {
+                    if let Err(e) = app.service.advance_read_state(&cid, seq).await {
+                        warn!("Failed to advance readState for {cid} to {seq}: {e}");
+                    }
+                }
+            }
+        }
+        AppEvent::EpochAdvanced {
+            convo_id,
+            new_epoch,
+        } => {
+            info!(
+                "Epoch advanced for {} to {new_epoch}",
+                &convo_id[..12.min(convo_id.len())]
+            );
+            let matches_active = convo_id.is_empty()
+                || app
+                    .active_conversation()
+                    .is_some_and(|c| c.conversation_id == convo_id || c.group_id == convo_id);
+            if matches_active {
+                reload_messages(app).await;
+            }
+            let svc = Arc::clone(&app.service);
+            let tx = event_tx.clone();
+            tokio::spawn(async move {
+                if let Ok(convos) = svc.fetch_conversations().await {
+                    let _ = tx.send(AppEvent::ConvoListUpdated(convos));
+                }
+            });
+        }
+        AppEvent::ConvoListUpdated(convos) => {
+            let prev_selected_id = app.active_conversation().map(|c| c.conversation_id.clone());
+            app.set_status(format!("list refreshed · {} conversations", convos.len()));
+            app.conversations = convos;
+            if let Some(selected_id) = prev_selected_id {
+                if let Some(idx) = app
+                    .conversations
+                    .iter()
+                    .position(|c| c.conversation_id == selected_id)
+                {
+                    app.active_convo = idx;
+                } else if !app.conversations.is_empty() {
+                    app.active_convo = app.active_convo.min(app.conversations.len() - 1);
+                } else {
+                    app.active_convo = 0;
+                    app.messages.clear();
+                }
+            }
+            if app.active_conversation().is_some() {
+                reload_messages(app).await;
+            }
+        }
+        AppEvent::GroupReset {
+            convo_id,
+            new_group_id,
+            reset_generation,
+        } => {
+            let label = &convo_id[..12.min(convo_id.len())];
+            info!(
+                "Group reset for {} to {} (gen {}) — persisting RESET_PENDING",
+                label,
+                &new_group_id[..12.min(new_group_id.len())],
+                reset_generation
+            );
+            let svc = Arc::clone(&app.service);
+            let cid = convo_id.clone();
+            let new_gid = new_group_id.clone();
+            tokio::spawn(async move {
+                svc.handle_group_reset_event(&cid, &new_gid, reset_generation)
+                    .await;
+            });
+            app.set_status("recovery pending · waiting for canonical reset flow");
+        }
+        AppEvent::ResetRequested {
+            convo_id,
+            crypto_session_id,
+            generation,
+            trigger,
+            request_event_id,
+            expected_new_mls_group_id,
+        } => {
+            let label = &convo_id[..12.min(convo_id.len())];
+            info!(
+                phase_2_5_path = "request_only",
+                "Reset requested for {} (gen {}, trigger {}) — persisting RESET_PENDING",
+                label,
+                generation,
+                trigger
+            );
+            let svc = Arc::clone(&app.service);
+            let cid = convo_id.clone();
+            let csid = crypto_session_id.clone();
+            let trig = trigger.clone();
+            let req_id = request_event_id.clone();
+            let exp = expected_new_mls_group_id.clone();
+            tokio::spawn(async move {
+                svc.handle_reset_requested_event(
+                    &cid,
+                    &csid,
+                    generation,
+                    &trig,
+                    &req_id,
+                    exp.as_deref(),
+                )
+                .await;
+            });
+            app.set_status("recovery requested · waiting for server transition");
+        }
+        AppEvent::TreeDiverged { convo_id } => {
+            let label = &convo_id[..12.min(convo_id.len())];
+            warn!("Tree diverged for {label} — flagging NEEDS_REJOIN (deferred recovery)");
+            let svc = Arc::clone(&app.service);
+            let cid = convo_id.clone();
+            tokio::spawn(async move {
+                svc.flag_needs_rejoin(&cid).await;
+            });
+        }
+        AppEvent::MessageSent(msg) => {
+            app.set_status(format!("sent · seq {}", msg.seq));
+            let active_id = app.active_conversation().map(|c| c.conversation_id.clone());
+            if active_id.as_deref() == Some(msg.convo_id.as_str()) {
+                let seq = msg.seq;
+                let cid = msg.convo_id.clone();
+                app.messages.push(msg);
+                app.scroll_offset = 0;
+                if seq > 0 {
+                    if let Err(e) = app.service.advance_read_state(&cid, seq).await {
+                        warn!("Failed to advance readState for {cid} to {seq}: {e}");
+                    }
+                }
+            }
+        }
+        AppEvent::SendFailed(e) => {
+            error!("Send failed: {e}");
+            app.set_status(format!("send paused: {e}"));
+        }
+        AppEvent::SyncCompleted => {
+            // No-op: background sync now sends ConvoListUpdated directly
+        }
+        AppEvent::Error(e) => {
+            error!("Event error: {e}");
+            app.set_status(e);
         }
     }
 }
@@ -625,8 +664,15 @@ async fn reload_messages(app: &mut App) {
         let convo_id = convo.conversation_id.clone();
         match app.service.load_local_messages(&convo_id, 50).await {
             Ok(msgs) => {
+                let max_seq =
+                    catmos_core::chat::service::ChatService::max_viewed_message_seq(&msgs);
                 app.set_status(format!("read · {} messages", msgs.len()));
                 app.messages = msgs;
+                if let Some(seq) = max_seq {
+                    if let Err(e) = app.service.advance_read_state(&convo_id, seq).await {
+                        warn!("Failed to advance readState for {convo_id} to {seq}: {e}");
+                    }
+                }
             }
             Err(e) => {
                 error!("Failed to load messages from local DB: {e}");
@@ -686,5 +732,166 @@ fn parse_ws_plaintext(plaintext: &str) -> catmos_core::types::MessageContent {
         }
     } else {
         catmos_core::types::MessageContent::Text(plaintext.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tui_event_tests {
+    use super::*;
+    use catmos_core::auth::AuthMethod;
+    use catmos_core::chat::service::ChatService;
+    use catmos_core::mls::MlsManager;
+    use catmos_core::storage::aliases::AliasStore;
+    use catmos_core::storage::config::Config;
+    use catmos_core::storage::db::Database;
+    use catmos_core::types::{Conversation, Message, MessageContent};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::RwLock;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    fn sample_convo(id: &str) -> Conversation {
+        Conversation {
+            conversation_id: id.to_string(),
+            group_id: format!("grp-{id}"),
+            name: Some(format!("Convo {id}")),
+            description: None,
+            creator: "did:plc:z72i7hdynmk6r22z27h6tvur".to_string(),
+            epoch: 1,
+            cipher_suite: "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519".to_string(),
+            members: Vec::new(),
+            created_at: chrono::Utc::now(),
+            last_message_at: None,
+            unread_count: 0,
+            alias: None,
+            metadata_version: None,
+            metadata_blob_locator: None,
+            avatar_blob_locator: None,
+            avatar_bytes: None,
+            avatar_content_type: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn convo_list_updated_and_epoch_advanced_reload_active_messages_and_advance_read_state() {
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let suffix = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("catmos-tui-test-{}-{suffix}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir test root");
+
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let db = Arc::new(
+            Database::open(
+                &root.join("tui-test.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .expect("open db"),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: did.to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock-session".to_string(),
+            },
+            None,
+            Arc::new(MlsManager::new(&root.join("mls"), did).expect("open mls")),
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+
+        let advances = Arc::new(std::sync::Mutex::new(Vec::<(String, u64)>::new()));
+        let advances_ref = Arc::clone(&advances);
+        service
+            .set_read_state_override_for_testing(Some(Arc::new(move |cid, seq| {
+                advances_ref.lock().unwrap().push((cid.to_string(), seq));
+                Ok(catmos_core::MailboxReadStateRecord {
+                    conversation_id: cid.to_string(),
+                    read_through_seq: seq,
+                    updated_at: "2026-11-14T10:00:00Z".to_string(),
+                })
+            })))
+            .await;
+
+        let c1 = sample_convo("convo-alpha");
+        let c2 = sample_convo("convo-beta");
+        db.store_conversation(&c1).await.expect("store c1");
+        db.store_conversation(&c2).await.expect("store c2");
+
+        let mut app = App::new(Arc::clone(&service), true, false);
+        app.conversations = vec![c1.clone(), c2.clone()];
+        app.select_conversation(1); // Select convo-beta
+        assert_eq!(
+            app.active_conversation()
+                .map(|c| c.conversation_id.as_str()),
+            Some("convo-beta")
+        );
+
+        // Seed an incoming message at seq=12 in SQLCipher for convo-beta.
+        let m12 = Message {
+            id: "msg-12".to_string(),
+            convo_id: "convo-beta".to_string(),
+            sender_did: Some("did:plc:bob456".to_string()),
+            content: MessageContent::Text("hello from ConvoListUpdated".to_string()),
+            epoch: 2,
+            seq: 12,
+            created_at: chrono::Utc::now(),
+        };
+        db.store_message(&m12).await.expect("store m12");
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // ConvoListUpdated reorders convo-beta to index 0; App must preserve selection,
+        // reload convo-beta messages, and advance OwnerMailbox readState to seq=12.
+        dispatch_app_event(
+            &mut app,
+            AppEvent::ConvoListUpdated(vec![c2.clone(), c1.clone()]),
+            &tx,
+        )
+        .await;
+        assert_eq!(app.active_convo, 0);
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].id, "msg-12");
+        assert_eq!(
+            advances.lock().unwrap().as_slice(),
+            &[("convo-beta".to_string(), 12)]
+        );
+
+        // Seed a newer message at seq=19 and fire EpochAdvanced for convo-beta:
+        // active thread must immediately reload and advance readState to 19.
+        let m19 = Message {
+            id: "msg-19".to_string(),
+            convo_id: "convo-beta".to_string(),
+            sender_did: Some("did:plc:bob456".to_string()),
+            content: MessageContent::Text("hello from EpochAdvanced".to_string()),
+            epoch: 3,
+            seq: 19,
+            created_at: chrono::Utc::now(),
+        };
+        db.store_message(&m19).await.expect("store m19");
+
+        dispatch_app_event(
+            &mut app,
+            AppEvent::EpochAdvanced {
+                convo_id: "convo-beta".to_string(),
+                new_epoch: 19,
+            },
+            &tx,
+        )
+        .await;
+        assert_eq!(app.messages.len(), 2);
+        assert!(app.messages.iter().any(|m| m.id == "msg-19"));
+        assert_eq!(
+            advances.lock().unwrap().as_slice(),
+            &[
+                ("convo-beta".to_string(), 12),
+                ("convo-beta".to_string(), 19),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
