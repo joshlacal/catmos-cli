@@ -5,9 +5,9 @@ resolver = "2"
 [workspace.dependencies]
 catmos-core = { path = "catmos-core" }
 catmos-tui = { path = "catmos-tui" }
-catbird-mls = { path = "../y9b-catbird-mls", package = "catbird_mls" }
-catbird-atproto = { path = "../../dec1-w0/wave1-catbird-atproto", features = ["streaming"] }
-atproto-spaces = { path = "../../dec1-w0/wave1-catbird-atproto/atproto-spaces" }
+catbird-mls = { path = "../catbird-mls", package = "catbird_mls" }
+catbird-atproto = { path = "../catbird-atproto", features = ["streaming"] }
+atproto-spaces = { path = "../catbird-atproto/atproto-spaces" }
 jacquard = { version = "0.13.0", git = "https://tangled.org/nonbinary.computer/jacquard", rev = "3287244a99262a361bd32873a871982da0a76c40" }
 jacquard-common = { version = "0.13.0", git = "https://tangled.org/nonbinary.computer/jacquard", rev = "3287244a99262a361bd32873a871982da0a76c40", features = ["websocket"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
@@ -19,7 +19,7 @@ thiserror = "2.0.21"
 anyhow = "1.0.104"
 bytes = { version = "1.12.1", features = ["serde"] }
 ulid = "3.0.0"
-labyrinth-protocol = { path = "../y9b-labyrinth/labyrinth-protocol" }
+labyrinth-protocol = { path = "../labyrinth/labyrinth-protocol" }
 p256 = { version = "0.13", features = ["ecdsa", "jwk"] }
 
 [patch.crates-io]
