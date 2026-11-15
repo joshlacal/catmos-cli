@@ -1,11 +1,7 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Instant;
-
 use catbird_atproto::blue_catbird::chat::subscribe_events::SubscribeEventsMessage;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite;
 use tracing::{debug, error, info, warn};
 
@@ -223,8 +219,6 @@ impl ChatService {
         let (tx, rx) = mpsc::unbounded_channel();
 
         // Clone what the background reconnect task needs
-        let mls = self.mls.clone();
-        let own_commits = self.own_commits.clone();
         let config = self.config.clone();
         let auth = self.auth.clone();
         let token_session = self.token_session.clone();
@@ -262,8 +256,7 @@ impl ChatService {
                                         SubscribeEventsMessage,
                                     >(body)
                                     {
-                                        let ws_event =
-                                            convert_event(event, &mls, &own_commits).await;
+                                        let ws_event = convert_event(event).await;
                                         if tx.send(ws_event).is_err() {
                                             debug!("WsEvent receiver dropped, stopping reader");
                                             return;
@@ -271,8 +264,7 @@ impl ChatService {
                                     } else if let Ok(event) =
                                         serde_json::from_slice::<SubscribeEventsMessage>(body)
                                     {
-                                        let ws_event =
-                                            convert_event(event, &mls, &own_commits).await;
+                                        let ws_event = convert_event(event).await;
                                         if tx.send(ws_event).is_err() {
                                             debug!("WsEvent receiver dropped, stopping reader");
                                             return;
@@ -483,16 +475,8 @@ async fn get_subscription_ticket_standalone(
     serde_json::from_slice::<SubscriptionTicketResponse>(&body_bytes)
         .map_err(|e| format!("Parse error: {e}"))
 }
-/// Convert a decoded `SubscribeEventsMessage` into a `WsEvent`, decrypting
-/// message ciphertext where applicable.
-///
-/// `own_commits` is checked for commit messages to prevent duplicate processing
-/// of our own commits received back via WebSocket (spec section 5.4).
-async fn convert_event(
-    event: SubscribeEventsMessage,
-    _mls: &Arc<crate::mls::MlsManager>,
-    _own_commits: &Arc<Mutex<HashMap<[u8; 32], Instant>>>,
-) -> WsEvent {
+/// Convert a decoded `SubscribeEventsMessage` into a `WsEvent`.
+async fn convert_event(event: SubscribeEventsMessage) -> WsEvent {
     match event {
         SubscribeEventsMessage::EventEnvelope(env) => match env.payload {
             catbird_atproto::blue_catbird::chat::ProtocolEventPayload::MessageAvailableEvent(

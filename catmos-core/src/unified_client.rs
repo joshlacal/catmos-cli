@@ -22,76 +22,136 @@ use rand::Rng as _;
 
 const CLI_KEYRING_SERVICE: &str = "blue.catbird.catmos-cli.clean-slate";
 
+enum CliKeyStoreBackend {
+    OsKeyring,
+    InMemory(Mutex<HashMap<String, Vec<u8>>>),
+    #[cfg(test)]
+    SimulatedUnavailable(String),
+}
+
 pub struct CliPlatformKeyStore {
-    use_os_keyring: bool,
-    memory: Mutex<HashMap<String, Vec<u8>>>,
+    backend: CliKeyStoreBackend,
     dpop: Mutex<HashMap<String, (String, i64)>>,
 }
 
 impl CliPlatformKeyStore {
+    /// Production OS-keyring-backed store. Fails closed (`Err(MLSError::Internal)`)
+    /// whenever the platform keyring is locked or unavailable — never falls back
+    /// to an in-memory map (`B9`).
     pub fn new_os_keyring() -> Self {
         Self {
-            use_os_keyring: true,
-            memory: Mutex::new(HashMap::new()),
+            backend: CliKeyStoreBackend::OsKeyring,
             dpop: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn new_in_memory() -> Self {
         Self {
-            use_os_keyring: false,
-            memory: Mutex::new(HashMap::new()),
+            backend: CliKeyStoreBackend::InMemory(Mutex::new(HashMap::new())),
+            dpop: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new_simulated_unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            backend: CliKeyStoreBackend::SimulatedUnavailable(reason.into()),
             dpop: Mutex::new(HashMap::new()),
         }
     }
 
     fn read_secret(&self, label: &str) -> Result<Option<Vec<u8>>, MLSError> {
-        if self.use_os_keyring {
-            if let Ok(entry) = crate::native_keyring::entry(CLI_KEYRING_SERVICE, label) {
+        match &self.backend {
+            CliKeyStoreBackend::OsKeyring => {
+                let entry =
+                    crate::native_keyring::entry(CLI_KEYRING_SERVICE, label).map_err(|e| {
+                        MLSError::Internal(format!(
+                            "OS keyring unavailable for `{label}` (fail-closed): {e}"
+                        ))
+                    })?;
                 match entry.get_password() {
                     Ok(b64) => {
                         let bytes = BASE64_STANDARD.decode(b64.trim()).map_err(|e| {
                             MLSError::Internal(format!("decode keyring `{label}`: {e}"))
                         })?;
-                        return Ok(Some(bytes));
+                        Ok(Some(bytes))
                     }
-                    Err(keyring::Error::NoEntry) => return Ok(None),
-                    Err(_) => {}
+                    Err(keyring::Error::NoEntry) => Ok(None),
+                    Err(e) => Err(MLSError::Internal(format!(
+                        "OS keyring read failed for `{label}` (fail-closed): {e}"
+                    ))),
                 }
             }
+            CliKeyStoreBackend::InMemory(memory) => {
+                let guard = memory
+                    .lock()
+                    .map_err(|_| MLSError::Internal("keystore mutex poisoned".to_string()))?;
+                Ok(guard.get(label).cloned())
+            }
+            #[cfg(test)]
+            CliKeyStoreBackend::SimulatedUnavailable(reason) => Err(MLSError::Internal(format!(
+                "OS keyring read failed for `{label}` (fail-closed): {reason}"
+            ))),
         }
-        let guard = self
-            .memory
-            .lock()
-            .map_err(|_| MLSError::Internal("keystore mutex poisoned".to_string()))?;
-        Ok(guard.get(label).cloned())
     }
 
     fn write_secret(&self, label: &str, bytes: &[u8]) -> Result<(), MLSError> {
-        if self.use_os_keyring {
-            if let Ok(entry) = crate::native_keyring::entry(CLI_KEYRING_SERVICE, label) {
+        match &self.backend {
+            CliKeyStoreBackend::OsKeyring => {
+                let entry =
+                    crate::native_keyring::entry(CLI_KEYRING_SERVICE, label).map_err(|e| {
+                        MLSError::Internal(format!(
+                            "OS keyring unavailable for `{label}` (fail-closed): {e}"
+                        ))
+                    })?;
                 let encoded = BASE64_STANDARD.encode(bytes);
-                if entry.set_password(&encoded).is_ok() {
-                    return Ok(());
-                }
+                entry.set_password(&encoded).map_err(|e| {
+                    MLSError::Internal(format!(
+                        "OS keyring write failed for `{label}` (fail-closed): {e}"
+                    ))
+                })
             }
+            CliKeyStoreBackend::InMemory(memory) => {
+                let mut guard = memory
+                    .lock()
+                    .map_err(|_| MLSError::Internal("keystore mutex poisoned".to_string()))?;
+                guard.insert(label.to_string(), bytes.to_vec());
+                Ok(())
+            }
+            #[cfg(test)]
+            CliKeyStoreBackend::SimulatedUnavailable(reason) => Err(MLSError::Internal(format!(
+                "OS keyring write failed for `{label}` (fail-closed): {reason}"
+            ))),
         }
-        let mut guard = self
-            .memory
-            .lock()
-            .map_err(|_| MLSError::Internal("keystore mutex poisoned".to_string()))?;
-        guard.insert(label.to_string(), bytes.to_vec());
-        Ok(())
     }
 
-    fn delete_secret(&self, label: &str) {
-        if self.use_os_keyring {
-            if let Ok(entry) = crate::native_keyring::entry(CLI_KEYRING_SERVICE, label) {
-                let _ = entry.delete_credential();
+    fn delete_secret(&self, label: &str) -> Result<(), MLSError> {
+        match &self.backend {
+            CliKeyStoreBackend::OsKeyring => {
+                let entry =
+                    crate::native_keyring::entry(CLI_KEYRING_SERVICE, label).map_err(|e| {
+                        MLSError::Internal(format!(
+                            "OS keyring unavailable for `{label}` (fail-closed): {e}"
+                        ))
+                    })?;
+                match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                    Err(e) => Err(MLSError::Internal(format!(
+                        "OS keyring delete failed for `{label}` (fail-closed): {e}"
+                    ))),
+                }
             }
-        }
-        if let Ok(mut guard) = self.memory.lock() {
-            guard.remove(label);
+            CliKeyStoreBackend::InMemory(memory) => {
+                let mut guard = memory
+                    .lock()
+                    .map_err(|_| MLSError::Internal("keystore mutex poisoned".to_string()))?;
+                guard.remove(label);
+                Ok(())
+            }
+            #[cfg(test)]
+            CliKeyStoreBackend::SimulatedUnavailable(reason) => Err(MLSError::Internal(format!(
+                "OS keyring delete failed for `{label}` (fail-closed): {reason}"
+            ))),
         }
     }
 }
@@ -123,8 +183,8 @@ impl PlatformKeyStore for CliPlatformKeyStore {
     }
 
     fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
-        self.delete_secret(&format!("db-key:{account_did_hash}"));
-        self.delete_secret(&format!("sig:mls-signer:{account_did_hash}"));
+        self.delete_secret(&format!("db-key:{account_did_hash}"))?;
+        self.delete_secret(&format!("sig:mls-signer:{account_did_hash}"))?;
         if let Ok(mut guard) = self.dpop.lock() {
             guard.remove(&account_did_hash);
         }
@@ -2122,5 +2182,23 @@ mod tests {
             first_dev_id,
             "logout_and_retire must rotate the local UUIDv4 device identifier on next open"
         );
+    }
+
+    #[test]
+    fn cli_keystore_fails_closed_when_os_keyring_unavailable() {
+        let store = CliPlatformKeyStore::new_simulated_unavailable("secret-service bus locked");
+        let err = store
+            .load_or_create_db_key("0123456789abcdef".to_string())
+            .expect_err("locked OS keyring must fail closed without ephemeral RAM fallback");
+        assert!(err.to_string().contains("fail-closed"), "{err}");
+        assert!(store
+            .store_signature_keypair("mls-signer:test".to_string(), vec![1, 2, 3])
+            .is_err());
+        assert!(store
+            .load_signature_keypair("mls-signer:test".to_string())
+            .is_err());
+        assert!(store
+            .delete_account_keys("0123456789abcdef".to_string())
+            .is_err());
     }
 }

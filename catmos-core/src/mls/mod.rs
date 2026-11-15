@@ -1,6 +1,12 @@
-pub mod context;
-pub mod key_packages;
-pub mod onboarding;
+//! Keyring-backed SQLCipher key helper and MLS constants for `catmos-cli`.
+//!
+//! All live MLS group state, epoch progression, recovery, and Labyrinth sync
+//! execute inside `catbird_mls::client::CatbirdMlsClient` (`crate::unified_client`).
+
+use sha2::{Digest, Sha256};
+use tracing::{info, warn};
+
+use crate::error::{CatmosError, Result};
 
 pub const MLS_CIPHER_SUITE: &str = "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519";
 pub const DEFAULT_ATPROTO_PROXY_DID: &str = "did:web:chat.catbird.blue#atproto_mls";
@@ -13,5 +19,54 @@ pub fn atproto_proxy_header_value() -> String {
         .unwrap_or_else(|_| DEFAULT_ATPROTO_PROXY_DID.to_string())
 }
 
-pub use context::MlsManager;
-pub use onboarding::{DeviceInfo, GroupMetadata};
+/// Get or create a 64-character hex encryption key for the local `catmos.db` SQLCipher store.
+///
+/// Fails closed when the OS keyring is unavailable unless `CATMOS_TEST_KEYCHAIN_FALLBACK`
+/// is explicitly set in tests.
+pub fn get_or_create_db_key(did: &str) -> Result<String> {
+    if std::env::var_os("CATMOS_TEST_KEYCHAIN_FALLBACK").is_some() {
+        warn!("CATMOS_TEST_KEYCHAIN_FALLBACK active, using deterministic test DB key");
+        return Ok(derive_key_from_did(did));
+    }
+    let service = "catmos-mls-db";
+    let entry = crate::native_keyring::entry(service, did).map_err(|err| {
+        CatmosError::Storage(format!(
+            "System keychain entry failed for MLS DB key: {err}"
+        ))
+    })?;
+
+    match entry.get_password() {
+        Ok(existing) => {
+            info!("Loaded MLS DB key from system keychain");
+            Ok(existing)
+        }
+        Err(keyring::Error::NoEntry) => {
+            let key = generate_random_hex_key();
+            entry.set_password(&key).map_err(|err| {
+                CatmosError::Storage(format!("Failed to store MLS DB key in keychain: {err}"))
+            })?;
+            info!("Generated and stored new MLS DB key in system keychain");
+            Ok(key)
+        }
+        Err(err) => Err(CatmosError::Storage(format!(
+            "System keychain unavailable for MLS DB key: {err}"
+        ))),
+    }
+}
+
+fn generate_random_hex_key() -> String {
+    use rand::RngExt;
+    let mut rng = rand::rng();
+    let bytes: Vec<u8> = (0..32).map(|_| rng.random()).collect();
+    hex::encode(bytes)
+}
+
+fn derive_key_from_did(did: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(did.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub mod context {
+    pub use super::get_or_create_db_key;
+}

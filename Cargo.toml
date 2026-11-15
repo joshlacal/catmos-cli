@@ -7,11 +7,12 @@ catmos-core = { path = "catmos-core" }
 catmos-tui = { path = "catmos-tui" }
 catbird-mls = { path = "../catbird-mls", package = "catbird_mls" }
 catbird-atproto = { path = "../../dec1-w0/wave1-catbird-atproto", features = ["streaming"] }
+atproto-spaces = { path = "../../dec1-w0/wave1-catbird-atproto/atproto-spaces" }
 jacquard = { version = "0.13.0", git = "https://tangled.org/nonbinary.computer/jacquard", rev = "3287244a99262a361bd32873a871982da0a76c40" }
 jacquard-common = { version = "0.13.0", git = "https://tangled.org/nonbinary.computer/jacquard", rev = "3287244a99262a361bd32873a871982da0a76c40", features = ["websocket"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["raw_value"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 thiserror = "2.0.21"

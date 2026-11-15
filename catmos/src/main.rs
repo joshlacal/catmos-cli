@@ -8,7 +8,7 @@ use catmos_core::auth::app_password::AppPasswordAuth;
 use catmos_core::auth::oauth::OAuthAuth;
 use catmos_core::auth::restore_saved_auth;
 use catmos_core::chat::ChatService;
-use catmos_core::mls::{MlsManager, MLS_CIPHER_SUITE};
+use catmos_core::mls::MLS_CIPHER_SUITE;
 use catmos_core::storage::aliases::AliasStore;
 use catmos_core::storage::config::Config;
 use catmos_core::storage::db::Database;
@@ -287,18 +287,12 @@ async fn init_service() -> anyhow::Result<Arc<ChatService>> {
     };
     let _ = Config::save_account_metadata(&did, restored_handle);
 
-    let mls_dir = Config::data_dir()?.join("mls");
-    let mls = Arc::new(MlsManager::new(&mls_dir, &did)?);
-
     // Install the per-DID content-root key for the MLS field-level
     // encryption layer (`catbird_mls::field_encryption`). Materialized to
-    // `{config_dir}/mls-content-root/{sha256(did)}.key` on first call;
-    // shared between `MLSContext` and the `Database`
-    // write/read paths so encrypted rows round-trip.
+    // `{config_dir}/mls-content-root/{sha256(did)}.key` on first call so
+    // encrypted rows in `Database` round-trip.
     let content_root_key =
         catmos_core::storage::keys::load_or_create_content_root_key(&Config::config_dir()?, &did)?;
-    mls.context()
-        .set_content_root_key(content_root_key.clone())?;
     db.set_content_root_key(content_root_key);
 
     let aliases = Arc::new(RwLock::new(AliasStore::load()?));
@@ -317,7 +311,6 @@ async fn init_service() -> anyhow::Result<Arc<ChatService>> {
     let service = Arc::new(ChatService::new(
         auth,
         token_session,
-        mls.clone(),
         db.clone(),
         config,
         aliases,
@@ -1013,7 +1006,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 let svc = init_service().await?;
                 svc.fetch_conversations().await?;
                 let convo_id = svc.resolve_convo(&convo).await?;
-                match svc.get_epoch(&convo_id) {
+                match svc.get_epoch(&convo_id).await {
                     Ok(epoch) => println!("Local MLS epoch: {epoch}"),
                     Err(e) => println!("Failed to read local epoch: {e}"),
                 }
@@ -1029,7 +1022,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 let svc = init_service().await?;
                 svc.fetch_conversations().await?;
                 let convo_id = svc.resolve_convo(&convo).await?;
-                match svc.get_tree_hash(&convo_id) {
+                match svc.get_tree_hash(&convo_id).await {
                     Ok(hash) => println!("Tree hash: {}", hex::encode(&hash)),
                     Err(e) => println!("Failed to read tree hash: {e}"),
                 }

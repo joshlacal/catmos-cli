@@ -18,7 +18,6 @@ use tracing::{debug, error, info, warn};
 
 use catmos_core::auth::restore_saved_auth;
 use catmos_core::chat::service::ChatService;
-use catmos_core::mls::context::MlsManager;
 use catmos_core::storage::aliases::AliasStore;
 use catmos_core::storage::config::Config;
 use catmos_core::storage::db::Database;
@@ -51,18 +50,9 @@ pub async fn run() -> anyhow::Result<()> {
     let auth = restored.auth;
     let token_session = restored.token_session;
 
-    // ── 3. Initialize MLS ──────────────────────────────────────────────
-    let mls_dir = Config::data_dir()?.join("mls");
-    let mls = Arc::new(MlsManager::new(&mls_dir, &did)?);
-
-    // Install the per-DID content-root key for the field-level encryption
-    // layer. Same key file as the main binary (`{config_dir}/mls-content-
-    // root/{sha256(did)}.key`), so opening the TUI and the CLI back-to-back
-    // sees the same HMAC chain seed and decrypts each other's writes.
+    // ── 3. Install per-DID content-root key ────────────────────────────
     let content_root_key =
         catmos_core::storage::keys::load_or_create_content_root_key(&Config::config_dir()?, &did)?;
-    mls.context()
-        .set_content_root_key(content_root_key.clone())?;
     db.set_content_root_key(content_root_key);
 
     // ── 4. Create ChatService ──────────────────────────────────────────
@@ -80,7 +70,6 @@ pub async fn run() -> anyhow::Result<()> {
     let service = Arc::new(ChatService::new(
         auth,
         token_session,
-        mls.clone(),
         db.clone(),
         config.clone(),
         aliases,
@@ -740,7 +729,6 @@ mod tui_event_tests {
     use super::*;
     use catmos_core::auth::AuthMethod;
     use catmos_core::chat::service::ChatService;
-    use catmos_core::mls::MlsManager;
     use catmos_core::storage::aliases::AliasStore;
     use catmos_core::storage::config::Config;
     use catmos_core::storage::db::Database;
@@ -797,7 +785,6 @@ mod tui_event_tests {
                 session_cookie: "mock-session".to_string(),
             },
             None,
-            Arc::new(MlsManager::new(&root.join("mls"), did).expect("open mls")),
             Arc::clone(&db),
             Config::default(),
             Arc::new(RwLock::new(AliasStore::default())),
