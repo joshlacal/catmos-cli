@@ -24,6 +24,7 @@ const CLI_KEYRING_SERVICE: &str = "blue.catbird.catmos-cli.clean-slate";
 
 enum CliKeyStoreBackend {
     OsKeyring,
+    #[cfg(test)]
     InMemory(Mutex<HashMap<String, Vec<u8>>>),
     #[cfg(test)]
     SimulatedUnavailable(String),
@@ -45,6 +46,7 @@ impl CliPlatformKeyStore {
         }
     }
 
+    #[cfg(test)]
     pub fn new_in_memory() -> Self {
         Self {
             backend: CliKeyStoreBackend::InMemory(Mutex::new(HashMap::new())),
@@ -82,6 +84,7 @@ impl CliPlatformKeyStore {
                     ))),
                 }
             }
+            #[cfg(test)]
             CliKeyStoreBackend::InMemory(memory) => {
                 let guard = memory
                     .lock()
@@ -111,6 +114,7 @@ impl CliPlatformKeyStore {
                     ))
                 })
             }
+            #[cfg(test)]
             CliKeyStoreBackend::InMemory(memory) => {
                 let mut guard = memory
                     .lock()
@@ -141,6 +145,7 @@ impl CliPlatformKeyStore {
                     ))),
                 }
             }
+            #[cfg(test)]
             CliKeyStoreBackend::InMemory(memory) => {
                 let mut guard = memory
                     .lock()
@@ -605,14 +610,7 @@ impl CliPlatformTransport {
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| "https://swan.place".to_string());
             let body = serde_json::json!({
-                "didDoc": {
-                    "id": raw_did,
-                    "service": [{
-                        "id": "#atproto_pds",
-                        "type": "AtprotoPersonalDataServer",
-                        "serviceEndpoint": pds,
-                    }],
-                }
+                "didDoc": mock_did_doc_with_atproto_key(&raw_did, &pds)
             });
             return Ok(PlatformHttpResponse {
                 status: 200,
@@ -622,20 +620,13 @@ impl CliPlatformTransport {
         }
 
         if path.contains("plc.directory/") {
-            let did = path.rsplit('/').next().unwrap_or("did:plc:mock");
+            let did = percent_decode_str(path.rsplit('/').next().unwrap_or("did:plc:mock"));
             let pds = self
                 .pds_endpoint
                 .read()
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| "https://swan.place".to_string());
-            let doc = serde_json::json!({
-                "id": percent_decode_str(did),
-                "service": [{
-                    "id": "#atproto_pds",
-                    "type": "AtprotoPersonalDataServer",
-                    "serviceEndpoint": pds,
-                }],
-            });
+            let doc = mock_did_doc_with_atproto_key(&did, &pds);
             return Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
@@ -667,6 +658,92 @@ impl CliPlatformTransport {
             .lock()
             .map_err(|_| MLSError::Internal("mock space store mutex poisoned".to_string()))?;
 
+        if path.ends_with("/xrpc/com.atproto.sync.getRecord") {
+            let did = decode_query_param(query, "did").unwrap_or_default();
+            let col = decode_query_param(query, "collection").unwrap_or_default();
+            let rkey = decode_query_param(query, "rkey").unwrap_or_default();
+            if let Some(val) = state
+                .pds_records
+                .get(&(did.clone(), col.clone(), rkey.clone()))
+            {
+                let (_, dagcbor) = mock_record_cid_and_dagcbor(val)?;
+                let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
+                    &mock_did_p256_secret(&did),
+                    "#atproto",
+                );
+                let (_, car_bytes) = catbird_mls::labyrinth::repo_proof::build_repo_proof_car_v1(
+                    &did,
+                    "3lb2zzzzzzzzz",
+                    &[(format!("{col}/{rkey}"), dagcbor)],
+                    &signing_key,
+                )
+                .map_err(|e| MLSError::Internal(format!("build mock CARv1 proof: {e}")))?;
+                return Ok(PlatformHttpResponse {
+                    status: 200,
+                    headers: vec![PlatformHttpHeader {
+                        name: "content-type".to_string(),
+                        value: "application/vnd.ipld.car".to_string(),
+                    }],
+                    body: car_bytes,
+                });
+            }
+            return Ok(PlatformHttpResponse {
+                status: 404,
+                headers: Vec::new(),
+                body: b"{\"error\":\"RecordNotFound\"}".to_vec(),
+            });
+        }
+
+        if path.ends_with("/xrpc/com.atproto.repo.createRecord") {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}")).map_err(|e| {
+                    MLSError::Internal(format!("parse mock repo.createRecord: {e}"))
+                })?;
+            let repo = parsed
+                .get("repo")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let col = parsed
+                .get("collection")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let rkey = parsed
+                .get("rkey")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            if state
+                .pds_records
+                .contains_key(&(repo.clone(), col.clone(), rkey.clone()))
+            {
+                return Ok(PlatformHttpResponse {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: b"{\"error\":\"InvalidRequest\",\"message\":\"record already exists\"}"
+                        .to_vec(),
+                });
+            }
+            let rec = parsed
+                .get("record")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let (cid, _) = mock_record_cid_and_dagcbor(&rec)?;
+            state
+                .pds_records
+                .insert((repo.clone(), col.clone(), rkey.clone()), rec);
+            return Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "uri": format!("at://{repo}/{col}/{rkey}"),
+                    "cid": cid,
+                }))
+                .unwrap_or_default(),
+            });
+        }
+
         if path.ends_with("/xrpc/com.atproto.repo.putRecord") {
             let parsed: serde_json::Value =
                 serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}"))
@@ -686,37 +763,68 @@ impl CliPlatformTransport {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
-            if let Some(rec) = parsed.get("record") {
-                state
-                    .pds_records
-                    .insert((repo.clone(), col.clone(), rkey.clone()), rec.clone());
-            }
+            let rec = parsed
+                .get("record")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let (cid, _) = mock_record_cid_and_dagcbor(&rec)?;
+            state
+                .pds_records
+                .insert((repo.clone(), col.clone(), rkey.clone()), rec);
             return Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
                 body: serde_json::to_vec(&serde_json::json!({
                     "uri": format!("at://{repo}/{col}/{rkey}"),
-                    "cid": "bafyreimockpdsrecord000000000000000000000000000000",
+                    "cid": cid,
                 }))
                 .unwrap_or_default(),
+            });
+        }
+
+        if path.ends_with("/xrpc/com.atproto.repo.getRecord") {
+            let repo = decode_query_param(query, "repo").unwrap_or_default();
+            let col = decode_query_param(query, "collection").unwrap_or_default();
+            let rkey = decode_query_param(query, "rkey").unwrap_or_default();
+            if let Some(val) = state
+                .pds_records
+                .get(&(repo.clone(), col.clone(), rkey.clone()))
+            {
+                let (cid, _) = mock_record_cid_and_dagcbor(val)?;
+                return Ok(PlatformHttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "uri": format!("at://{repo}/{col}/{rkey}"),
+                        "cid": cid,
+                        "value": val,
+                    }))
+                    .unwrap_or_default(),
+                });
+            }
+            return Ok(PlatformHttpResponse {
+                status: 404,
+                headers: Vec::new(),
+                body: b"{\"error\":\"RecordNotFound\"}".to_vec(),
             });
         }
 
         if path.ends_with("/xrpc/com.atproto.repo.listRecords") {
             let repo = decode_query_param(query, "repo").unwrap_or_default();
             let col = decode_query_param(query, "collection").unwrap_or_default();
-            let records: Vec<serde_json::Value> = state
+            let mut records = Vec::new();
+            for ((r, c, rk), val) in state
                 .pds_records
                 .iter()
                 .filter(|((r, c, _), _)| r == &repo && c == &col)
-                .map(|((r, c, rk), val)| {
-                    serde_json::json!({
-                        "uri": format!("at://{r}/{c}/{rk}"),
-                        "cid": "bafyreimockpdsrecord000000000000000000000000000000",
-                        "value": val,
-                    })
-                })
-                .collect();
+            {
+                let (cid, _) = mock_record_cid_and_dagcbor(val)?;
+                records.push(serde_json::json!({
+                    "uri": format!("at://{r}/{c}/{rk}"),
+                    "cid": cid,
+                    "value": val,
+                }));
+            }
             return Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
@@ -1416,6 +1524,52 @@ impl Default for CliPlatformTransport {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[cfg(test)]
+fn mock_did_p256_secret(did: &str) -> atproto_spaces::kem::P256SecretKey {
+    use sha2::{Digest as _, Sha256};
+    for attempt in 0u32..128 {
+        let mut hash = Sha256::new();
+        hash.update(b"catmos-cli-mock-did-atproto-key\0");
+        hash.update(did.as_bytes());
+        hash.update(attempt.to_be_bytes());
+        if let Ok(secret) = atproto_spaces::kem::P256SecretKey::from_slice(&hash.finalize()) {
+            return secret;
+        }
+    }
+    panic!("mock DID P-256 key derivation exhausted");
+}
+
+#[cfg(test)]
+fn mock_did_doc_with_atproto_key(did: &str, pds: &str) -> serde_json::Value {
+    let multibase =
+        atproto_spaces::kem::encode_p256_did_key(&mock_did_p256_secret(did).public_key())
+            .strip_prefix("did:key:")
+            .expect("did:key prefix")
+            .to_string();
+    serde_json::json!({
+        "id": did,
+        "verificationMethod": [{
+            "id": format!("{did}#atproto"),
+            "type": "Multikey",
+            "controller": did,
+            "publicKeyMultibase": multibase,
+        }],
+        "service": [{
+            "id": format!("{did}#atproto_pds"),
+            "type": "AtprotoPersonalDataServer",
+            "serviceEndpoint": pds,
+        }],
+    })
+}
+
+#[cfg(test)]
+fn mock_record_cid_and_dagcbor(val: &serde_json::Value) -> Result<(String, Vec<u8>), MLSError> {
+    let (cid, dagcbor) =
+        catbird_mls::labyrinth::repo_proof::encode_atproto_json_record_dagcbor(val)
+            .map_err(|e| MLSError::Internal(format!("encode mock DAG-CBOR record: {e}")))?;
+    Ok((cid.to_string(), dagcbor))
 }
 
 impl PlatformTransport for CliPlatformTransport {

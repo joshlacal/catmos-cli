@@ -4,7 +4,6 @@ set -euo pipefail
 # No path overrides are accepted: production provenance comes only from this
 # tracked checkout and the sibling Cargo resolves from its own manifest.
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-sibling_root="$repo_root/../catbird-mls"
 manifest="$repo_root/scripts/canonical-sibling-provenance.env"
 
 if [[ $# -ne 0 ]]; then
@@ -15,7 +14,6 @@ fi
 [[ -f "$repo_root/Cargo.toml" ]] || { printf 'Cargo.toml not found: %s\n' "$repo_root/Cargo.toml" >&2; exit 1; }
 [[ -f "$manifest" ]] || { printf 'provenance manifest not found: %s\n' "$manifest" >&2; exit 1; }
 [[ -f "$repo_root/Cargo.lock" ]] || { printf 'tracked Cargo.lock not found: %s\n' "$repo_root/Cargo.lock" >&2; exit 1; }
-[[ -d "$sibling_root" ]] || { printf 'catbird-mls sibling not found: %s\n' "$sibling_root" >&2; exit 1; }
 
 manifest_value() {
   local key=$1 value
@@ -23,6 +21,14 @@ manifest_value() {
   [[ -n "$value" ]] || { printf 'missing provenance value: %s\n' "$key" >&2; exit 1; }
   printf '%s' "$value"
 }
+manifest_value_optional() {
+  local key=$1 fallback=$2 value
+  value=$(awk -F= -v key="$key" '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$manifest")
+  if [[ -n "$value" ]]; then printf '%s' "$value"; else printf '%s' "$fallback"; fi
+}
+sibling_rel=$(manifest_value_optional CATBIRD_MLS_SIBLING_DIR "../catbird-mls")
+sibling_root="$repo_root/$sibling_rel"
+[[ -d "$sibling_root" ]] || { printf 'catbird-mls sibling not found: %s\n' "$sibling_root" >&2; exit 1; }
 
 expected_commit=$(manifest_value CATBIRD_MLS_COMMIT)
 expected_child=$(manifest_value CATBIRD_MLS_CHILD)

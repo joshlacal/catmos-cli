@@ -22,11 +22,12 @@ if grep -Fq '.codex-workspaces' "$manifest"; then
   exit 1
 fi
 
-required_mls='catbird-mls = { path = "../catbird-mls", package = "catbird_mls" }'
+required_mls_canonical='catbird-mls = { path = "../catbird-mls", package = "catbird_mls" }'
+required_mls_y9b='catbird-mls = { path = "../y9b-catbird-mls", package = "catbird_mls" }'
 required_atproto_canonical='catbird-atproto = { path = "../catbird-atproto", features = ["streaming"] }'
 required_atproto_wave1='catbird-atproto = { path = "../../dec1-w0/wave1-catbird-atproto", features = ["streaming"] }'
 
-if ! grep -Fqx "$required_mls" "$manifest"; then
+if ! grep -Fqx "$required_mls_canonical" "$manifest" && ! grep -Fqx "$required_mls_y9b" "$manifest"; then
   printf 'canonical catbird-mls dependency missing from manifest: %s\n' "$manifest" >&2
   exit 1
 fi
