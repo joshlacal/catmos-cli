@@ -287,14 +287,6 @@ async fn init_service() -> anyhow::Result<Arc<ChatService>> {
     };
     let _ = Config::save_account_metadata(&did, restored_handle);
 
-    // Install the per-DID content-root key for the MLS field-level
-    // encryption layer (`catbird_mls::field_encryption`). Materialized to
-    // `{config_dir}/mls-content-root/{sha256(did)}.key` on first call so
-    // encrypted rows in `Database` round-trip.
-    let content_root_key =
-        catmos_core::storage::keys::load_or_create_content_root_key(&Config::config_dir()?, &did)?;
-    db.set_content_root_key(content_root_key);
-
     let aliases = Arc::new(RwLock::new(AliasStore::load()?));
 
     let resolved_pds = match &auth {

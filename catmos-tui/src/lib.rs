@@ -50,11 +50,6 @@ pub async fn run() -> anyhow::Result<()> {
     let auth = restored.auth;
     let token_session = restored.token_session;
 
-    // ── 3. Install per-DID content-root key ────────────────────────────
-    let content_root_key =
-        catmos_core::storage::keys::load_or_create_content_root_key(&Config::config_dir()?, &did)?;
-    db.set_content_root_key(content_root_key);
-
     // ── 4. Create ChatService ──────────────────────────────────────────
     let resolved_pds = match &auth {
         catmos_core::auth::AuthMethod::AppPassword { pds_url, .. } => pds_url.clone(),
@@ -109,30 +104,6 @@ pub async fn run() -> anyhow::Result<()> {
                 app.conversations = convos;
                 app.set_status(format!("ready · {} conversations", app.conversations.len()));
                 app.handle_cache = service.handle_cache().await;
-
-                if let Some(convo) = app.active_conversation() {
-                    let convo_id = convo.conversation_id.clone();
-                    if let Ok(cached) = service.load_local_messages(&convo_id, 50).await {
-                        if !cached.is_empty() {
-                            app.messages = cached;
-                        }
-                    }
-                }
-
-                // Pre-fetch messages for ALL conversations in background (populates SQLCipher cache).
-                let convo_ids: Vec<String> = app
-                    .conversations
-                    .iter()
-                    .map(|c| c.conversation_id.clone())
-                    .collect();
-                for cid in convo_ids {
-                    let svc = Arc::clone(&service);
-                    tokio::spawn(async move {
-                        if let Err(e) = svc.fetch_messages(&cid, 50).await {
-                            debug!("Pre-fetch failed for {}: {e}", &cid[..12.min(cid.len())]);
-                        }
-                    });
-                }
             }
             Err(e) => {
                 error!("Failed to fetch conversations: {e}");
@@ -166,25 +137,8 @@ pub async fn run() -> anyhow::Result<()> {
                 info!("WebSocket subscription active");
                 while let Some(ws_event) = ws_rx.recv().await {
                     match ws_event {
-                        catmos_core::chat::WsEvent::Message {
-                            convo_id,
-                            plaintext,
-                            sender_did,
-                            message_id,
-                            epoch,
-                            seq,
-                        } => {
-                            let content = parse_ws_plaintext(&plaintext);
-                            let msg = catmos_core::types::Message {
-                                id: message_id,
-                                convo_id,
-                                sender_did,
-                                content,
-                                epoch,
-                                seq,
-                                created_at: chrono::Utc::now(),
-                            };
-                            if ws_tx.send(AppEvent::ChatMessage(msg)).is_err() {
+                        catmos_core::chat::WsEvent::Message { convo_id, .. } => {
+                            if ws_tx.send(AppEvent::ChatMessage { convo_id }).is_err() {
                                 break;
                             }
                         }
@@ -367,6 +321,9 @@ async fn main_loop(
     event_tx: tokio::sync::mpsc::UnboundedSender<AppEvent>,
 ) -> anyhow::Result<()> {
     loop {
+        // An independent CLI process can apply an erasure while network sync
+        // is suspended. Render a current local snapshot even on an idle tick.
+        refresh_visible_messages(app).await;
         // Draw
         terminal.draw(|frame| {
             widgets::render(frame, app);
@@ -411,25 +368,13 @@ pub(crate) async fn dispatch_app_event(
                 }
             }
         }
-        AppEvent::Tick => {
-            // Nothing to do on tick for now (future: refresh, animate)
-        }
-        AppEvent::ChatMessage(msg) => {
-            // Persist to SQLCipher so it survives conversation switches
-            if let Err(e) = app.service.db.store_message(&msg).await {
-                error!("Failed to store WS message {}: {e}", msg.id);
-            }
-            // Append to in-memory list if it belongs to the active conversation
-            let active_id = app.active_conversation().map(|c| c.conversation_id.clone());
-            if active_id.as_deref() == Some(msg.convo_id.as_str()) {
-                let seq = msg.seq;
-                let cid = msg.convo_id.clone();
-                app.messages.push(msg);
-                if seq > 0 {
-                    if let Err(e) = app.service.advance_read_state(&cid, seq).await {
-                        warn!("Failed to advance readState for {cid} to {seq}: {e}");
-                    }
-                }
+        AppEvent::Tick => {}
+        AppEvent::ChatMessage { convo_id } => {
+            if app
+                .active_conversation()
+                .is_some_and(|c| c.conversation_id == convo_id || c.group_id == convo_id)
+            {
+                reload_messages(app).await;
             }
         }
         AppEvent::EpochAdvanced {
@@ -542,20 +487,15 @@ pub(crate) async fn dispatch_app_event(
                 svc.flag_needs_rejoin(&cid).await;
             });
         }
-        AppEvent::MessageSent(msg) => {
-            app.set_status(format!("sent · seq {}", msg.seq));
-            let active_id = app.active_conversation().map(|c| c.conversation_id.clone());
-            if active_id.as_deref() == Some(msg.convo_id.as_str()) {
-                let seq = msg.seq;
-                let cid = msg.convo_id.clone();
-                app.messages.push(msg);
+        AppEvent::MessageSent { convo_id, seq } => {
+            if app
+                .active_conversation()
+                .is_some_and(|c| c.conversation_id == convo_id || c.group_id == convo_id)
+            {
                 app.scroll_offset = 0;
-                if seq > 0 {
-                    if let Err(e) = app.service.advance_read_state(&cid, seq).await {
-                        warn!("Failed to advance readState for {cid} to {seq}: {e}");
-                    }
-                }
+                reload_messages(app).await;
             }
+            app.set_status(format!("sent · seq {seq}"));
         }
         AppEvent::SendFailed(e) => {
             error!("Send failed: {e}");
@@ -607,7 +547,10 @@ async fn handle_chat_key(
                     tokio::spawn(async move {
                         match svc.send_message(&convo_id, &text).await {
                             Ok(msg) => {
-                                let _ = tx.send(AppEvent::MessageSent(msg));
+                                let _ = tx.send(AppEvent::MessageSent {
+                                    convo_id: msg.convo_id,
+                                    seq: msg.seq,
+                                });
                             }
                             Err(e) => {
                                 let _ = tx.send(AppEvent::SendFailed(format!("{e}")));
@@ -644,10 +587,24 @@ async fn handle_chat_key(
     }
 }
 
+/// Refresh from disk even when network sync is suspended. Keep network read
+/// receipts and status messages tied to explicit user or conversation events.
+async fn refresh_visible_messages(app: &mut App) {
+    if let Some(convo) = app.active_conversation() {
+        let cid = convo.conversation_id.clone();
+        app.messages = app
+            .service
+            .load_local_messages(&cid, 50)
+            .await
+            .unwrap_or_default();
+    } else {
+        app.messages.clear();
+    }
+}
+
 /// Reload messages for the currently active conversation.
 ///
-/// Loads from local SQLCipher (instant). Server data was pre-fetched at startup
-/// and stays current via WebSocket events.
+/// Replace the entire projection from the native timeline, including deletions.
 async fn reload_messages(app: &mut App) {
     if let Some(convo) = app.active_conversation() {
         let convo_id = convo.conversation_id.clone();
@@ -664,63 +621,11 @@ async fn reload_messages(app: &mut App) {
                 }
             }
             Err(e) => {
+                app.messages.clear();
                 error!("Failed to load messages from local DB: {e}");
                 app.set_status(format!("read unavailable: {e}"));
             }
         }
-    }
-}
-
-/// Parse a WebSocket plaintext JSON payload into a `MessageContent`.
-fn parse_ws_plaintext(plaintext: &str) -> catmos_core::types::MessageContent {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(plaintext) {
-        // iOS uses "messageType", legacy uses "type"
-        let msg_type = v
-            .get("messageType")
-            .or_else(|| v.get("type"))
-            .and_then(|t| t.as_str());
-        match msg_type {
-            Some("text") => {
-                let text = v
-                    .get("text")
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                catmos_core::types::MessageContent::Text(text)
-            }
-            Some("reaction") => {
-                let target = v
-                    .get("targetMessageId")
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let emoji = v
-                    .get("emoji")
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let action = match v.get("action").and_then(|a| a.as_str()) {
-                    Some("remove") => catmos_core::types::ReactionAction::Remove,
-                    _ => catmos_core::types::ReactionAction::Add,
-                };
-                catmos_core::types::MessageContent::Reaction {
-                    target_message_id: target,
-                    emoji,
-                    action,
-                }
-            }
-            Some("system") => {
-                let text = v
-                    .get("text")
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                catmos_core::types::MessageContent::System(text)
-            }
-            _ => catmos_core::types::MessageContent::Unknown,
-        }
-    } else {
-        catmos_core::types::MessageContent::Text(plaintext.to_string())
     }
 }
 
@@ -758,6 +663,18 @@ mod tui_event_tests {
             avatar_bytes: None,
             avatar_content_type: None,
         }
+    }
+
+    fn screen_text(app: &App) -> String {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(140, 38)).unwrap();
+        terminal.draw(|frame| widgets::render(frame, app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
     }
 
     #[tokio::test]
@@ -817,6 +734,48 @@ mod tui_event_tests {
             Some("convo-beta")
         );
 
+        let (client, native) =
+            catmos_core::CliUnifiedMlsClient::open_local_fixture(&root.join("native"), did)
+                .expect("open native fixture");
+        service.set_unified_client(Arc::new(client)).await;
+        native
+            .write_tx(|tx| {
+                tx.upsert_conversation(&catbird_mls::storage::ConversationRow {
+                    conversation_id: c2.conversation_id.clone(),
+                    group_id: vec![2],
+                    epoch: 2,
+                    generation: 0,
+                    last_seq: 0,
+                    sequencer_did: "did:web:localhost".into(),
+                    title: None,
+                    space_uri: None,
+                    unread_count: 0,
+                    updated_at_ms: 1,
+                })
+            })
+            .unwrap();
+        let insert = |msg: &Message| {
+            let MessageContent::Text(text) = &msg.content else {
+                panic!("expected text")
+            };
+            native
+                .write_tx(|tx| {
+                    tx.insert_message(&catbird_mls::storage::MessageRow {
+                        message_id: msg.id.clone(),
+                        conversation_id: msg.convo_id.clone(),
+                        group_id: vec![2],
+                        epoch: msg.epoch as i64,
+                        seq: msg.seq as i64,
+                        sender_did: msg.sender_did.clone().unwrap(),
+                        sender_device_id: "fixture-device".into(),
+                        plaintext_json: serde_json::json!({"text":text,"messageType":"text"})
+                            .to_string(),
+                        created_at_ms: msg.created_at.timestamp_millis(),
+                        is_own: false,
+                    })
+                })
+                .unwrap();
+        };
         // Seed an incoming message at seq=12 in SQLCipher for convo-beta.
         let m12 = Message {
             id: "msg-12".to_string(),
@@ -827,7 +786,10 @@ mod tui_event_tests {
             seq: 12,
             created_at: chrono::Utc::now(),
         };
-        db.store_message(&m12).await.expect("store m12");
+        insert(&m12);
+        db.store_message(&m12)
+            .await
+            .expect("pre-upgrade secondary copy");
 
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
 
@@ -852,13 +814,13 @@ mod tui_event_tests {
         let m19 = Message {
             id: "msg-19".to_string(),
             convo_id: "convo-beta".to_string(),
-            sender_did: Some("did:plc:bob456".to_string()),
+            sender_did: Some("did:plc:other".to_string()),
             content: MessageContent::Text("hello from EpochAdvanced".to_string()),
             epoch: 3,
             seq: 19,
             created_at: chrono::Utc::now(),
         };
-        db.store_message(&m19).await.expect("store m19");
+        insert(&m19);
 
         dispatch_app_event(
             &mut app,
@@ -879,6 +841,70 @@ mod tui_event_tests {
             ]
         );
 
+        assert!(screen_text(&app).contains("hello from ConvoListUpdated"));
+        assert!(screen_text(&app).contains("hello from EpochAdvanced"));
+
+        // Simulate the native storage commit after verified account erasure.
+        assert_eq!(
+            native
+                .write_tx(
+                    |tx| tx.purge_messages_from_sender(Some(&c2.conversation_id), "did:plc:bob456")
+                )
+                .unwrap(),
+            1
+        );
+        refresh_visible_messages(&mut app).await;
+        assert_eq!(
+            app.messages.iter().map(|row| &row.id).collect::<Vec<_>>(),
+            vec![&m19.id]
+        );
+        assert!(!screen_text(&app).contains("hello from ConvoListUpdated"));
+        assert!(screen_text(&app).contains("hello from EpochAdvanced"));
+        let mut later = m12.clone();
+        later.seq = 24;
+        later.id = "msg-24".into();
+        later.content = MessageContent::Text("after cutoff".into());
+        insert(&later);
+        for hint in [
+            AppEvent::ChatMessage {
+                convo_id: c2.conversation_id.clone(),
+            },
+            AppEvent::MessageSent {
+                convo_id: c2.conversation_id.clone(),
+                seq: 12,
+            },
+        ] {
+            dispatch_app_event(&mut app, hint, &tx).await;
+            assert_eq!(
+                app.messages.iter().map(|row| &row.id).collect::<Vec<_>>(),
+                vec![&m19.id, &later.id]
+            );
+        }
+        assert!(!screen_text(&app).contains("hello from ConvoListUpdated"));
+        assert!(screen_text(&app).contains("after cutoff"));
+        let unavailable = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: did.to_owned(),
+                nest_url: "http://127.0.0.1:9".into(),
+                session_cookie: "fixture".into(),
+            },
+            None,
+            db.clone(),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+        assert!(unavailable
+            .load_local_messages(&c2.conversation_id, 50)
+            .await
+            .is_err());
+        assert!(unavailable
+            .fetch_messages(&c2.conversation_id, 50)
+            .await
+            .is_err());
+        app.service = unavailable;
+        reload_messages(&mut app).await;
+        assert!(app.messages.is_empty());
+        assert!(!screen_text(&app).contains("after cutoff"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

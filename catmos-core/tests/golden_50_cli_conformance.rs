@@ -5,7 +5,7 @@
 //! DID normalization, `D-2` pending-approval watermark guards, optional `0x004D` X-Wing TLS
 //! wire payloads, and round-trips all 50 transcripts' conversations, encrypted messages
 //! (`AES-GCM` `payload_encrypted` + chained 32-byte `entry_hmac`), and monotonic `readState`
-//! watermarks through `catmos_core::storage::Database` and `catmos_core::chat::ChatService`.
+//! watermarks through the legacy SQLCipher fixture and the production native timeline reader.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -392,6 +392,11 @@ async fn verify_and_replay_transcript_in_cli_db(
         .first()
         .map(|d| d.did.clone())
         .unwrap_or_else(|| "did:plc:z72i7hdynmk6r22z27h6tvur".to_string());
+    let (client, native_db) = catmos_core::CliUnifiedMlsClient::open_local_fixture(
+        &sqlcipher_root.join(format!("native-{:02}", parsed.index)),
+        &owner_did,
+    )
+    .map_err(|e| format!("open native timeline: {e}"))?;
     let service = ChatService::new(
         AuthMethod::OAuth {
             did: owner_did.clone(),
@@ -403,6 +408,7 @@ async fn verify_and_replay_transcript_in_cli_db(
         Config::default(),
         Arc::new(RwLock::new(AliasStore::default())),
     );
+    service.set_unified_client(Arc::new(client)).await;
     service
         .set_read_state_override_for_testing(Some(Arc::new(|cid, seq| {
             Ok(catmos_core::MailboxReadStateRecord {
@@ -466,6 +472,22 @@ async fn verify_and_replay_transcript_in_cli_db(
             .await
             .map_err(|e| format!("store_conversation: {e}"))?;
 
+        native_db
+            .write_tx(|tx| {
+                tx.upsert_conversation(&catbird_mls::storage::ConversationRow {
+                    conversation_id: convo.conversation_id.clone(),
+                    group_id: gid_bytes.clone(),
+                    generation: 0,
+                    epoch: convo.epoch as i64,
+                    last_seq: convo.messages.last().map_or(0, |m| m.seq),
+                    sequencer_did: "did:web:localhost".into(),
+                    space_uri: None,
+                    title: cli_convo.name.clone(),
+                    unread_count: 0,
+                    updated_at_ms: now.timestamp_millis(),
+                })
+            })
+            .map_err(|e| format!("insert native fixture conversation: {e}"))?;
         let mut prev_seq = 0i64;
         for m in &convo.messages {
             if m.seq <= prev_seq {
@@ -484,6 +506,22 @@ async fn verify_and_replay_transcript_in_cli_db(
                 seq: m.seq as u64,
                 created_at: now,
             };
+            let native_row = catbird_mls::storage::MessageRow {
+                message_id: m.message_id.clone(),
+                conversation_id: convo.conversation_id.clone(),
+                group_id: gid_bytes.clone(),
+                epoch: m.epoch,
+                seq: m.seq,
+                sender_did: m.sender_did.clone(),
+                sender_device_id: "fixture-device".into(),
+                plaintext_json: serde_json::json!({"messageType": "text", "text": m.plaintext})
+                    .to_string(),
+                created_at_ms: now.timestamp_millis(),
+                is_own: m.sender_did == owner_did,
+            };
+            native_db
+                .write_tx(|tx| tx.insert_message(&native_row))
+                .map_err(|e| format!("insert native fixture row: {e}"))?;
             db.store_message(&cli_msg)
                 .await
                 .map_err(|e| format!("store_message: {e}"))?;
@@ -494,25 +532,41 @@ async fn verify_and_replay_transcript_in_cli_db(
             .load_local_messages(&convo.conversation_id, (convo.messages.len() + 8) as u32)
             .await
             .map_err(|e| format!("load_local_messages: {e}"))?;
-        if loaded.len() != convo.messages.len() {
-            return Err(format!(
-                "loaded message count mismatch in {}: expected {}, got {}",
-                parsed.slug,
-                convo.messages.len(),
-                loaded.len()
-            ));
-        }
-        for (got, expected) in loaded.iter().zip(convo.messages.iter()) {
-            if got.seq != expected.seq as u64 || got.id != expected.message_id {
-                return Err(format!("message ordering mismatch in {}", parsed.slug));
+        let legacy = db
+            .get_messages(
+                &convo.conversation_id,
+                (convo.messages.len() + 8) as u32,
+                None,
+            )
+            .await
+            .map_err(|e| format!("legacy encrypted projection roundtrip: {e}"))?;
+        for (label, rows) in [("native timeline", &loaded), ("legacy projection", &legacy)] {
+            if rows.len() != convo.messages.len() {
+                return Err(format!(
+                    "{label} count mismatch in {}: expected {}, got {}",
+                    parsed.slug,
+                    convo.messages.len(),
+                    rows.len()
+                ));
             }
-            match &got.content {
-                MessageContent::Text(t) if t == &expected.plaintext => {}
-                other => {
+            for (got, expected) in rows.iter().zip(&convo.messages) {
+                if got.seq != expected.seq as u64
+                    || got.id != expected.message_id
+                    || got.sender_did.as_deref() != Some(expected.sender_did.as_str())
+                {
                     return Err(format!(
-                        "decrypted field content mismatch in {}: {:?}",
-                        parsed.slug, other
+                        "{label} message identity mismatch in {}",
+                        parsed.slug
                     ));
+                }
+                match &got.content {
+                    MessageContent::Text(text) if text == &expected.plaintext => {}
+                    other => {
+                        return Err(format!(
+                            "{label} content mismatch in {}: {other:?}",
+                            parsed.slug
+                        ))
+                    }
                 }
             }
         }

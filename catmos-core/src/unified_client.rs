@@ -24,7 +24,7 @@ const CLI_KEYRING_SERVICE: &str = "blue.catbird.catmos-cli.clean-slate";
 
 enum CliKeyStoreBackend {
     OsKeyring,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fixture-storage"))]
     InMemory(Mutex<HashMap<String, Vec<u8>>>),
     #[cfg(test)]
     SimulatedUnavailable(String),
@@ -46,7 +46,7 @@ impl CliPlatformKeyStore {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fixture-storage"))]
     pub fn new_in_memory() -> Self {
         Self {
             backend: CliKeyStoreBackend::InMemory(Mutex::new(HashMap::new())),
@@ -84,7 +84,7 @@ impl CliPlatformKeyStore {
                     ))),
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fixture-storage"))]
             CliKeyStoreBackend::InMemory(memory) => {
                 let guard = memory
                     .lock()
@@ -114,7 +114,7 @@ impl CliPlatformKeyStore {
                     ))
                 })
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fixture-storage"))]
             CliKeyStoreBackend::InMemory(memory) => {
                 let mut guard = memory
                     .lock()
@@ -145,7 +145,7 @@ impl CliPlatformKeyStore {
                     ))),
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fixture-storage"))]
             CliKeyStoreBackend::InMemory(memory) => {
                 let mut guard = memory
                     .lock()
@@ -1758,6 +1758,33 @@ impl CliUnifiedMlsClient {
 
     pub fn set_bearer_token(&self, token: Option<String>) {
         self.transport.set_bearer_token(token);
+    }
+
+    /// Open a fresh hermetic account using the ordinary native reader and an
+    /// in-memory keyring. The extra database handle seeds recorded test rows.
+    #[cfg(feature = "fixture-storage")]
+    pub fn open_local_fixture(
+        root: &Path,
+        account_did: &str,
+    ) -> anyhow::Result<(Self, catbird_mls::storage::MlsAccountDb)> {
+        use catbird_mls::storage::{MlsAccountDb, OpenMode};
+        let keystore = Arc::new(CliPlatformKeyStore::new_in_memory());
+        let client = Self::open_inner(
+            root.to_path_buf(),
+            account_did,
+            "did:web:localhost".into(),
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+            Arc::clone(&keystore),
+            Arc::new(CliPlatformTransport::new()),
+        )?;
+        let key = keystore.load_or_create_db_key(client.did_hash.clone())?;
+        let db = MlsAccountDb::open_native(
+            &account_db_path(root, account_did)?,
+            key.as_slice().try_into()?,
+            OpenMode::App,
+        )?;
+        Ok((client, db))
     }
 
     #[cfg(test)]

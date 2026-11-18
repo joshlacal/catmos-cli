@@ -2,7 +2,7 @@ use crossterm::event::{self, Event, KeyEvent};
 use tokio::sync::mpsc;
 use tracing::error;
 
-use catmos_core::types::{Conversation, Message};
+use catmos_core::types::Conversation;
 
 /// Events the TUI main loop can receive.
 #[derive(Debug)]
@@ -12,7 +12,7 @@ pub enum AppEvent {
     /// Periodic tick for UI refresh.
     Tick,
     /// An incoming chat message (from WebSocket).
-    ChatMessage(Message),
+    ChatMessage { convo_id: String },
     /// The MLS epoch advanced for a conversation — re-fetch messages.
     EpochAdvanced { convo_id: String, new_epoch: u64 },
     /// The conversation list was updated.
@@ -41,7 +41,7 @@ pub enum AppEvent {
     /// Background sync completed — refresh conversation list.
     SyncCompleted,
     /// A message we sent was confirmed by the server.
-    MessageSent(Message),
+    MessageSent { convo_id: String, seq: u64 },
     /// A message send failed.
     SendFailed(String),
     /// An error to display in the status bar.

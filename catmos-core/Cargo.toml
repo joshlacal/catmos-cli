@@ -3,6 +3,10 @@ name = "catmos-core"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Hermetic per-account SQLCipher fixtures for CLI and TUI integration tests.
+fixture-storage = []
+
 [dependencies]
 catbird-mls = { workspace = true }
 catbird-atproto = { workspace = true }
@@ -42,6 +46,7 @@ futures-util = "0.3.34"
 hostname = "0.4.2"
 
 [dev-dependencies]
+catmos-core = { path = ".", features = ["fixture-storage"] }
 tempfile = "3.27.0"
 blake3 = "1.8.7"
 atproto-spaces = { workspace = true }

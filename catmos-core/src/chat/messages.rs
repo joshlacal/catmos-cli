@@ -31,7 +31,7 @@ impl ChatService {
 
         let created_at =
             chrono::DateTime::from_timestamp_millis(row.created_at_ms).unwrap_or_else(Utc::now);
-        let msg = Message {
+        Ok(Message {
             id: row.message_id,
             convo_id: convo_id.to_string(),
             sender_did: Some(row.sender_did),
@@ -39,9 +39,7 @@ impl ChatService {
             epoch: row.epoch.max(0) as u64,
             seq: row.seq.max(0) as u64,
             created_at,
-        };
-        let _ = self.db.store_message(&msg).await;
-        Ok(msg)
+        })
     }
 
     pub async fn send_typing(&self, convo_id: &str, is_typing: bool) -> Result<()> {
@@ -99,39 +97,32 @@ impl ChatService {
     }
 
     /// Sync MLS state for a conversation via unified `CatbirdMlsClient` (never External Commit rejoin).
-    pub async fn sync_conversation(&self, convo_id: &str) -> Result<()> {
+    pub async fn sync_conversation(&self, _convo_id: &str) -> Result<()> {
         if let Some(unified) = self.unified_client().await {
             self.refresh_unified_bearer(&unified).await;
             self.sync_unified_preserving_partial(&unified, "sync_conversation")
                 .await?;
             let _ = self.hydrate_unified_conversations(&unified).await;
-            let _ = self.hydrate_unified_messages(&unified, convo_id, 200).await;
         }
         Ok(())
     }
 
-    /// Load messages from the local unified or SQLCipher database (no server round-trip).
+    /// Read the native MLS timeline, including its deletion decisions, without a network call.
     pub async fn load_local_messages(&self, convo_id: &str, limit: u32) -> Result<Vec<Message>> {
-        if let Some(unified) = self.unified_client().await {
-            return self
-                .hydrate_unified_messages(&unified, convo_id, limit)
-                .await;
-        }
-        self.db.get_messages(convo_id, limit, None).await
+        let unified = self.require_unified_client().await?;
+        self.hydrate_unified_messages(&unified, convo_id, limit)
+            .await
     }
 
-    /// Fetch messages for a conversation via unified `CatbirdMlsClient`, decrypting and caching locally.
+    /// Sync and read the same native timeline used for offline display.
     pub async fn fetch_messages(&self, convo_id: &str, limit: u32) -> Result<Vec<Message>> {
-        if let Some(unified) = self.unified_client().await {
-            self.refresh_unified_bearer(&unified).await;
-            self.sync_unified_preserving_partial(&unified, "fetch_messages sync")
-                .await?;
-            let _ = self.hydrate_unified_conversations(&unified).await;
-            return self
-                .hydrate_unified_messages(&unified, convo_id, limit)
-                .await;
-        }
-        self.db.get_messages(convo_id, limit, None).await
+        let unified = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&unified).await;
+        self.sync_unified_preserving_partial(&unified, "fetch_messages sync")
+            .await?;
+        let _ = self.hydrate_unified_conversations(&unified).await;
+        self.hydrate_unified_messages(&unified, convo_id, limit)
+            .await
     }
 }
 

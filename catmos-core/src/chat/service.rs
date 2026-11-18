@@ -284,7 +284,6 @@ impl ChatService {
                 seq: row.seq.max(0) as u64,
                 created_at,
             };
-            let _ = self.db.store_message(&msg).await;
             out.push(msg);
         }
         Ok(out)

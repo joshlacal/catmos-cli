@@ -864,6 +864,7 @@ dependencies = [
  "bytes",
  "catbird-atproto",
  "catbird_mls",
+ "catmos-core",
  "chrono",
  "dirs",
  "futures-util",
@@ -907,6 +908,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "catbird_mls",
  "catmos-core",
  "chrono",
  "crossterm",
