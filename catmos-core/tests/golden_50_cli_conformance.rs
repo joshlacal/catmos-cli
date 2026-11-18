@@ -7,7 +7,7 @@
 //! (`AES-GCM` `payload_encrypted` + chained 32-byte `entry_hmac`), and monotonic `readState`
 //! watermarks through `catmos_core::storage::Database` and `catmos_core::chat::ChatService`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -212,12 +212,44 @@ fn verify_manifest(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
         if parts.next().is_some() || digest.len() != 64 {
             return Err(format!("MANIFEST.sha256:{} malformed entry", idx + 1));
         }
-        expected.insert(name.to_string(), digest.to_ascii_lowercase());
+        if expected
+            .insert(name.to_string(), digest.to_ascii_lowercase())
+            .is_some()
+        {
+            return Err(format!("duplicate manifest entry: {name}"));
+        }
     }
     if expected.len() != 50 {
         return Err(format!(
             "expected 50 entries in MANIFEST.sha256, found {}",
             expected.len()
+        ));
+    }
+
+    let mut expected_files = expected.keys().cloned().collect::<BTreeSet<_>>();
+    expected_files.insert("MANIFEST.sha256".to_string());
+    let mut actual_files = BTreeSet::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("read corpus directory: {e}"))? {
+        let entry = entry.map_err(|e| format!("read corpus entry: {e}"))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "non-UTF8 corpus entry")?;
+        if !entry
+            .file_type()
+            .map_err(|e| format!("read corpus entry type: {e}"))?
+            .is_file()
+        {
+            return Err(format!("unexpected corpus entry: {name}"));
+        }
+        actual_files.insert(name);
+    }
+    if actual_files != expected_files {
+        let differing = expected_files
+            .symmetric_difference(&actual_files)
+            .collect::<Vec<_>>();
+        return Err(format!(
+            "corpus directory differs from manifest: {differing:?}"
         ));
     }
 
@@ -533,6 +565,28 @@ async fn verify_and_replay_transcript_in_cli_db(
         conversations.len(),
         total_msgs,
     ))
+}
+
+#[test]
+fn golden_manifest_requires_unique_entries_and_exact_directory_membership() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut manifest = String::new();
+    let digest = hex::encode(Sha256::digest(b"{}"));
+    for index in 1..=50 {
+        let name = format!("transcript_{index:02}.json");
+        std::fs::write(dir.join(&name), b"{}").unwrap();
+        manifest.push_str(&format!("{digest}  {name}\n"));
+    }
+    std::fs::write(dir.join("MANIFEST.sha256"), &manifest).unwrap();
+    assert_eq!(verify_manifest(dir).unwrap().len(), 50);
+    std::fs::write(dir.join("extra.json"), b"{}").unwrap();
+    assert!(verify_manifest(dir).unwrap_err().contains("extra.json"));
+    manifest.push_str(&format!("{digest}  transcript_50.json\n"));
+    std::fs::write(dir.join("MANIFEST.sha256"), manifest).unwrap();
+    assert!(verify_manifest(dir)
+        .unwrap_err()
+        .contains("duplicate manifest entry"));
 }
 
 #[tokio::test]

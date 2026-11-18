@@ -8,10 +8,10 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use catbird_mls::client::{
     account_db_path, account_did_hash_hex, normalize_account_did, CatbirdMlsClient,
-    CatbirdMlsClientConfig, EnrollmentReceipt, LabyrinthBackupStatus, OtcPairingCompletion,
-    OtcPairingOffer, PlatformChangeEvent, PlatformChangeObserver, PlatformHttpHeader,
-    PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
-    REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    CatbirdMlsClientConfig, EnrollmentReceipt, LabyrinthBackupStatus, LabyrinthRevocationOutcome,
+    OtcPairingCompletion, OtcPairingOffer, PlatformChangeEvent, PlatformChangeObserver,
+    PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
+    PlatformTransport, REQUIRED_LABYRINTH_OAUTH_SCOPES,
 };
 pub use catbird_mls::client::{
     DeviceRevocationReport, LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedSession,
@@ -1624,44 +1624,21 @@ impl PlatformTransport for CliPlatformTransport {
                             && req_origin == origin_key(&home_ds_endpoint)
                         {
                             if let Some(nsid) = extract_xrpc_nsid(&request.url)
-                                .filter(|n| n.starts_with("blue.catbird.chat."))
+                                .filter(|nsid| crate::mls::is_delivery_service_method(nsid))
                             {
-                                let sa_url = format!(
-                                    "{}/xrpc/com.atproto.server.getServiceAuth",
-                                    pds_endpoint.trim_end_matches('/')
-                                );
-                                let sa_resp = http
-                                    .get(&sa_url)
-                                    .query(&[("aud", home_ds_did.as_str()), ("lxm", nsid.as_str())])
-                                    .bearer_auth(&tok)
-                                    .send()
-                                    .await
-                                    .map_err(|e| {
-                                        MLSError::Internal(format!(
-                                            "mint getServiceAuth `{nsid}` failed: {e}"
-                                        ))
-                                    })?;
-                                if !sa_resp.status().is_success() {
-                                    let status = sa_resp.status().as_u16();
-                                    let text = sa_resp.text().await.unwrap_or_default();
-                                    return Err(MLSError::Internal(format!(
-                                        "getServiceAuth `{nsid}` returned HTTP {status}: {text}"
-                                    )));
-                                }
-                                let sa_json: serde_json::Value =
-                                    sa_resp.json().await.map_err(|e| {
-                                        MLSError::Internal(format!(
-                                            "decode getServiceAuth `{nsid}` JSON: {e}"
-                                        ))
-                                    })?;
-                                let service_jwt = sa_json
-                                    .get("token")
-                                    .and_then(|v| v.as_str())
-                                    .ok_or_else(|| {
-                                        MLSError::Internal(format!(
-                                            "getServiceAuth `{nsid}` response missing token"
-                                        ))
-                                    })?;
+                                let service_jwt = crate::mls::mint_delivery_service_token(
+                                    &http,
+                                    &pds_endpoint,
+                                    &home_ds_did,
+                                    &nsid,
+                                    &tok,
+                                )
+                                .await
+                                .map_err(|e| {
+                                    MLSError::Internal(format!(
+                                        "getServiceAuth for {nsid} failed: {e}"
+                                    ))
+                                })?;
                                 builder = builder.bearer_auth(service_jwt);
                             }
                         }
@@ -2140,7 +2117,10 @@ impl CliUnifiedMlsClient {
         Ok(resp.body)
     }
 
-    pub fn revoke_device(&self, target_device_id: &str) -> anyhow::Result<LabyrinthBackupStatus> {
+    pub fn revoke_device(
+        &self,
+        target_device_id: &str,
+    ) -> anyhow::Result<LabyrinthRevocationOutcome> {
         Ok(self.sdk.revoke_labyrinth_device(target_device_id)?)
     }
 }
@@ -2148,6 +2128,55 @@ impl CliUnifiedMlsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn labyrinth_request_uses_method_scoped_service_auth_on_separate_hosts() {
+        use axum::{extract::Query, http::HeaderMap, routing::get, Json, Router};
+        const METHOD: &str = "blue.catbird.labyrinth.getRecoveryShareCapabilities";
+        const AUDIENCE: &str = "did:web:delivery.test";
+        let pds = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let delivery = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pds_url = format!("http://{}", pds.local_addr().unwrap());
+        let delivery_url = format!("http://{}", delivery.local_addr().unwrap());
+
+        let issuer = Router::new().route(
+            "/xrpc/com.atproto.server.getServiceAuth",
+            get(
+                |headers: HeaderMap, Query(query): Query<HashMap<String, String>>| async move {
+                    assert_eq!(headers["authorization"], "Bearer test-pds-token");
+                    assert_eq!(query.get("aud").map(String::as_str), Some(AUDIENCE));
+                    assert_eq!(query.get("lxm").map(String::as_str), Some(METHOD));
+                    Json(serde_json::json!({"token": "test-method-token"}))
+                },
+            ),
+        );
+        let service = Router::new().route(
+            &format!("/xrpc/{METHOD}"),
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer test-method-token");
+                "ok"
+            }),
+        );
+        let pds_task = tokio::spawn(async move { axum::serve(pds, issuer).await.unwrap() });
+        let ds_task = tokio::spawn(async move { axum::serve(delivery, service).await.unwrap() });
+        let transport = CliPlatformTransport::new();
+        transport.configure_endpoints(&pds_url, &delivery_url, AUDIENCE);
+        transport.set_bearer_token(Some("test-pds-token".into()));
+        let request = PlatformHttpRequest {
+            method: "GET".into(),
+            url: format!("{delivery_url}/xrpc/{METHOD}"),
+            headers: Vec::new(),
+            body: None,
+        };
+        let response = tokio::task::spawn_blocking(move || transport.execute_http(request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"ok");
+        pds_task.abort();
+        ds_task.abort();
+    }
 
     #[test]
     fn cli_unified_client_enforces_ctl2_and_completes_labyrinth_flows() {

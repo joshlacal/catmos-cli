@@ -13,6 +13,36 @@ pub const DEFAULT_ATPROTO_PROXY_DID: &str = "did:web:chat.catbird.blue#atproto_m
 pub const KEY_PACKAGE_TARGET: u64 = 25;
 pub const KEY_PACKAGE_LOW_THRESHOLD: u64 = 10;
 
+pub(crate) fn is_delivery_service_method(nsid: &str) -> bool {
+    nsid.starts_with("blue.catbird.chat.") || nsid.starts_with("blue.catbird.labyrinth.")
+}
+
+pub(crate) async fn mint_delivery_service_token(
+    http: &reqwest::Client,
+    pds_url: &str,
+    audience: &str,
+    method: &str,
+    access_token: &str,
+) -> std::result::Result<String, reqwest::Error> {
+    #[derive(serde::Deserialize)]
+    struct ServiceAuth {
+        token: String,
+    }
+
+    let url = format!(
+        "{}/xrpc/com.atproto.server.getServiceAuth",
+        pds_url.trim_end_matches('/')
+    );
+    let response = http
+        .get(url)
+        .query(&[("aud", audience), ("lxm", method)])
+        .bearer_auth(access_token)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(response.json::<ServiceAuth>().await?.token)
+}
+
 pub fn atproto_proxy_header_value() -> String {
     std::env::var("ATPROTO_PROXY_HEADER")
         .or_else(|_| std::env::var("ATPROTO_PROXY_DID"))

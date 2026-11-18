@@ -467,8 +467,8 @@ impl ChatService {
             .map_err(|e| CatmosError::Network(e.to_string()))?;
 
         let body_bytes = if self.should_retry_after_refresh(status, &body_bytes) {
-            let new_bearer = self.refresh_bearer().await?;
-            let fresh_bearer = self.get_service_token(nsid).await.unwrap_or(new_bearer);
+            self.refresh_bearer().await?;
+            let fresh_bearer = self.get_service_token(nsid).await?;
             let (url, headers) = self.build_request(nsid, &fresh_bearer)?;
             debug!("XRPC POST {nsid} retry after refresh -> {url}");
             let retry_resp = self
@@ -534,8 +534,9 @@ impl ChatService {
             .map_err(|e| CatmosError::Network(e.to_string()))?;
 
         let body_bytes = if self.should_retry_after_refresh(status, &body_bytes) {
-            let new_bearer = self.refresh_bearer().await?;
-            let (url, mut headers) = self.build_request(nsid, &new_bearer)?;
+            self.refresh_bearer().await?;
+            let fresh_bearer = self.get_service_token(nsid).await?;
+            let (url, mut headers) = self.build_request(nsid, &fresh_bearer)?;
             headers.insert(
                 reqwest::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
@@ -616,8 +617,8 @@ impl ChatService {
             || nsid.contains("revokeDevice");
 
         let body_bytes = if self.should_retry_after_refresh(status, &body_bytes) {
-            let new_bearer = self.refresh_bearer().await?;
-            let fresh_bearer = self.get_service_token(nsid).await.unwrap_or(new_bearer);
+            self.refresh_bearer().await?;
+            let fresh_bearer = self.get_service_token(nsid).await?;
             let (url, headers) = self.build_request(nsid, &fresh_bearer)?;
             debug!("XRPC GET {nsid} retry after refresh -> {url}");
             let retry_resp = self
@@ -705,79 +706,39 @@ impl ChatService {
         match (&self.auth, &self.token_session) {
             (AuthMethod::OAuth { session_cookie, .. }, _) => Ok(session_cookie.clone()),
             (AuthMethod::AppPassword { pds_url, .. }, Some(sess)) => {
-                let mut access_jwt = sess.current_bearer().await?;
-                let aud = crate::mls::atproto_proxy_header_value();
-                let aud_encoded = aud.replace('#', "%23");
-                let pds_base = pds_url.trim_end_matches('/');
+                let access_token = sess.current_bearer().await?;
+                if !crate::mls::is_delivery_service_method(nsid) {
+                    return Ok(access_token);
+                }
 
-                let try_get_service_auth = |base: &str, token: &str| {
-                    let url = format!("{base}/xrpc/com.atproto.server.getServiceAuth?aud={aud_encoded}&lxm={nsid}");
-                    let client = self.http.clone();
-                    let auth_hdr = format!("Bearer {token}");
-                    async move {
-                        let resp = client
-                            .get(&url)
-                            .header(AUTHORIZATION, auth_hdr)
-                            .send()
-                            .await?;
-                        if resp.status().is_success() {
-                            #[derive(Deserialize)]
-                            struct SvcResp {
-                                token: String,
-                            }
-                            let parsed = resp.json::<SvcResp>().await?;
-                            Ok::<Option<String>, reqwest::Error>(Some(parsed.token))
-                        } else {
-                            Ok(None)
-                        }
+                let proxy = crate::mls::atproto_proxy_header_value();
+                let audience = proxy.split('#').next().unwrap_or(&proxy);
+                let result = crate::mls::mint_delivery_service_token(
+                    &self.http,
+                    pds_url,
+                    audience,
+                    nsid,
+                    &access_token,
+                )
+                .await;
+                let result = match result {
+                    Err(error)
+                        if matches!(
+                            error.status(),
+                            Some(StatusCode::UNAUTHORIZED | StatusCode::BAD_REQUEST)
+                        ) =>
+                    {
+                        let refreshed = self.refresh_bearer().await?;
+                        crate::mls::mint_delivery_service_token(
+                            &self.http, pds_url, audience, nsid, &refreshed,
+                        )
+                        .await
                     }
+                    result => result,
                 };
-
-                if let Ok(Some(tok)) = try_get_service_auth(pds_base, &access_jwt).await {
-                    return Ok(tok);
-                }
-
-                let did = self.did();
-                if let Ok(plc_resp) = self
-                    .http
-                    .get(format!("https://plc.directory/{did}"))
-                    .send()
-                    .await
-                {
-                    if let Ok(doc) = plc_resp.json::<serde_json::Value>().await {
-                        if let Some(services) = doc.get("service").and_then(|v| v.as_array()) {
-                            for svc in services {
-                                if let Some(endpoint) =
-                                    svc.get("serviceEndpoint").and_then(|v| v.as_str())
-                                {
-                                    let ep_clean = endpoint.trim_end_matches('/');
-                                    if let Ok(Some(tok)) =
-                                        try_get_service_auth(ep_clean, &access_jwt).await
-                                    {
-                                        return Ok(tok);
-                                    }
-                                    if let Ok(new_jwt) = sess.refresh(&self.db).await {
-                                        access_jwt = new_jwt;
-                                        if let Ok(Some(tok)) =
-                                            try_get_service_auth(ep_clean, &access_jwt).await
-                                        {
-                                            return Ok(tok);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Ok(new_jwt) = sess.refresh(&self.db).await {
-                    if let Ok(Some(tok)) = try_get_service_auth(pds_base, &new_jwt).await {
-                        return Ok(tok);
-                    }
-                    return Ok(new_jwt);
-                }
-
-                Ok(access_jwt)
+                result.map_err(|e| {
+                    CatmosError::AuthFailed(format!("getServiceAuth for {nsid} failed: {e}"))
+                })
             }
             (AuthMethod::AppPassword { .. }, None) => Err(CatmosError::AuthFailed(
                 "AppPassword auth without a TokenSession — restart catmos".into(),
@@ -1497,7 +1458,7 @@ impl ChatService {
         let url = match &self.auth {
             AuthMethod::OAuth { nest_url, .. } => format!("{nest_url}/xrpc/{nsid}"),
             AuthMethod::AppPassword { pds_url, .. } => {
-                if nsid.starts_with("blue.catbird.chat.") {
+                if crate::mls::is_delivery_service_method(nsid) {
                     let proxy_val = crate::mls::atproto_proxy_header_value();
                     if let Ok(hv) = HeaderValue::from_str(&proxy_val) {
                         headers.insert(
@@ -1640,6 +1601,65 @@ mod tests {
             StatusCode::NOT_FOUND,
             br#"{"error":"ExpiredToken"}"#
         ));
+    }
+
+    #[tokio::test]
+    async fn app_password_requests_require_delivery_tokens_and_preserve_pds_access() {
+        use axum::{http::HeaderMap, routing::get, Json, Router};
+        let pds = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pds_url = format!("http://{}", pds.local_addr().unwrap());
+        let router = Router::new()
+            .route(
+                "/xrpc/com.atproto.server.getServiceAuth",
+                get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            )
+            .route(
+                "/xrpc/com.atproto.server.getSession",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bearer test-account-token");
+                    Json(serde_json::json!({"active": true}))
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(pds, router).await.unwrap() });
+
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let handle = "alice.test";
+        let session = TokenSession::restore(
+            handle.into(),
+            did.into(),
+            "test-account-token".into(),
+            "test-refresh-token".into(),
+            pds_url.clone(),
+        )
+        .await
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp.path().join("chat.db"), "test-db-key")
+            .await
+            .unwrap();
+        let service = ChatService::new(
+            AuthMethod::AppPassword {
+                did: did.into(),
+                handle: handle.into(),
+                pds_url,
+            },
+            Some(session),
+            Arc::new(db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        );
+
+        let error = service
+            .get_service_token("blue.catbird.labyrinth.getRecoveryShareCapabilities")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CatmosError::AuthFailed(message) if message.contains("503")));
+        let info: serde_json::Value = service
+            .xrpc_query("com.atproto.server.getSession", &[])
+            .await
+            .unwrap();
+        assert_eq!(info["active"], true);
+        server.abort();
     }
 
     #[tokio::test]

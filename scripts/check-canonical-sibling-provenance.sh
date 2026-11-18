@@ -83,7 +83,7 @@ verify_sibling() {
     fi
   done
 
-  status_output=$(cd "$root" && jj --ignore-working-copy st)
+  status_output=$(cd "$root" && jj st)
   if ! grep -Fq 'The working copy has no changes.' <<<"$status_output"; then
     printf '%s sibling is dirty or conflicted: %s\n%s\n' "$label" "$root" "$status_output" >&2
     exit 1
