@@ -23,7 +23,7 @@ pub(crate) async fn mint_delivery_service_token(
     audience: &str,
     method: &str,
     access_token: &str,
-) -> std::result::Result<String, reqwest::Error> {
+) -> anyhow::Result<String> {
     #[derive(serde::Deserialize)]
     struct ServiceAuth {
         token: String,
@@ -40,7 +40,13 @@ pub(crate) async fn mint_delivery_service_token(
         .send()
         .await?
         .error_for_status()?;
-    Ok(response.json::<ServiceAuth>().await?.token)
+    let issued = response.json::<ServiceAuth>().await?.token;
+    let token = issued.trim();
+    anyhow::ensure!(
+        !token.is_empty() && token != access_token.trim(),
+        "issuer did not return a separate service token"
+    );
+    Ok(token.to_string())
 }
 
 pub fn atproto_proxy_header_value() -> String {

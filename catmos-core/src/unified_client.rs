@@ -1618,29 +1618,26 @@ impl PlatformTransport for CliPlatformTransport {
                 if !has_auth {
                     if let Some(tok) = bearer {
                         let req_origin = origin_key(&request.url);
-                        if req_origin.is_some() && req_origin == origin_key(&pds_endpoint) {
+                        let delivery_method = extract_xrpc_nsid(&request.url).filter(|nsid| {
+                            req_origin.is_some()
+                                && req_origin == origin_key(&home_ds_endpoint)
+                                && crate::mls::is_delivery_service_method(nsid)
+                        });
+                        if let Some(nsid) = delivery_method {
+                            let service_jwt = crate::mls::mint_delivery_service_token(
+                                &http,
+                                &pds_endpoint,
+                                &home_ds_did,
+                                &nsid,
+                                &tok,
+                            )
+                            .await
+                            .map_err(|e| {
+                                MLSError::Internal(format!("getServiceAuth for {nsid} failed: {e}"))
+                            })?;
+                            builder = builder.bearer_auth(service_jwt);
+                        } else if req_origin.is_some() && req_origin == origin_key(&pds_endpoint) {
                             builder = builder.bearer_auth(tok);
-                        } else if req_origin.is_some()
-                            && req_origin == origin_key(&home_ds_endpoint)
-                        {
-                            if let Some(nsid) = extract_xrpc_nsid(&request.url)
-                                .filter(|nsid| crate::mls::is_delivery_service_method(nsid))
-                            {
-                                let service_jwt = crate::mls::mint_delivery_service_token(
-                                    &http,
-                                    &pds_endpoint,
-                                    &home_ds_did,
-                                    &nsid,
-                                    &tok,
-                                )
-                                .await
-                                .map_err(|e| {
-                                    MLSError::Internal(format!(
-                                        "getServiceAuth for {nsid} failed: {e}"
-                                    ))
-                                })?;
-                                builder = builder.bearer_auth(service_jwt);
-                            }
                         }
                     }
                 }
@@ -2130,7 +2127,7 @@ mod tests {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn labyrinth_request_uses_method_scoped_service_auth_on_separate_hosts() {
+    async fn labyrinth_request_uses_method_scoped_service_auth() {
         use axum::{extract::Query, http::HeaderMap, routing::get, Json, Router};
         const METHOD: &str = "blue.catbird.labyrinth.getRecoveryShareCapabilities";
         const AUDIENCE: &str = "did:web:delivery.test";
@@ -2157,23 +2154,27 @@ mod tests {
                 "ok"
             }),
         );
-        let pds_task = tokio::spawn(async move { axum::serve(pds, issuer).await.unwrap() });
+        let pds_service = service.clone();
+        let pds_task =
+            tokio::spawn(async move { axum::serve(pds, issuer.merge(pds_service)).await.unwrap() });
         let ds_task = tokio::spawn(async move { axum::serve(delivery, service).await.unwrap() });
-        let transport = CliPlatformTransport::new();
-        transport.configure_endpoints(&pds_url, &delivery_url, AUDIENCE);
-        transport.set_bearer_token(Some("test-pds-token".into()));
-        let request = PlatformHttpRequest {
-            method: "GET".into(),
-            url: format!("{delivery_url}/xrpc/{METHOD}"),
-            headers: Vec::new(),
-            body: None,
-        };
-        let response = tokio::task::spawn_blocking(move || transport.execute_http(request))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body, b"ok");
+        for delivery_url in [&delivery_url, &pds_url] {
+            let transport = CliPlatformTransport::new();
+            transport.configure_endpoints(&pds_url, delivery_url, AUDIENCE);
+            transport.set_bearer_token(Some("test-pds-token".into()));
+            let request = PlatformHttpRequest {
+                method: "GET".into(),
+                url: format!("{delivery_url}/xrpc/{METHOD}"),
+                headers: Vec::new(),
+                body: None,
+            };
+            let response = tokio::task::spawn_blocking(move || transport.execute_http(request))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body, b"ok");
+        }
         pds_task.abort();
         ds_task.abort();
     }

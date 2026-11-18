@@ -724,7 +724,9 @@ impl ChatService {
                 let result = match result {
                     Err(error)
                         if matches!(
-                            error.status(),
+                            error
+                                .downcast_ref::<reqwest::Error>()
+                                .and_then(reqwest::Error::status),
                             Some(StatusCode::UNAUTHORIZED | StatusCode::BAD_REQUEST)
                         ) =>
                     {
@@ -1605,13 +1607,22 @@ mod tests {
 
     #[tokio::test]
     async fn app_password_requests_require_delivery_tokens_and_preserve_pds_access() {
-        use axum::{http::HeaderMap, routing::get, Json, Router};
+        use axum::{extract::Query, http::HeaderMap, routing::get, Json, Router};
         let pds = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let pds_url = format!("http://{}", pds.local_addr().unwrap());
         let router = Router::new()
             .route(
                 "/xrpc/com.atproto.server.getServiceAuth",
-                get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+                get(|Query(query): Query<HashMap<String, String>>| async move {
+                    if query["lxm"] == "blue.catbird.chat.getOwnDevices" {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({"token": "test-account-token"})),
+                        )
+                    } else {
+                        (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({})))
+                    }
+                }),
             )
             .route(
                 "/xrpc/com.atproto.server.getSession",
@@ -1654,6 +1665,13 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, CatmosError::AuthFailed(message) if message.contains("503")));
+        let echoed = service
+            .get_service_token("blue.catbird.chat.getOwnDevices")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(echoed, CatmosError::AuthFailed(message) if message.contains("separate service token"))
+        );
         let info: serde_json::Value = service
             .xrpc_query("com.atproto.server.getSession", &[])
             .await

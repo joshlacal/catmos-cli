@@ -1226,9 +1226,12 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     let client = open_unified_for_did(&config, &did).await?;
                     let report = client.revoke_device_unified(&device_id)?;
                     println!(
-                        "Revoked {device_id}; rotated Labyrinth mailbox to epoch {:?} (groups_updated={})",
-                        report.new_epoch_seq, report.groups_updated
+                        "Revoked {device_id} (groups_updated={})",
+                        report.groups_updated
                     );
+                    if let Some(epoch) = report.new_epoch_seq {
+                        println!("Rotated the Labyrinth mailbox to epoch {epoch}.");
+                    }
                     if let Some(ref rekeyed) = report.rekeyed_recovery_code {
                         println!("Re-keyed 40-char recovery code:\n{rekeyed}");
                     }
