@@ -53,7 +53,7 @@ tree_of() {
   local root=$1 rev=$2 id
   id=$(cd "$root" && jj --ignore-working-copy log -r "$rev" --no-graph -T 'commit_id')
   (cd "$root" && jj --ignore-working-copy debug object commit "$id") |
-    awk '/TreeId\(/ { getline; gsub(/[",[:space:]]/, ""); print; exit }'
+    awk '!found && /TreeId\(/ { getline; gsub(/[",[:space:]]/, ""); print; found=1 }'
 }
 
 # verify_sibling <label> <dir-key> <default-dir> <commit-key> <package>...
