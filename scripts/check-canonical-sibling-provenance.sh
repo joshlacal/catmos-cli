@@ -44,6 +44,11 @@ if ! CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo metadata \
   exit 1
 fi
 
+if jq -e 'any(.packages[].name; test("^jacquard(-|$)") or . == "catbird-atproto")' "$metadata" >/dev/null; then
+  printf 'CLI dependency graph still includes Jacquard or its generated types\n' >&2
+  exit 1
+fi
+
 tree_of() {
   local root=$1 rev=$2 id
   id=$(cd "$root" && jj --ignore-working-copy log -r "$rev" --no-graph -T 'commit_id')
@@ -112,7 +117,9 @@ if [[ "$last_tree" != "$expected_mls_tree" ]]; then
   exit 1
 fi
 verify_sibling catbird-atproto CATBIRD_ATPROTO_SIBLING_DIR ../catbird-atproto CATBIRD_ATPROTO_COMMIT \
-  catbird-atproto atproto-spaces
+  atproto-spaces
+verify_sibling Petrel PETREL_SIBLING_DIR ../Petrel PETREL_COMMIT petrel petrel-api petrel-core
+verify_sibling PetrelCatbird PETREL_CATBIRD_SIBLING_DIR ../PetrelCatbird PETREL_CATBIRD_COMMIT petrel-catbird
 verify_sibling labyrinth LABYRINTH_SIBLING_DIR ../labyrinth LABYRINTH_COMMIT labyrinth-protocol
 
 printf 'exact Cargo-resolved sibling and lock provenance verified: lock=%s\n' "$actual_lock"

@@ -304,12 +304,30 @@ impl Database {
     // ── Session key-value store ──────────────────────────────────────────
 
     pub async fn store_session_value(&self, key: &str, value: &str) -> Result<()> {
-        sqlx::query("INSERT OR REPLACE INTO session (key, value) VALUES (?1, ?2)")
-            .bind(key)
-            .bind(value)
-            .execute(&self.pool)
-            .await?;
+        self.store_session_values(&[(key, value)]).await
+    }
+
+    pub(crate) async fn store_session_values(&self, values: &[(&str, &str)]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for &(key, value) in values {
+            sqlx::query("INSERT OR REPLACE INTO session (key, value) VALUES (?1, ?2)")
+                .bind(key)
+                .bind(value)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
+    }
+
+    /// Load the token pair and its principal in one SQLite snapshot.
+    pub(crate) async fn app_password_values(
+        &self,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT key, value FROM session WHERE key IN ('auth_method', 'handle', 'did', 'access_jwt', 'refresh_jwt', 'pds_url')"
+        ).fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().collect())
     }
 
     pub async fn get_session_value(&self, key: &str) -> Result<Option<String>> {

@@ -9,12 +9,12 @@ fixture-storage = []
 
 [dependencies]
 catbird-mls = { workspace = true }
-catbird-atproto = { workspace = true }
+petrel = { workspace = true }
+petrel-api = { workspace = true }
+petrel-core = { workspace = true }
+petrel-catbird = { workspace = true }
 labyrinth-protocol = { workspace = true }
 p256 = { workspace = true }
-jacquard = { workspace = true }
-jacquard-common = { workspace = true }
-jacquard-identity = { version = "0.13.0", git = "https://tangled.org/nonbinary.computer/jacquard", rev = "3287244a99262a361bd32873a871982da0a76c40" }
 url = "2.5.8"
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -23,7 +23,7 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 bytes = { workspace = true }
-sqlx = { version = "0.9.0", features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite"] }
 libsqlite3-sys = { version = "0.35.0", features = ["bundled-sqlcipher"], default-features = false }
 keyring = { package = "keyring-core", version = "1.0.1" }
 toml = "0.9.8"
@@ -32,7 +32,6 @@ base64 = "0.23.1"
 uuid = { version = "1.29.0", features = ["v4"] }
 chrono = "0.4.45"
 hex = "0.4.3"
-serde_ipld_dagcbor = "0.7.0"
 ulid = { workspace = true }
 sha2 = "0.11.1"
 reqwest = { version = "0.13.5", features = ["query", "json"] }
@@ -46,6 +45,7 @@ futures-util = "0.3.34"
 hostname = "0.4.2"
 
 [dev-dependencies]
+serde_ipld_dagcbor = "0.7.0"
 catmos-core = { path = ".", features = ["fixture-storage"] }
 tempfile = "3.27.0"
 blake3 = "1.8.7"

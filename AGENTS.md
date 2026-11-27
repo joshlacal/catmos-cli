@@ -20,8 +20,8 @@ A Cargo workspace (`resolver = "2"`) with three members:
 
 Path deps to sibling repos (declared in workspace `Cargo.toml`):
 - `catbird-mls = { path = "../catbird-mls", package = "catbird_mls" }`
-- `catbird-atproto = { path = "../catbird-atproto", features = ["streaming"] }`
-- `jacquard` / `jacquard-common` / `jacquard-identity` `0.9` (ATProto codegen + identity)
+- `../Petrel/rust` supplies app-password sessions, identity resolution, generated AT Protocol types and subscription framing.
+- `../PetrelCatbird/rust/petrel-catbird` supplies the generated Catbird chat types.
 
 `catmos-core` module roots: `auth/`, `chat/`, `mls/`, `recovery/`, `storage/`, `types`, `error`.
 
@@ -71,7 +71,7 @@ catmos (bin: clap dispatch, tracing)
   ├─ catmos-tui  (ratatui TUI: catmos_tui::run())
   └─ catmos-core (ChatService, CliUnifiedMlsClient, MlsManager, auth, storage)
         └─ catbird-mls  (CatbirdMlsClient + Labyrinth 1.1 — used DIRECTLY, no FFI)
-        └─ catbird-atproto / jacquard  (ATProto types + identity)
+        └─ Petrel / PetrelCatbird  (ATProto types + identity)
               ↓ XRPC
         nest (OAuth BFF) + ATProto Spaces + mls-ds (chat.catbird.blue)
 ```
@@ -94,7 +94,7 @@ Default endpoints (`storage/config.rs`, overridable via `config.toml`):
 ## Relationship to catbird-mls
 
 - This is the only client that uses `catbird-mls` (`CatbirdMlsClient`) as a **native Rust path dependency** — no UniFFI (iOS/Android), no WASM (web), no Tauri command bridge (desktop). Calls go straight into `catbird_mls`.
-- Because of the path dep, **edits to `../catbird-atproto` or `../catbird-mls` immediately affect this build.** In particular, adding/removing/renaming a field on a generated Jacquard struct breaks the `Foo { .. }` literal sites in `catmos-core` (see `project_jacquard_struct_evolution_break.md` in session memory). When a sibling regen lands, reconcile `catmos-core/src/chat/service.rs` (and any other consumer) before assuming a build failure here is local.
+- Changes to the sibling Petrel checkout or its generated overlay affect the CLI immediately. Run the CLI workspace tests after changing either.
 - OpenMLS crypto / Labyrinth 1.1 Spaces backup / recovery policy / sync logic live in `catbird-mls`; this workspace owns CLI/TUI UX, storage coordination, auth, and config.
 
 ## Storage & Logs
@@ -115,7 +115,6 @@ On **macOS**, `dirs::config_dir()` and `dirs::data_dir()` both resolve to `~/Lib
 
 ## Known Issues / Gotchas
 
-- **Workspace may fail to compile against a freshly-regenerated `catbird-atproto`.** Jacquard struct-evolution drift surfaces as literal-init errors in `catmos-core/src/chat/service.rs` (e.g. `CreateConvo`/`BootstrapResetGroup` gaining or losing fields like `metadata` / `metadata_blob_locator` / `metadata_version`). This is **not** a CMake/env problem — the CMake export still works (the `audiopus_sys` C build succeeds); it just gets you *to* these Rust errors, not past them. Reconcile the literal initializers with the current generated structs in `../catbird-atproto`.
 - **Group joining is Welcome-only.** `CatbirdMlsClient` joins existing groups strictly via server-delivered MLS Welcomes (`convo join` / `convo join-welcome`); unsolicited External Commits are disabled.
 - **`catmos` vs top-level `catmos/`** — don't confuse the bin crate (`catmos-cli/catmos/`) with the desktop Tauri app (`../catmos/`).
 - **Tracked `Cargo.lock` & sibling provenance** — `Cargo.lock` and `scripts/canonical-sibling-provenance.env` are tracked and verified by `scripts/check-canonical-sibling-deps.sh` and `scripts/check-canonical-sibling-provenance.sh`.
@@ -126,5 +125,5 @@ On **macOS**, `dirs::config_dir()` and `dirs::data_dir()` both resolve to `~/Lib
 
 - Standard Rust: run `cargo fmt` + `cargo clippy --all-targets` before committing.
 - Commit prefix convention (workspace-wide): scoped imperative, e.g. `catmos-cli: Fix convo create after CreateConvo regen`.
-- Don't hand-edit generated ATProto types — fix the lexicon/Jacquard source in `catbird-atproto` and regenerate, then reconcile consumers here.
+- Update the source lexicons and regenerate the Petrel overlay before reconciling CLI consumers.
 - This is a jj-colocated git repo (`cd catmos-cli` before any VCS op); prefer `jj` for routine work, `git` for hooks/signing.

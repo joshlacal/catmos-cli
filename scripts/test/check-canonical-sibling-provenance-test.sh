@@ -11,6 +11,8 @@ rsync -a --exclude target --exclude _trash --exclude .jj --exclude .git "$repo_r
 ln -s "$exact_sibling" "$fixture/ws/catbird-mls"
 ln -s "$repo_root/../catbird-atproto" "$fixture/ws/catbird-atproto"
 ln -s "$repo_root/../labyrinth" "$fixture/ws/labyrinth"
+ln -s "$repo_root/../Petrel" "$fixture/ws/Petrel"
+ln -s "$repo_root/../PetrelCatbird" "$fixture/ws/PetrelCatbird"
 
 checked_sibling=$(cd "$fixture/ws/catbird-mls" && pwd)
 (cd "$fixture/ws/catmos-cli" && scripts/check-canonical-sibling-provenance.sh)
@@ -72,6 +74,11 @@ expect_manifest_failure wrong-labyrinth-commit "s/^LABYRINTH_COMMIT=.*/LABYRINTH
   "labyrinth provenance mismatch"
 expect_manifest_failure missing-labyrinth-commit '/^LABYRINTH_COMMIT=/d' \
   'missing provenance value: LABYRINTH_COMMIT'
+
+expect_manifest_failure wrong-petrel-commit "s/^PETREL_COMMIT=.*/PETREL_COMMIT=$zero_commit/" \
+  "Petrel provenance mismatch"
+expect_manifest_failure wrong-overlay-commit "s/^PETREL_CATBIRD_COMMIT=.*/PETREL_CATBIRD_COMMIT=$zero_commit/" \
+  "PetrelCatbird provenance mismatch"
 
 # The empty working-copy commit of a sibling is not pinned, so a stale child id
 # left in the manifest is ignored rather than breaking on the next jj snapshot.

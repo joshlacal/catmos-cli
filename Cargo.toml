@@ -6,10 +6,11 @@ resolver = "2"
 catmos-core = { path = "catmos-core" }
 catmos-tui = { path = "catmos-tui" }
 catbird-mls = { path = "../catbird-mls", package = "catbird_mls" }
-catbird-atproto = { path = "../catbird-atproto", features = ["streaming"] }
-atproto-spaces = { path = "../catbird-atproto/atproto-spaces" }
-jacquard = { version = "0.13.0", git = "https://tangled.org/nonbinary.computer/jacquard", rev = "3287244a99262a361bd32873a871982da0a76c40" }
-jacquard-common = { version = "0.13.0", git = "https://tangled.org/nonbinary.computer/jacquard", rev = "3287244a99262a361bd32873a871982da0a76c40", features = ["websocket"] }
+petrel = { path = "../Petrel/rust/petrel" }
+petrel-api = { path = "../Petrel/rust/petrel-api", features = ["com_atproto"] }
+petrel-core = { path = "../Petrel/rust/petrel-core" }
+petrel-catbird = { path = "../PetrelCatbird/rust/petrel-catbird" }
+atproto-spaces = { path = "../catbird-atproto/atproto-spaces", default-features = false }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }

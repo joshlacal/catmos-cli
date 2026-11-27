@@ -1,4 +1,4 @@
-//! App-password auth: thin DTO + DB persistence over the jacquard-backed
+//! App-password auth: thin DTO + DB persistence over the Petrel
 //! `TokenSession`. Callers use `login` / `load` to obtain a `TokenSession`
 //! plus the metadata needed to build an `AuthMethod`.
 
@@ -18,8 +18,7 @@ pub struct AppPasswordAuth {
 impl AppPasswordAuth {
     /// Log in using an AT Protocol handle and app password.
     ///
-    /// Delegates to `TokenSession::login`, which uses jacquard's built-in
-    /// PublicResolver to locate the user's PDS and create a session there.
+    /// Petrel resolves the handle and opens a credential session at its PDS.
     pub async fn login(handle: &str, app_password: &str) -> Result<Self> {
         let session = TokenSession::login(handle, app_password).await?;
         Ok(Self {
@@ -39,16 +38,17 @@ impl AppPasswordAuth {
     /// Load previously-saved app password auth from the session store and
     /// rebuild a live `TokenSession` from the stored tokens.
     pub async fn load(db: &Database) -> Result<Option<Self>> {
-        let method = db.get_session_value("auth_method").await?;
+        let mut saved = db.app_password_values().await?;
+        let method = saved.remove("auth_method");
         if method.as_deref() != Some("app_password") {
             return Ok(None);
         }
 
-        let handle = db.get_session_value("handle").await?;
-        let did = db.get_session_value("did").await?;
-        let access_jwt = db.get_session_value("access_jwt").await?;
-        let refresh_jwt = db.get_session_value("refresh_jwt").await?;
-        let pds_url = db.get_session_value("pds_url").await?;
+        let handle = saved.remove("handle");
+        let did = saved.remove("did");
+        let access_jwt = saved.remove("access_jwt");
+        let refresh_jwt = saved.remove("refresh_jwt");
+        let pds_url = saved.remove("pds_url");
 
         match (handle, did, access_jwt, refresh_jwt, pds_url) {
             (Some(handle), Some(did), Some(access_jwt), Some(refresh_jwt), Some(pds_url)) => {
