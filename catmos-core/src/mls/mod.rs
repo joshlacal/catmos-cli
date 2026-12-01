@@ -2,7 +2,7 @@ pub mod context;
 pub mod key_packages;
 pub mod onboarding;
 
-pub const MLS_CIPHER_SUITE: &str = "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519";
+pub const MLS_CIPHER_SUITE: &str = "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519";
 pub const DEFAULT_ATPROTO_PROXY_DID: &str = "did:web:chat.catbird.blue#atproto_mls";
 pub const KEY_PACKAGE_TARGET: u64 = 25;
 pub const KEY_PACKAGE_LOW_THRESHOLD: u64 = 10;

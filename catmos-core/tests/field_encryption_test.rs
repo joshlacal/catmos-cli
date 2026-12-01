@@ -37,7 +37,7 @@ fn fixture_convo(convo_id: &str) -> Conversation {
         description: None,
         creator: Some("did:plc:tester".to_string()),
         epoch: 0,
-        cipher_suite: "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519".to_string(),
+        cipher_suite: "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519".to_string(),
         members: vec![],
         created_at: Some(Utc::now()),
         last_message_at: None,
