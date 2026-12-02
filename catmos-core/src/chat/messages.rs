@@ -1698,6 +1698,35 @@ mod tests {
         assert!(serde_json::from_value::<GetEntriesResp>(serde_json::json!({})).is_err());
     }
 
+    #[test]
+    fn service_mapper_handles_invite_link_entries_without_wedging() {
+        let entries = [
+            "blue.catbird.chat.defs#inviteLinkCreatedEntry",
+            "blue.catbird.chat.defs#inviteLinkRevokedEntry",
+            "blue.catbird.chat.defs#inviteLinkRedemptionEntry",
+            "blue.catbird.chat.defs#joinRequestApprovedEntry",
+        ];
+        let payload = serde_json::json!({
+            "entries": entries.iter().enumerate().map(|(idx, kind)| serde_json::json!({
+                "$type": kind,
+                "conversationId": "11111111-1111-4111-8111-111111111111",
+                "entryId": format!("entry-{idx}"),
+                "seq": (idx as i64) + 1
+            })).collect::<Vec<_>>(),
+            "nextAfterSeq": 4,
+            "hasMore": false
+        });
+        let resp: GetEntriesResp = serde_json::from_value(payload).unwrap();
+        assert_eq!(resp.entries.len(), 4);
+        assert!(resp
+            .entries
+            .iter()
+            .all(|entry| matches!(entry, ConversationEntryResp::Unknown)));
+        assert!(catbird_mls::client::REQUIRED_LABYRINTH_OAUTH_SCOPES
+            .iter()
+            .any(|scope| scope.contains("collection=blue.catbird.labyrinth.inviteLinkSecret")));
+    }
+
     #[tokio::test]
     async fn leave_without_orchestrator_preserves_conversation_and_reports_failure() {
         let service = test_service().await;
