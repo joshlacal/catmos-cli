@@ -469,7 +469,17 @@ fn convert_event(event: SubscriptionMessage) -> WsEvent {
                 request_event_id: evt.reset_request_id.to_string(),
                 expected_new_mls_group_id: None,
             },
-            _ => WsEvent::EpochAdvanced {
+            ProtocolEventPayload::JoinRequestEvent(evt) => WsEvent::EpochAdvanced {
+                convo_id: evt.conversation_id.to_string(),
+                new_epoch: 0,
+            },
+            ProtocolEventPayload::ConversationClosedEvent(_)
+            | ProtocolEventPayload::WelcomeAvailableEvent(_)
+            | ProtocolEventPayload::WelcomeDispositionEvent(_)
+            | ProtocolEventPayload::LeafRecoveryEvent(_)
+            | ProtocolEventPayload::LeaveRequestEvent(_)
+            | ProtocolEventPayload::AccessEndedEvent(_)
+            | ProtocolEventPayload::WatermarkEvent(_) => WsEvent::EpochAdvanced {
                 convo_id: String::new(),
                 new_epoch: 0,
             },
@@ -618,6 +628,32 @@ mod tests {
         assert!(
             matches!(decode_event(&event), Ok(Some(WsEvent::Typing { convo_id, is_typing: true, .. })) if convo_id == "room")
         );
+    }
+
+    #[test]
+    fn join_request_event_envelope_decodes_cleanly_without_wedging() {
+        let convo_id = "11111111-1111-4111-8111-111111111111";
+        let event = frame(
+            "blue.catbird.chat.defs#eventEnvelope",
+            &serde_json::json!({
+                "previousCursor": "cur-join-req-0",
+                "cursor": "cur-join-req-1",
+                "createdAt": "2026-12-02T12:00:00.000Z",
+                "payload": {
+                    "$type": "blue.catbird.chat.defs#joinRequestEvent",
+                    "kind": "requested",
+                    "conversationId": convo_id,
+                    "sequencerDid": "did:web:chat.catbird.blue",
+                    "inviteLinkId": "22222222-2222-4222-8222-222222222222",
+                    "joinRequestId": "33333333-3333-4333-8333-333333333333",
+                    "requesterDid": "did:plc:z72i7hdynmk6r22z27h6tvur"
+                }
+            }),
+        );
+        assert!(matches!(
+            decode_event(&event),
+            Ok(Some(WsEvent::EpochAdvanced { convo_id: id, new_epoch: 0 })) if id == convo_id
+        ));
     }
 
     #[tokio::test]
