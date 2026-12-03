@@ -11,6 +11,7 @@ Rust command-line (`clap`) and terminal UI (`ratatui`) client for Catbird end-to
 ## Build & Run
 
 ```bash
+export CMAKE_POLICY_VERSION_MINIMUM=3.5  # needed with CMake 4.x for audiopus_sys
 ./build-cli.sh       # macOS build + stable dev codesign for Keychain access
 cargo test           # workspace unit & integration tests
 ```
