@@ -7,7 +7,7 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use reqwest::StatusCode;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::auth::{AuthMethod, TokenSession};
 use crate::error::{CatmosError, Result};
@@ -117,6 +117,7 @@ impl ChatService {
     }
 
     pub async fn set_unified_client(&self, client: Arc<crate::CliUnifiedMlsClient>) {
+        self.refresh_unified_bearer(&client).await;
         *self.unified_client.write().await = Some(client);
     }
 
@@ -134,16 +135,10 @@ impl ChatService {
     }
 
     pub(crate) async fn refresh_unified_bearer(&self, unified: &crate::CliUnifiedMlsClient) {
-        let bearer = if let Some(ref sess) = self.token_session {
-            sess.current_bearer().await.ok()
+        if let Some(session) = &self.token_session {
+            unified.set_bearer_token(session.current_bearer().await.ok());
         } else {
-            match &self.auth {
-                AuthMethod::OAuth { session_cookie, .. } => Some(session_cookie.clone()),
-                AuthMethod::AppPassword { .. } => None,
-            }
-        };
-        if bearer.is_some() {
-            unified.set_bearer_token(bearer);
+            unified.set_session_auth(&self.auth);
         }
     }
 
@@ -385,6 +380,7 @@ impl ChatService {
 
     pub fn did(&self) -> &str {
         match &self.auth {
+            AuthMethod::Cab { account, .. } => &account.did,
             AuthMethod::OAuth { did, .. } => did,
             AuthMethod::AppPassword { did, .. } => did,
         }
@@ -413,6 +409,7 @@ impl ChatService {
 
     pub async fn resolve_handle(&self, did: &str) -> Result<String> {
         let base_url = match &self.auth {
+            AuthMethod::Cab { .. } => "https://public.api.bsky.app".to_string(),
             AuthMethod::OAuth { nest_url, .. } => nest_url.clone(),
             AuthMethod::AppPassword { pds_url, .. } => pds_url.clone(),
         };
@@ -446,62 +443,7 @@ impl ChatService {
         nsid: &str,
         input: &Req,
     ) -> Result<Resp> {
-        let bearer = self.get_service_token(nsid).await?;
-        let (url, headers) = self.build_request(nsid, &bearer)?;
-        debug!("XRPC POST {nsid} -> {url}");
-
-        let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .json(input)
-            .send()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let status = resp.status();
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let body_bytes = if self.should_retry_after_refresh(status, &body_bytes) {
-            self.refresh_bearer().await?;
-            let fresh_bearer = self.get_service_token(nsid).await?;
-            let (url, headers) = self.build_request(nsid, &fresh_bearer)?;
-            debug!("XRPC POST {nsid} retry after refresh -> {url}");
-            let retry_resp = self
-                .http
-                .post(&url)
-                .headers(headers)
-                .json(input)
-                .send()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
-            let retry_status = retry_resp.status();
-            let retry_bytes = retry_resp
-                .bytes()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
-            if !retry_status.is_success() {
-                let body_str = String::from_utf8_lossy(&retry_bytes);
-                return Err(CatmosError::Xrpc(format!(
-                    "{nsid} returned {retry_status}: {body_str}"
-                )));
-            }
-            retry_bytes
-        } else {
-            if !status.is_success() {
-                let body_str = String::from_utf8_lossy(&body_bytes);
-                return Err(CatmosError::Xrpc(format!(
-                    "{nsid} returned {status}: {body_str}"
-                )));
-            }
-            body_bytes
-        };
-
-        serde_json::from_slice::<Resp>(&body_bytes)
-            .map_err(|e| CatmosError::Xrpc(format!("Failed to parse {nsid} response: {e}")))
+        self.xrpc_post_raw(nsid, &serde_json::to_vec(input)?).await
     }
 
     pub async fn xrpc_post_raw<Resp: DeserializeOwned>(
@@ -509,69 +451,8 @@ impl ChatService {
         nsid: &str,
         body_json: &[u8],
     ) -> Result<Resp> {
-        let bearer = self.get_service_token(nsid).await?;
-        let (url, mut headers) = self.build_request(nsid, &bearer)?;
-        headers.insert(
-            reqwest::header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        debug!("XRPC POST (raw) {nsid} -> {url}");
-
-        let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .body(body_json.to_vec())
-            .send()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let status = resp.status();
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let body_bytes = if self.should_retry_after_refresh(status, &body_bytes) {
-            self.refresh_bearer().await?;
-            let fresh_bearer = self.get_service_token(nsid).await?;
-            let (url, mut headers) = self.build_request(nsid, &fresh_bearer)?;
-            headers.insert(
-                reqwest::header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            debug!("XRPC POST (raw) {nsid} retry after refresh -> {url}");
-            let retry_resp = self
-                .http
-                .post(&url)
-                .headers(headers)
-                .body(body_json.to_vec())
-                .send()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
-            let retry_status = retry_resp.status();
-            let retry_bytes = retry_resp
-                .bytes()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
-            if !retry_status.is_success() {
-                let body_str = String::from_utf8_lossy(&retry_bytes);
-                return Err(CatmosError::Xrpc(format!(
-                    "{nsid} returned {retry_status}: {body_str}"
-                )));
-            }
-            retry_bytes
-        } else {
-            if !status.is_success() {
-                let body_str = String::from_utf8_lossy(&body_bytes);
-                return Err(CatmosError::Xrpc(format!(
-                    "{nsid} returned {status}: {body_str}"
-                )));
-            }
-            body_bytes
-        };
-
-        serde_json::from_slice::<Resp>(&body_bytes)
+        let bytes = self.xrpc_exchange(nsid, &[], Some(body_json)).await?;
+        serde_json::from_slice(&bytes)
             .map_err(|e| CatmosError::Xrpc(format!("Failed to parse {nsid} response: {e}")))
     }
 
@@ -580,94 +461,108 @@ impl ChatService {
         nsid: &str,
         params: &[(&str, &str)],
     ) -> Result<R> {
-        let mut query_params: Vec<(&str, &str)> = params.to_vec();
-        let mut device_id_holder = String::new();
-        if !params.iter().any(|(k, _)| *k == "actorDeviceId") {
-            if let Ok(dev_id) = self.actor_device_id().await {
-                device_id_holder = dev_id;
+        let mut query = params.to_vec();
+        let device_id;
+        if crate::mls::is_delivery_service_method(nsid)
+            && !params.iter().any(|(key, _)| *key == "actorDeviceId")
+        {
+            device_id = self.actor_device_id().await.ok();
+            if let Some(id) = device_id.as_deref() {
+                query.push(("actorDeviceId", id));
             }
         }
-        if !device_id_holder.is_empty() {
-            query_params.push(("actorDeviceId", &device_id_holder));
+        let bytes = self.xrpc_exchange(nsid, &query, None).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| CatmosError::Xrpc(format!("Failed to parse {nsid} response: {e}")))
+    }
+
+    pub(super) async fn xrpc_exchange(
+        &self,
+        nsid: &str,
+        params: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        use catbird_mls::client::{PlatformHttpHeader, PlatformHttpRequest};
+
+        let method = if body.is_some() {
+            reqwest::Method::POST
+        } else {
+            reqwest::Method::GET
+        };
+        if let AuthMethod::Cab { auth, account } = &self.auth {
+            if !crate::mls::is_delivery_service_method(nsid) {
+                let mut url = reqwest::Url::parse(&format!(
+                    "{}/xrpc/{nsid}",
+                    account.pds.trim_end_matches('/')
+                ))
+                .map_err(|e| CatmosError::Config(e.to_string()))?;
+                if !params.is_empty() {
+                    url.query_pairs_mut().extend_pairs(params.iter().copied());
+                }
+                let headers = body
+                    .map(|_| PlatformHttpHeader {
+                        name: "content-type".into(),
+                        value: "application/json".into(),
+                    })
+                    .into_iter()
+                    .collect();
+                let response = auth
+                    .pds_exchange(
+                        &account.did,
+                        &PlatformHttpRequest {
+                            method: method.to_string(),
+                            url: url.to_string(),
+                            headers,
+                            body: body.map(<[u8]>::to_vec),
+                        },
+                    )
+                    .await
+                    .map_err(|e| CatmosError::Network(e.to_string()))?;
+                if !(200..300).contains(&response.status) {
+                    return Err(CatmosError::Xrpc(format!(
+                        "{nsid} returned HTTP {}",
+                        response.status
+                    )));
+                }
+                return Ok(response.body);
+            }
         }
 
-        let bearer = self.get_service_token(nsid).await?;
-        let (url, headers) = self.build_request(nsid, &bearer)?;
-        debug!("XRPC GET {nsid} -> {url}");
-
-        let resp = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .query(&query_params)
-            .send()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let status = resp.status();
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let is_sensitive_device_endpoint = nsid.contains("getOwnDevices")
-            || nsid.contains("enrollDevice")
-            || nsid.contains("rebindDeviceAuthentication")
-            || nsid.contains("revokeDevice");
-
-        let body_bytes = if self.should_retry_after_refresh(status, &body_bytes) {
-            self.refresh_bearer().await?;
-            let fresh_bearer = self.get_service_token(nsid).await?;
-            let (url, headers) = self.build_request(nsid, &fresh_bearer)?;
-            debug!("XRPC GET {nsid} retry after refresh -> {url}");
-            let retry_resp = self
-                .http
-                .get(&url)
-                .headers(headers)
-                .query(&query_params)
+        let mut retried = false;
+        loop {
+            let token = self.get_service_token(nsid).await?;
+            let (url, headers) = self.build_request(nsid, &token)?;
+            let mut request = self.http.request(method.clone(), url).headers(headers);
+            if !params.is_empty() {
+                request = request.query(params);
+            }
+            if let Some(bytes) = body {
+                request = request
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(bytes.to_vec());
+            }
+            let response = request
                 .send()
                 .await
                 .map_err(|e| CatmosError::Network(e.to_string()))?;
-            let retry_status = retry_resp.status();
-            let retry_bytes = retry_resp
+            let status = response.status();
+            let bytes = response
                 .bytes()
                 .await
                 .map_err(|e| CatmosError::Network(e.to_string()))?;
-            if !retry_status.is_success() {
-                let body_str = String::from_utf8_lossy(&retry_bytes);
-                return Err(CatmosError::Xrpc(format!(
-                    "{nsid} returned {retry_status}: {body_str}"
-                )));
+            if status.is_success() {
+                return Ok(bytes.to_vec());
             }
-            retry_bytes
-        } else {
-            if !status.is_success() {
-                let body_str = String::from_utf8_lossy(&body_bytes);
-                return Err(CatmosError::Xrpc(format!(
-                    "{nsid} returned {status}: {body_str}"
-                )));
+            if !retried && self.should_retry_after_refresh(status, &bytes) {
+                self.refresh_bearer().await?;
+                retried = true;
+                continue;
             }
-            body_bytes
-        };
-
-        if !is_sensitive_device_endpoint {
-            let sample_len = body_bytes.len().min(500);
-            tracing::debug!(
-                "XRPC {nsid} raw: {}",
-                String::from_utf8_lossy(&body_bytes[..sample_len])
-            );
+            return Err(CatmosError::Xrpc(format!(
+                "{nsid} returned {status}: {}",
+                String::from_utf8_lossy(&bytes)
+            )));
         }
-        serde_json::from_slice::<R>(&body_bytes).map_err(|e| {
-            if is_sensitive_device_endpoint {
-                CatmosError::Xrpc(format!("Failed to parse {nsid}: {e}"))
-            } else {
-                let sample_len = body_bytes.len().min(300);
-                CatmosError::Xrpc(format!(
-                    "Failed to parse {nsid}: {e}\nBody: {}",
-                    String::from_utf8_lossy(&body_bytes[..sample_len])
-                ))
-            }
-        })
     }
 
     pub(crate) fn should_retry_after_refresh(&self, status: StatusCode, body: &[u8]) -> bool {
@@ -703,6 +598,18 @@ impl ChatService {
 
     pub(crate) async fn get_service_token(&self, nsid: &str) -> Result<String> {
         match (&self.auth, &self.token_session) {
+            (AuthMethod::Cab { auth, account }, _) => {
+                if !crate::mls::is_delivery_service_method(nsid) {
+                    return Err(CatmosError::AuthFailed(
+                        "PDS requests require the CAB signed transport".into(),
+                    ));
+                }
+                let home_ds_did = std::env::var("CATMOS_MLS_DS_DID")
+                    .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
+                auth.service_token(&account.did, &format!("{home_ds_did}#atproto_mls"), nsid)
+                    .await
+                    .map_err(|e| CatmosError::AuthFailed(e.to_string()))
+            }
             (AuthMethod::OAuth { session_cookie, .. }, _) => Ok(session_cookie.clone()),
             (AuthMethod::AppPassword { pds_url, .. }, Some(sess)) => {
                 let access_token = sess.current_bearer().await?;
@@ -741,16 +648,6 @@ impl ChatService {
                     CatmosError::AuthFailed(format!("getServiceAuth for {nsid} failed: {e}"))
                 })
             }
-            (AuthMethod::AppPassword { .. }, None) => Err(CatmosError::AuthFailed(
-                "AppPassword auth without a TokenSession — restart catmos".into(),
-            )),
-        }
-    }
-
-    pub(crate) async fn current_bearer(&self) -> Result<String> {
-        match (&self.auth, &self.token_session) {
-            (AuthMethod::OAuth { session_cookie, .. }, _) => Ok(session_cookie.clone()),
-            (_, Some(sess)) => sess.current_bearer().await,
             (AuthMethod::AppPassword { .. }, None) => Err(CatmosError::AuthFailed(
                 "AppPassword auth without a TokenSession — restart catmos".into(),
             )),
@@ -1457,6 +1354,16 @@ impl ChatService {
         );
 
         let url = match &self.auth {
+            AuthMethod::Cab { .. } => {
+                if !crate::mls::is_delivery_service_method(nsid) {
+                    return Err(CatmosError::AuthFailed(
+                        "PDS requests require the CAB signed transport".into(),
+                    ));
+                }
+                let endpoint = std::env::var("CATMOS_MLS_DS_URL")
+                    .unwrap_or_else(|_| self.config.server.mls_url.clone());
+                format!("{}/xrpc/{nsid}", endpoint.trim_end_matches('/'))
+            }
             AuthMethod::OAuth { nest_url, .. } => format!("{nest_url}/xrpc/{nsid}"),
             AuthMethod::AppPassword { pds_url, .. } => {
                 if crate::mls::is_delivery_service_method(nsid) {

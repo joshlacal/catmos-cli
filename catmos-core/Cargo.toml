@@ -9,7 +9,8 @@ fixture-storage = []
 
 [dependencies]
 catbird-mls = { workspace = true }
-petrel = { workspace = true }
+petrel = { workspace = true, features = ["file-store"] }
+http = "1"
 petrel-api = { workspace = true }
 petrel-core = { workspace = true }
 petrel-catbird = { workspace = true }
@@ -45,6 +46,7 @@ futures-util = "0.3.34"
 hostname = "0.4.2"
 
 [dev-dependencies]
+petrel-e2e = { path = "../../Petrel/rust/petrel-e2e" }
 serde_ipld_dagcbor = "0.7.0"
 catmos-core = { path = ".", features = ["fixture-storage"] }
 tempfile = "3.27.0"

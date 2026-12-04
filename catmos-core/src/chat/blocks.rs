@@ -6,15 +6,14 @@
 //! reconciliation to auto-leave MLS groups containing blocked users.
 //!
 //! Routing:
-//! - OAuth sessions go through nest (`nest_url`), which already understands
+//! - CAB sessions sign requests to the account PDS with DPoP.
+//! - Legacy OAuth sessions go through nest (`nest_url`), which already understands
 //!   `com.atproto.repo.createRecord` / `deleteRecord` and will signal the
 //!   moderation cache on the server side.
 //! - AppPassword sessions go directly to the user's PDS (`pds_url`).
 
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::Deserialize;
 
-use crate::auth::AuthMethod;
 use crate::error::{CatmosError, Result};
 
 use super::service::ChatService;
@@ -45,34 +44,11 @@ struct ListRecordEntry {
 }
 
 impl ChatService {
-    /// Base URL for `com.atproto.repo.*` calls (user's PDS for AppPassword,
-    /// nest proxy for OAuth).
-    fn atproto_repo_base(&self) -> Result<String> {
-        match &self.auth {
-            AuthMethod::OAuth { nest_url, .. } => Ok(nest_url.trim_end_matches('/').to_string()),
-            AuthMethod::AppPassword { pds_url, .. } => {
-                Ok(pds_url.trim_end_matches('/').to_string())
-            }
-        }
-    }
-
-    fn bearer_headers(&self, bearer: &str) -> Result<HeaderMap> {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {bearer}"))
-                .map_err(|e| CatmosError::AuthFailed(e.to_string()))?,
-        );
-        Ok(headers)
-    }
-
     /// Publish an `app.bsky.graph.block` record for `subject_did`.
     ///
     /// Returns the AT-URI of the created record. Callers should verify there
     /// isn't already a block via `list_own_blocks` if they want dedup.
     pub async fn create_block(&self, subject_did: &str) -> Result<String> {
-        let base = self.atproto_repo_base()?;
-        let url = format!("{base}/xrpc/com.atproto.repo.createRecord");
         let body = serde_json::json!({
             "repo": self.did(),
             "collection": BLOCK_COLLECTION,
@@ -83,58 +59,9 @@ impl ChatService {
             }
         });
 
-        let bearer = self.current_bearer().await?;
-        let headers = self.bearer_headers(&bearer)?;
-        let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let status = resp.status();
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let body_bytes = if self.should_retry_after_refresh(status, &body_bytes) {
-            let new_bearer = self.refresh_bearer().await?;
-            let headers = self.bearer_headers(&new_bearer)?;
-            let retry_resp = self
-                .http
-                .post(&url)
-                .headers(headers)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
-            let retry_status = retry_resp.status();
-            let retry_bytes = retry_resp
-                .bytes()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
-            if !retry_status.is_success() {
-                let err_body = String::from_utf8_lossy(&retry_bytes);
-                return Err(CatmosError::Xrpc(format!(
-                    "createRecord({BLOCK_COLLECTION}) returned {retry_status}: {err_body}"
-                )));
-            }
-            retry_bytes
-        } else {
-            if !status.is_success() {
-                let err_body = String::from_utf8_lossy(&body_bytes);
-                return Err(CatmosError::Xrpc(format!(
-                    "createRecord({BLOCK_COLLECTION}) returned {status}: {err_body}"
-                )));
-            }
-            body_bytes
-        };
-
-        let parsed: CreateRecordResp = serde_json::from_slice(&body_bytes)
-            .map_err(|e| CatmosError::Xrpc(format!("createRecord parse: {e}")))?;
+        let parsed: CreateRecordResp = self
+            .xrpc_procedure("com.atproto.repo.createRecord", &body)
+            .await?;
         Ok(parsed.uri)
     }
 
@@ -154,12 +81,26 @@ impl ChatService {
         }
 
         let mut deleted = 0usize;
+        let mut failure = None;
         for rkey in &matches {
-            if let Err(e) = self.delete_block_record(rkey).await {
-                tracing::warn!("delete block rkey={rkey} failed: {e}");
-            } else {
-                deleted += 1;
+            match self.delete_block_record(rkey).await {
+                Ok(()) => deleted += 1,
+                Err(error) => {
+                    tracing::warn!("delete block rkey={rkey} failed: {error}");
+                    failure = Some(error);
+                }
             }
+        }
+        if let Some(error) = failure {
+            let permission = if matches!(self.auth, crate::auth::AuthMethod::Cab { .. }) {
+                " Removing a block requires OAuth delete access to app.bsky.graph.block."
+            } else {
+                ""
+            };
+            return Err(CatmosError::Xrpc(format!(
+                "Removed {deleted} of {} block records. {error}.{permission}",
+                matches.len()
+            )));
         }
         Ok(deleted)
     }
@@ -205,8 +146,6 @@ impl ChatService {
     }
 
     async fn list_block_records_page(&self, cursor: Option<&str>) -> Result<ListRecordsResp> {
-        let base = self.atproto_repo_base()?;
-        let url = format!("{base}/xrpc/com.atproto.repo.listRecords");
         let did = self.did().to_string();
         let limit = "100".to_string();
 
@@ -219,111 +158,23 @@ impl ChatService {
             params.push(("cursor", c));
         }
 
-        let bearer = self.current_bearer().await?;
-        let headers = self.bearer_headers(&bearer)?;
-        let resp = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .query(&params)
-            .send()
+        self.xrpc_query("com.atproto.repo.listRecords", &params)
             .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let status = resp.status();
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let body_bytes = if self.should_retry_after_refresh(status, &body_bytes) {
-            let new_bearer = self.refresh_bearer().await?;
-            let headers = self.bearer_headers(&new_bearer)?;
-            let retry_resp = self
-                .http
-                .get(&url)
-                .headers(headers)
-                .query(&params)
-                .send()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
-            let retry_status = retry_resp.status();
-            let retry_bytes = retry_resp
-                .bytes()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
-            if !retry_status.is_success() {
-                let err_body = String::from_utf8_lossy(&retry_bytes);
-                return Err(CatmosError::Xrpc(format!(
-                    "listRecords({BLOCK_COLLECTION}) returned {retry_status}: {err_body}"
-                )));
-            }
-            retry_bytes
-        } else {
-            if !status.is_success() {
-                let err_body = String::from_utf8_lossy(&body_bytes);
-                return Err(CatmosError::Xrpc(format!(
-                    "listRecords({BLOCK_COLLECTION}) returned {status}: {err_body}"
-                )));
-            }
-            body_bytes
-        };
-
-        let parsed = serde_json::from_slice::<ListRecordsResp>(&body_bytes)
-            .map_err(|e| CatmosError::Xrpc(format!("listRecords parse: {e}")))?;
-        Ok(parsed)
     }
 
     async fn delete_block_record(&self, rkey: &str) -> Result<()> {
-        let base = self.atproto_repo_base()?;
-        let url = format!("{base}/xrpc/com.atproto.repo.deleteRecord");
         let body = serde_json::json!({
             "repo": self.did(),
             "collection": BLOCK_COLLECTION,
             "rkey": rkey,
         });
 
-        let bearer = self.current_bearer().await?;
-        let headers = self.bearer_headers(&bearer)?;
-        let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        let status = resp.status();
-        let body_bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
-
-        if self.should_retry_after_refresh(status, &body_bytes) {
-            let new_bearer = self.refresh_bearer().await?;
-            let headers = self.bearer_headers(&new_bearer)?;
-            let retry_resp = self
-                .http
-                .post(&url)
-                .headers(headers)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
-            let retry_status = retry_resp.status();
-            if !retry_status.is_success() {
-                let err_body = retry_resp.text().await.unwrap_or_default();
-                return Err(CatmosError::Xrpc(format!(
-                    "deleteRecord({BLOCK_COLLECTION}) returned {retry_status}: {err_body}"
-                )));
-            }
-        } else if !status.is_success() {
-            let err_body = String::from_utf8_lossy(&body_bytes);
-            return Err(CatmosError::Xrpc(format!(
-                "deleteRecord({BLOCK_COLLECTION}) returned {status}: {err_body}"
-            )));
-        }
+        self.xrpc_exchange(
+            "com.atproto.repo.deleteRecord",
+            &[],
+            Some(&serde_json::to_vec(&body)?),
+        )
+        .await?;
         Ok(())
     }
 }

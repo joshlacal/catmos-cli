@@ -148,14 +148,14 @@ struct SubscriptionTicketResponse {
 impl ChatService {
     /// Build a WebSocket URL from a subscription ticket.
     fn build_ws_url(
-        config: &crate::storage::config::Config,
+        delivery_url: &str,
         ticket: &str,
         cursor: &str,
         endpoint: Option<&str>,
     ) -> Result<String> {
         let fallback = format!(
             "{}/xrpc/blue.catbird.chat.subscribeEvents",
-            config.server.mls_url.trim_end_matches('/')
+            delivery_url.trim_end_matches('/')
         );
         let mut url = url::Url::parse(endpoint.unwrap_or(&fallback))
             .map_err(|_| CatmosError::WebSocket("invalid subscription endpoint".into()))?;
@@ -195,8 +195,14 @@ impl ChatService {
             )
             .await?;
 
+        let delivery_url = if matches!(self.auth, crate::auth::AuthMethod::Cab { .. }) {
+            std::env::var("CATMOS_MLS_DS_URL")
+                .unwrap_or_else(|_| self.config.server.mls_url.clone())
+        } else {
+            self.config.server.mls_url.clone()
+        };
         Self::build_ws_url(
-            &self.config,
+            &delivery_url,
             &ticket_resp.ticket,
             event_cursor,
             ticket_resp.endpoint.as_deref(),

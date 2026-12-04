@@ -51,10 +51,7 @@ pub async fn run() -> anyhow::Result<()> {
     let token_session = restored.token_session;
 
     // ── 4. Create ChatService ──────────────────────────────────────────
-    let resolved_pds = match &auth {
-        catmos_core::auth::AuthMethod::AppPassword { pds_url, .. } => pds_url.clone(),
-        catmos_core::auth::AuthMethod::OAuth { nest_url, .. } => nest_url.clone(),
-    };
+    let resolved_pds = auth.pds_endpoint().to_owned();
     let home_ds_did = std::env::var("CATMOS_MLS_DS_DID")
         .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
     let home_ds_endpoint =

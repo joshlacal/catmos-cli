@@ -296,13 +296,14 @@ impl OAuthAuth {
 
     /// Persist OAuth session to the session store.
     pub async fn save(&self, db: &Database) -> Result<()> {
-        db.store_session_value("auth_method", "oauth").await?;
-        db.store_session_value("session_cookie", &self.session_cookie)
-            .await?;
-        db.store_session_value("did", &self.did).await?;
-        db.store_session_value("handle", &self.handle).await?;
-        db.store_session_value("nest_url", &self.nest_url).await?;
-        Ok(())
+        db.store_session_values(&[
+            ("auth_method", "oauth"),
+            ("session_cookie", &self.session_cookie),
+            ("did", &self.did),
+            ("handle", &self.handle),
+            ("nest_url", &self.nest_url),
+        ])
+        .await
     }
 
     /// Load previously-saved OAuth auth from the session store.
