@@ -25,3 +25,15 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting and coordinated discl
 ### Labyrinth account eligibility
 
 Run `catmos backup-check` to check the selected account’s OAuth grant and whether its personal data server recognizes the Spaces lookup method. A successful check verifies those two prerequisites. The CLI still needs archive setup, message backup and recovery integration.
+
+### Fresh profiles with native Labyrinth support
+
+The [native CLI release branch](https://github.com/joshlacal/catmos-cli/tree/codex/petrel-catmos-cli-provenance-recovered) shares its messaging and archive implementation with Catmos desktop. Build that branch against the sibling revisions in its `scripts/canonical-sibling-provenance.env`. Start with a new profile name to keep the device identity and encrypted store separate from existing CLI profiles.
+
+```bash
+catmos --profile my-native-device login your.handle
+catmos --profile my-native-device labyrinth enable
+catmos --profile my-native-device labyrinth recovery-setup
+```
+
+Login opens the Catmos authorization flow in a browser. Archive enrollment requires a Spaces-capable personal data server and the requested OAuth permissions. Keep the generated recovery code private. Existing profiles on the default branch can continue to use their saved account and messaging state. Migration of that state to the native branch remains pending.
