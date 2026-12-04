@@ -65,7 +65,9 @@ fn setting(name: &str, fallback: &str) -> String {
 fn oauth_scope(delivery_did: &Did) -> String {
     let mut scopes = REQUIRED_LABYRINTH_OAUTH_SCOPES.join(" ");
     scopes.push_str(" repo:blue.catbird.chat.declaration?action=create&action=update");
-    scopes.push_str(" repo:app.bsky.graph.block?action=create");
+    scopes.push_str(
+        " repo:app.bsky.graph.block?action=create repo:app.bsky.graph.block?action=delete",
+    );
     scopes.push_str(&format!(" rpc:*?aud={delivery_did}%23atproto_mls"));
     scopes
 }
