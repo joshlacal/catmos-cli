@@ -11,7 +11,7 @@ use catbird_mls::client::{
     CatbirdMlsClientConfig, EnrollmentReceipt, LabyrinthBackupStatus, LabyrinthRevocationOutcome,
     OtcPairingCompletion, OtcPairingOffer, PlatformChangeEvent, PlatformChangeObserver,
     PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
-    PlatformTransport, REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    PlatformTransport,
 };
 pub use catbird_mls::client::{
     DeviceRevocationReport, LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedSession,
@@ -1886,16 +1886,22 @@ impl CliUnifiedMlsClient {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn enroll_with_fixture_grant(
+        &self,
+    ) -> anyhow::Result<(EnrollmentReceipt, LabyrinthBackupStatus)> {
+        let granted = catbird_mls::client::REQUIRED_LABYRINTH_OAUTH_SCOPES
+            .iter()
+            .map(|scope| scope.to_string())
+            .collect::<Vec<_>>();
+        self.enable_and_enroll(&granted)
+    }
+
     pub fn enable_and_enroll(
         &self,
-        granted_scopes: Option<&[String]>,
+        granted_scopes: &[String],
     ) -> anyhow::Result<(EnrollmentReceipt, LabyrinthBackupStatus)> {
-        let default_scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        let scopes = granted_scopes.unwrap_or(&default_scopes);
-        let receipt = self.sdk.enroll_device(scopes)?;
+        let receipt = self.sdk.enroll_device(granted_scopes)?;
         Self::set_opted_in(&self.storage_root, &self.normalized_did, true)?;
         let status = self.sdk.labyrinth_status()?;
         Ok((receipt, status))
@@ -2207,6 +2213,16 @@ mod tests {
     }
 
     #[test]
+    fn missing_session_grant_refuses_enrollment_and_leaves_opt_in_unset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let did = "did:plc:catmoscliunified00001";
+        let client =
+            CliUnifiedMlsClient::open_for_testing(tmp.path().to_owned(), did, true).unwrap();
+        assert!(client.enable_and_enroll(&[]).is_err());
+        assert!(!CliUnifiedMlsClient::is_opted_in(tmp.path(), did));
+    }
+
+    #[test]
     fn cli_unified_client_enforces_ctl2_and_completes_labyrinth_flows() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let did = "did:plc:catmoscliunified00001";
@@ -2224,7 +2240,7 @@ mod tests {
 
         let client = CliUnifiedMlsClient::open_for_testing(tmp.path().to_path_buf(), did, true)
             .expect("open unified client");
-        let (receipt, status) = client.enable_and_enroll(None).expect("enroll");
+        let (receipt, status) = client.enroll_with_fixture_grant().expect("enroll");
         let parsed_uuid =
             uuid::Uuid::parse_str(&receipt.device_id).expect("device_id must be valid UUID");
         assert_eq!(parsed_uuid.get_version_num(), 4);
@@ -2267,7 +2283,7 @@ mod tests {
             shared_transport.clone(),
         )
         .expect("open dev_a");
-        let (_receipt, status_a) = dev_a.enable_and_enroll(None).expect("enroll dev_a");
+        let (_receipt, status_a) = dev_a.enroll_with_fixture_grant().expect("enroll dev_a");
         assert_eq!(status_a.epoch_seq, 1);
         let code = dev_a.setup_recovery_code().expect("recovery code on dev_a");
 
@@ -2283,7 +2299,7 @@ mod tests {
             shared_transport,
         )
         .expect("open dev_b");
-        let (_receipt_b, _) = dev_b.enable_and_enroll(None).expect("enroll dev_b");
+        let (_receipt_b, _) = dev_b.enroll_with_fixture_grant().expect("enroll dev_b");
         let restored_b = dev_b
             .restore_recovery_code(&code)
             .expect("restore on fresh dev_b from Space listRecords");
@@ -2305,7 +2321,9 @@ mod tests {
             transport.clone(),
         )
         .expect("open live client");
-        client.enable_and_enroll(None).expect("enroll live client");
+        client
+            .enroll_with_fixture_grant()
+            .expect("enroll live client");
         transport.omit_next_control_receipt();
         let error = client
             .sdk()
@@ -2330,7 +2348,7 @@ mod tests {
         let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
         let client = CliUnifiedMlsClient::open_for_testing(tmp.path().to_path_buf(), did, true)
             .expect("open unified client");
-        let (receipt, _) = client.enable_and_enroll(None).expect("enroll");
+        let (receipt, _) = client.enroll_with_fixture_grant().expect("enroll");
         client
             .set_local_device_name(Some("MacBook CLI"))
             .expect("persist local device name");

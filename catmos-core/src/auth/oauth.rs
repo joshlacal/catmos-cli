@@ -43,12 +43,15 @@ struct ExchangeResponse {
 struct SessionResponse {
     did: String,
     handle: String,
+    #[serde(default)]
+    granted_scopes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthSessionInfo {
     pub did: String,
     pub handle: String,
+    pub granted_scopes: Vec<String>,
 }
 
 struct CallbackState {
@@ -344,6 +347,7 @@ impl OAuthAuth {
         Ok(OAuthSessionInfo {
             did: session_info.did,
             handle: session_info.handle,
+            granted_scopes: session_info.granted_scopes,
         })
     }
 }
@@ -462,7 +466,8 @@ mod tests {
 
         Json(json!({
             "did": "did:plc:actual",
-            "handle": "actual.test"
+            "handle": "actual.test",
+            "granted_scopes": ["atproto"]
         }))
         .into_response()
     }
@@ -705,6 +710,7 @@ mod tests {
 
         assert_eq!(validated.did, "did:plc:actual");
         assert_eq!(validated.handle, "actual.test");
+        assert_eq!(validated.granted_scopes, ["atproto"]);
     }
 
     #[tokio::test]

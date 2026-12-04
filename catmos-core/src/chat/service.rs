@@ -1712,7 +1712,7 @@ mod tests {
             .expect("open live unified client"),
         );
         unified
-            .enable_and_enroll(None)
+            .enroll_with_fixture_grant()
             .expect("enroll unified client");
         service.set_unified_client(unified).await;
 
@@ -1790,7 +1790,7 @@ mod tests {
             )
             .expect("open unified client"),
         );
-        unified.enable_and_enroll(None).expect("enroll");
+        unified.enroll_with_fixture_grant().expect("enroll");
         service.set_unified_client(Arc::clone(&unified)).await;
 
         let healthy = service

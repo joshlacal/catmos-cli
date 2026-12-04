@@ -7,6 +7,8 @@ use keyring::api::CredentialStoreApi;
 use keyring::{Entry, Result};
 
 pub(crate) fn entry(service: &str, user: &str) -> Result<Entry> {
+    let scoped = crate::storage::config::Config::keychain_service(service);
+    let service = scoped.as_str();
     #[cfg(target_os = "macos")]
     {
         apple_native_keyring_store::keychain::Store::new()?.build(service, user, None)

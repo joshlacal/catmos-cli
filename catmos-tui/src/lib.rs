@@ -59,7 +59,7 @@ pub async fn run() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
     let home_ds_endpoint =
         std::env::var("CATMOS_MLS_DS_URL").unwrap_or_else(|_| config.server.mls_url.clone());
-    let data_dir = Config::data_dir()?;
+    let data_dir = Config::native_storage_root()?;
 
     let aliases = Arc::new(RwLock::new(AliasStore::load()?));
     let service = Arc::new(ChatService::new(
