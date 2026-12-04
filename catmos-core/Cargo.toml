@@ -6,6 +6,8 @@ edition = "2021"
 [features]
 # Hermetic per-account SQLCipher fixtures for CLI and TUI integration tests.
 fixture-storage = []
+# Keep packaged binaries independent of a runner-specific OpenSSL installation.
+vendored-openssl = ["libsqlite3-sys/bundled-sqlcipher-vendored-openssl"]
 
 [dependencies]
 catbird-mls = { workspace = true }
