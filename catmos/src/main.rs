@@ -5,8 +5,9 @@ use tokio::sync::RwLock;
 use tracing::info;
 
 use catmos_core::auth::app_password::AppPasswordAuth;
+use catmos_core::auth::cab::CabAuth;
 use catmos_core::auth::oauth::OAuthAuth;
-use catmos_core::auth::restore_saved_auth;
+use catmos_core::auth::{restore_saved_auth, AuthMethod};
 use catmos_core::chat::ChatService;
 use catmos_core::mls::MLS_CIPHER_SUITE;
 use catmos_core::storage::aliases::AliasStore;
@@ -17,6 +18,9 @@ use catmos_core::types::MessageContent;
 #[derive(Parser)]
 #[command(name = "catmos", about = "MLS group chat in your terminal")]
 struct Cli {
+    /// Isolate account files and keyring entries in a separate local device profile
+    #[arg(long, global = true)]
+    profile: Option<String>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -42,11 +46,14 @@ enum Commands {
     Messages {
         convo: String,
     },
-    /// Authentication
+    /// Sign in through the Catmos OAuth client assertion backend
     Login {
         handle: Option<String>,
         #[arg(long)]
         app_password: bool,
+        /// Sign in through the legacy Nest OAuth gateway
+        #[arg(long, conflicts_with = "app_password")]
+        nest: bool,
     },
     Logout,
     Accounts,
@@ -100,7 +107,7 @@ enum LabyrinthCommands {
     /// Generate and bind a 40-character GF(32) recovery code
     RecoverySetup,
     /// Restore mailbox epoch using a 40-character GF(32) recovery code
-    RecoveryRestore { code: String },
+    RecoveryRestore,
     /// Generate a 6-digit hybrid PQ (CPace + ML-KEM-768) One-Time Code
     OtcInitiate,
     /// Complete 6-digit hybrid PQ (CPace + ML-KEM-768) One-Time Code pairing
@@ -282,22 +289,22 @@ async fn init_service() -> anyhow::Result<Arc<ChatService>> {
     let auth = restored.auth;
     let token_session = restored.token_session;
     let restored_handle = match &auth {
-        catmos_core::auth::AuthMethod::AppPassword { handle, .. } => Some(handle.as_str()),
-        catmos_core::auth::AuthMethod::OAuth { .. } => None,
+        AuthMethod::AppPassword { handle, .. } => Some(handle.as_str()),
+        AuthMethod::Cab { account, .. } => Some(account.handle.as_str()),
+        AuthMethod::OAuth { .. } => None,
     };
-    let _ = Config::save_account_metadata(&did, restored_handle);
+    if let Some(handle) = restored_handle {
+        let _ = Config::save_account_metadata(&did, Some(handle));
+    }
 
     let aliases = Arc::new(RwLock::new(AliasStore::load()?));
 
-    let resolved_pds = match &auth {
-        catmos_core::auth::AuthMethod::AppPassword { pds_url, .. } => pds_url.clone(),
-        catmos_core::auth::AuthMethod::OAuth { nest_url, .. } => nest_url.clone(),
-    };
+    let resolved_pds = auth.pds_endpoint().to_owned();
     let home_ds_did = std::env::var("CATMOS_MLS_DS_DID")
         .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
     let home_ds_endpoint =
         std::env::var("CATMOS_MLS_DS_URL").unwrap_or_else(|_| config.server.mls_url.clone());
-    let data_dir = Config::data_dir()?;
+    let data_dir = Config::native_storage_root()?;
 
     let db = Arc::new(db);
     let service = Arc::new(ChatService::new(
@@ -360,8 +367,7 @@ async fn init_service() -> anyhow::Result<Arc<ChatService>> {
     Ok(service)
 }
 
-/// Open (or create) a per-account database for a login flow where we don't yet
-/// have a ChatService. Returns the Database so auth can be saved.
+/// Open the encrypted account database before constructing a chat service.
 async fn open_account_db(did: &str) -> anyhow::Result<Database> {
     let account_dir = Config::account_data_dir(did)?;
     let db_path = account_dir.join("catmos.db");
@@ -370,34 +376,25 @@ async fn open_account_db(did: &str) -> anyhow::Result<Database> {
     Ok(db)
 }
 
-/// Open a `CliUnifiedMlsClient` for `did`, loading any persisted bearer token
-/// and PDS/gateway endpoint from `catmos.db` when present.
+/// Open the native client with the OAuth session belonging to this account.
 async fn open_unified_for_did(
     config: &Config,
     did: &str,
 ) -> anyhow::Result<catmos_core::CliUnifiedMlsClient> {
-    let data_dir = Config::data_dir()?;
-    let mut resolved_pds = "https://swan.place".to_string();
-    let mut resolved_bearer: Option<String> = None;
-    if let Ok(account_dir) = Config::account_data_dir(did) {
-        let db_path = account_dir.join("catmos.db");
-        if db_path.exists() {
-            if let Ok(db_key) = catmos_core::mls::context::get_or_create_db_key(did) {
-                if let Ok(db) = Database::open(&db_path, &db_key).await {
-                    if let Ok(Some(ap)) = AppPasswordAuth::load(&db).await {
-                        if !ap.pds_url.trim().is_empty() {
-                            resolved_pds = ap.pds_url.clone();
-                        }
-                        resolved_bearer = ap.session.current_bearer().await.ok();
-                    } else if let Ok(Some(oauth)) = OAuthAuth::load(&db).await {
-                        if !oauth.nest_url.trim().is_empty() {
-                            resolved_pds = oauth.nest_url.clone();
-                        }
-                        resolved_bearer = Some(oauth.session_cookie);
-                    }
-                }
-            }
-        }
+    Ok(open_unified_with_grant(config, did).await?.0)
+}
+
+async fn open_unified_with_grant(
+    config: &Config,
+    did: &str,
+) -> anyhow::Result<(catmos_core::CliUnifiedMlsClient, Vec<String>)> {
+    let data_dir = Config::native_storage_root()?;
+    let db = open_account_db(did).await?;
+    let restored = restore_saved_auth(&db, did)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("No saved session. Run `catmos login` first."))?;
+    if matches!(restored.auth, AuthMethod::AppPassword { .. }) {
+        anyhow::bail!("Labyrinth requires OAuth. Run `catmos login` in this profile.");
     }
     let home_ds_did = std::env::var("CATMOS_MLS_DS_DID")
         .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
@@ -408,10 +405,18 @@ async fn open_unified_for_did(
         did,
         home_ds_did,
         home_ds_endpoint,
-        resolved_pds,
+        restored.auth.pds_endpoint().to_owned(),
     )?;
-    client.set_bearer_token(resolved_bearer);
-    Ok(client)
+    client.set_session_auth(&restored.auth);
+    Ok((client, restored.granted_scopes))
+}
+
+/// Retire a previous direct OAuth session before switching this account to another method.
+async fn retire_previous_cab(db: &Database, did: &str) -> anyhow::Result<()> {
+    if db.get_session_value("auth_method").await?.as_deref() == Some("cab") {
+        CabAuth::open_profile()?.logout(did).await?;
+    }
+    Ok(())
 }
 
 // ── Command dispatch ────────────────────────────────────────────────────────
@@ -422,6 +427,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
         Commands::Login {
             handle,
             app_password,
+            nest,
         } => {
             let handle = match handle {
                 Some(h) => h,
@@ -433,7 +439,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 }
             };
 
-            if app_password {
+            let (did, saved_handle) = if app_password {
                 eprint!("App password: ");
                 let password = rpassword::read_password().or_else(|_| {
                     let mut line = String::new();
@@ -442,37 +448,41 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 })?;
 
                 let session = AppPasswordAuth::login(&handle, &password).await?;
-                println!("Logged in as {} ({})", session.handle, session.did);
 
                 let db = open_account_db(&session.did).await?;
+                retire_previous_cab(&db, &session.did).await?;
                 session.save(&db).await?;
-                let _ = Config::save_account_metadata(&session.did, Some(&session.handle));
-
-                let mut config = Config::load()?;
-                config.default_account = Some(session.did);
-                config.save()?;
-            } else {
+                (session.did, session.handle)
+            } else if nest {
                 let config = Config::load()?;
                 let nest_url = &config.server.nest_url;
 
                 println!("Starting OAuth flow for {handle}...");
                 let session = OAuthAuth::login(&handle, nest_url).await?;
-                println!("Logged in as {}", session.did);
 
                 let db = open_account_db(&session.did).await?;
+                retire_previous_cab(&db, &session.did).await?;
                 session.save(&db).await?;
-                let _ = Config::save_account_metadata(&session.did, Some(&handle));
+                (session.did, session.handle)
+            } else {
+                let auth = CabAuth::open_profile()?;
+                let account = auth.login(&handle).await?;
+                let db = open_account_db(&account.did).await?;
+                db.save_cab_account(&account.did, &account.handle).await?;
+                (account.did, account.handle)
+            };
 
-                let mut config = Config::load()?;
-                config.default_account = Some(session.did);
-                config.save()?;
-            }
+            Config::save_account_metadata(&did, Some(&saved_handle))?;
+            let mut config = Config::load()?;
+            config.default_account = Some(did.clone());
+            config.save()?;
+            println!("Logged in as {saved_handle} ({did})");
         }
 
         Commands::Logout => {
             let mut config = Config::load()?;
             if let Some(acct) = config.default_account.clone() {
-                if let Ok(data_dir) = Config::data_dir() {
+                if let Ok(data_dir) = Config::native_storage_root() {
                     if catmos_core::CliUnifiedMlsClient::is_opted_in(&data_dir, &acct) {
                         if let Ok(client) = open_unified_for_did(&config, &acct).await {
                             if let Err(e) = client.logout_and_retire() {
@@ -483,16 +493,9 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         }
                     }
                 }
-                if let Ok(account_dir) = Config::account_data_dir(&acct) {
-                    let db_path = account_dir.join("catmos.db");
-                    if db_path.exists() {
-                        if let Ok(db_key) = catmos_core::mls::context::get_or_create_db_key(&acct) {
-                            if let Ok(db) = Database::open(&db_path, &db_key).await {
-                                let _ = db.clear_auth_session().await;
-                            }
-                        }
-                    }
-                }
+                let db = open_account_db(&acct).await?;
+                retire_previous_cab(&db, &acct).await?;
+                db.clear_auth_session().await?;
                 if let Ok(config_dir) = Config::config_dir() {
                     let _ = catmos_core::storage::keys::delete_content_root_key(&config_dir, &acct);
                 }
@@ -852,11 +855,11 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         anyhow::anyhow!("No account configured. Run `catmos login` first.")
                     })?
                     .to_string();
-                let client = open_unified_for_did(&config, &did).await?;
+                let (client, grants) = open_unified_with_grant(&config, &did).await?;
                 if name.is_some() {
                     client.set_local_device_name(name.as_deref())?;
                 }
-                let (receipt, _status) = client.enable_and_enroll(None)?;
+                let (receipt, _status) = client.enable_and_enroll(&grants)?;
                 let pending = client.is_device_pending_approval().unwrap_or(false);
                 println!(
                     "Registered device: id={} (pending_approval={pending})",
@@ -1128,19 +1131,19 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("No account configured. Run `catmos login` first."))?
                 .to_string();
-            let data_dir = Config::data_dir()?;
+            let data_dir = Config::native_storage_root()?;
 
             match subcmd {
                 LabyrinthCommands::Enable => {
-                    let client = open_unified_for_did(&config, &did).await?;
-                    let (receipt, status) = client.enable_and_enroll(None)?;
-                    println!(
-                        "Enabled MLS + Labyrinth 1.1 for {} (device={}, mailbox={}, epoch={})",
-                        receipt.account_did,
-                        receipt.device_id,
-                        status.mailbox_space_uri,
-                        status.epoch_seq
-                    );
+                    let (client, grants) = open_unified_with_grant(&config, &did).await?;
+                    let (receipt, _) = client.enable_and_enroll(&grants)?;
+                    match client.sdk().prepare_labyrinth_archive()? {
+                        Some(status) => println!(
+                            "Labyrinth backup is ready for {} (device={}, mailbox={}, epoch={})",
+                            receipt.account_did, receipt.device_id, status.mailbox_space_uri, status.epoch_seq
+                        ),
+                        None => println!("Device enrolled. Unlock the existing backup with `catmos labyrinth recovery-restore`."),
+                    }
                 }
                 LabyrinthCommands::Status => {
                     if !catmos_core::CliUnifiedMlsClient::is_opted_in(&data_dir, &did) {
@@ -1156,7 +1159,8 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     let code = client.setup_recovery_code()?;
                     println!("40-character GF(32) Labyrinth recovery code:\n{code}");
                 }
-                LabyrinthCommands::RecoveryRestore { code } => {
+                LabyrinthCommands::RecoveryRestore => {
+                    let code = rpassword::prompt_password("Labyrinth recovery code: ")?;
                     let client = open_unified_for_did(&config, &did).await?;
                     let status = client.restore_recovery_code(&code)?;
                     println!("Restored Labyrinth mailbox to epoch {}", status.epoch_seq);
@@ -1242,6 +1246,8 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let env_profile = std::env::var("CATMOS_PROFILE").ok();
+    Config::initialize_profile(cli.profile.as_deref().or(env_profile.as_deref()))?;
     let is_tui = matches!(cli.command, None | Some(Commands::Chat));
 
     // Default filter: suppress noisy openmls internals
@@ -1272,14 +1278,11 @@ async fn main() -> anyhow::Result<()> {
     // Bridge `log` crate (used by openmls) into tracing so the filter above works
     tracing_log::LogTracer::init().ok();
 
-    match cli.command {
-        None | Some(Commands::Chat) => {
-            catmos_tui::run().await?;
+    Database::run_to_completion(async {
+        match cli.command {
+            None | Some(Commands::Chat) => catmos_tui::run().await,
+            Some(cmd) => handle_command(cmd).await,
         }
-        Some(cmd) => {
-            handle_command(cmd).await?;
-        }
-    }
-
-    Ok(())
+    })
+    .await
 }

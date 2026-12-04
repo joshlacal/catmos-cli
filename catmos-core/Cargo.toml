@@ -9,7 +9,8 @@ fixture-storage = []
 
 [dependencies]
 catbird-mls = { workspace = true }
-petrel = { workspace = true }
+petrel = { workspace = true, features = ["file-store"] }
+http = "1"
 petrel-api = { workspace = true }
 petrel-core = { workspace = true }
 petrel-catbird = { workspace = true }
@@ -23,8 +24,8 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 bytes = { workspace = true }
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite"] }
-libsqlite3-sys = { version = "0.35.0", features = ["bundled-sqlcipher"], default-features = false }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
+libsqlite3-sys = { version = "0.39", features = ["bundled-sqlcipher"], default-features = false }
 keyring = { package = "keyring-core", version = "1.0.1" }
 toml = "0.9.8"
 dirs = "7.0.0"
@@ -35,7 +36,7 @@ hex = "0.4.3"
 ulid = { workspace = true }
 sha2 = "0.11.1"
 reqwest = { version = "0.13.5", features = ["query", "json"] }
-rusqlite = { version = "=0.37.0", default-features = false, features = ["bundled-sqlcipher"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
 axum = "0.8.9"
 open = "5.4.5"
 async-trait = "0.1.92"
@@ -45,13 +46,14 @@ futures-util = "0.3.34"
 hostname = "0.4.2"
 
 [dev-dependencies]
+petrel-e2e = { path = "../../Petrel/rust/petrel-e2e" }
 serde_ipld_dagcbor = "0.7.0"
 catmos-core = { path = ".", features = ["fixture-storage"] }
 tempfile = "3.27.0"
 blake3 = "1.8.7"
 atproto-spaces = { workspace = true }
-openmls = { version = "0.9.0-rc.3", git = "https://github.com/joshlacal/openmls", rev = "679bdc31ef44dc919f28aee9ce442ec8eb0682c0" }
-openmls_libcrux_crypto = { version = "0.4.0-rc.3", git = "https://github.com/joshlacal/openmls", rev = "679bdc31ef44dc919f28aee9ce442ec8eb0682c0" }
+openmls = { version = "=0.10.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83" }
+openmls_libcrux_crypto = { version = "=0.5.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83" }
 tls_codec = "0.5.0"
 # Unit tests open catbird-mls's explicit offline archive harness (`open_offline_archive_for_test`).
 catbird-mls = { workspace = true, features = ["test-utils"] }

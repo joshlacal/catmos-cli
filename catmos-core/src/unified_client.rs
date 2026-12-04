@@ -11,7 +11,7 @@ use catbird_mls::client::{
     CatbirdMlsClientConfig, EnrollmentReceipt, LabyrinthBackupStatus, LabyrinthRevocationOutcome,
     OtcPairingCompletion, OtcPairingOffer, PlatformChangeEvent, PlatformChangeObserver,
     PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
-    PlatformTransport, REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    PlatformTransport,
 };
 pub use catbird_mls::client::{
     DeviceRevocationReport, LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedSession,
@@ -287,9 +287,18 @@ impl MockDsState {
     }
 }
 
+#[derive(Clone)]
+enum PlatformAuth {
+    Bearer(String),
+    Cab {
+        auth: Arc<crate::auth::cab::CabAuth>,
+        did: String,
+    },
+}
+
 pub struct CliPlatformTransport {
     http: reqwest::Client,
-    bearer_token: RwLock<Option<String>>,
+    auth: RwLock<Option<PlatformAuth>>,
     pds_endpoint: RwLock<String>,
     home_ds_endpoint: RwLock<String>,
     home_ds_did: RwLock<String>,
@@ -432,7 +441,7 @@ impl CliPlatformTransport {
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             http,
-            bearer_token: RwLock::new(None),
+            auth: RwLock::new(None),
             pds_endpoint: RwLock::new("https://swan.place".to_string()),
             home_ds_endpoint: RwLock::new("https://chat.catbird.blue".to_string()),
             home_ds_did: RwLock::new("did:web:chat.catbird.blue".to_string()),
@@ -503,9 +512,15 @@ impl CliPlatformTransport {
         }
     }
 
+    pub(crate) fn set_cab_auth(&self, auth: Arc<crate::auth::cab::CabAuth>, did: String) {
+        if let Ok(mut guard) = self.auth.write() {
+            *guard = Some(PlatformAuth::Cab { auth, did });
+        }
+    }
+
     pub fn set_bearer_token(&self, token: Option<String>) {
-        if let Ok(mut guard) = self.bearer_token.write() {
-            *guard = token;
+        if let Ok(mut guard) = self.auth.write() {
+            *guard = token.map(PlatformAuth::Bearer);
         }
     }
 
@@ -1582,7 +1597,11 @@ impl PlatformTransport for CliPlatformTransport {
         }
 
         let http = self.http.clone();
-        let bearer = self.bearer_token.read().ok().and_then(|g| g.clone());
+        let auth = self
+            .auth
+            .read()
+            .map_err(|_| MLSError::Internal("account transport lock poisoned".into()))?
+            .clone();
         let pds_endpoint = self
             .pds_endpoint
             .read()
@@ -1616,29 +1635,52 @@ impl PlatformTransport for CliPlatformTransport {
                     builder = builder.header(&h.name, &h.value);
                 }
                 if !has_auth {
-                    if let Some(tok) = bearer {
-                        let req_origin = origin_key(&request.url);
-                        let delivery_method = extract_xrpc_nsid(&request.url).filter(|nsid| {
-                            req_origin.is_some()
-                                && req_origin == origin_key(&home_ds_endpoint)
-                                && crate::mls::is_delivery_service_method(nsid)
-                        });
-                        if let Some(nsid) = delivery_method {
-                            let service_jwt = crate::mls::mint_delivery_service_token(
+                    let req_origin = origin_key(&request.url);
+                    let at_delivery =
+                        req_origin.is_some() && req_origin == origin_key(&home_ds_endpoint);
+                    let at_pds = req_origin.is_some() && req_origin == origin_key(&pds_endpoint);
+                    let method = extract_xrpc_nsid(&request.url);
+                    let delivery_method = method
+                        .as_deref()
+                        .filter(|nsid| at_delivery && crate::mls::is_delivery_service_method(nsid));
+                    match (auth, delivery_method) {
+                        (Some(PlatformAuth::Cab { auth, did }), Some(nsid)) => {
+                            let audience = format!("{home_ds_did}#atproto_mls");
+                            let jwt =
+                                auth.service_token(&did, &audience, nsid)
+                                    .await
+                                    .map_err(|e| {
+                                        MLSError::Internal(format!(
+                                            "getServiceAuth for {nsid} failed: {e}"
+                                        ))
+                                    })?;
+                            builder = builder.bearer_auth(jwt);
+                        }
+                        (Some(PlatformAuth::Cab { auth, did }), None)
+                            if at_pds && method.is_some() =>
+                        {
+                            return auth.pds_exchange(&did, &request).await.map_err(|e| {
+                                MLSError::Internal(format!("authenticated PDS request failed: {e}"))
+                            });
+                        }
+                        (Some(PlatformAuth::Bearer(token)), Some(nsid)) => {
+                            let jwt = crate::mls::mint_delivery_service_token(
                                 &http,
                                 &pds_endpoint,
                                 &home_ds_did,
-                                &nsid,
-                                &tok,
+                                nsid,
+                                &token,
                             )
                             .await
                             .map_err(|e| {
                                 MLSError::Internal(format!("getServiceAuth for {nsid} failed: {e}"))
                             })?;
-                            builder = builder.bearer_auth(service_jwt);
-                        } else if req_origin.is_some() && req_origin == origin_key(&pds_endpoint) {
-                            builder = builder.bearer_auth(tok);
+                            builder = builder.bearer_auth(jwt);
                         }
+                        (Some(PlatformAuth::Bearer(token)), None) if at_pds => {
+                            builder = builder.bearer_auth(token);
+                        }
+                        _ => {}
                     }
                 }
                 if let Some(body) = request.body {
@@ -1760,6 +1802,19 @@ impl CliUnifiedMlsClient {
         self.transport.set_bearer_token(token);
     }
 
+    pub fn set_session_auth(&self, method: &crate::auth::AuthMethod) {
+        match method {
+            crate::auth::AuthMethod::Cab { auth, account } => {
+                self.transport
+                    .set_cab_auth(Arc::clone(auth), account.did.clone());
+            }
+            crate::auth::AuthMethod::OAuth { session_cookie, .. } => {
+                self.set_bearer_token(Some(session_cookie.clone()));
+            }
+            crate::auth::AuthMethod::AppPassword { .. } => self.set_bearer_token(None),
+        }
+    }
+
     /// Open a fresh hermetic account using the ordinary native reader and an
     /// in-memory keyring. The extra database handle seeds recorded test rows.
     #[cfg(feature = "fixture-storage")]
@@ -1863,15 +1918,19 @@ impl CliUnifiedMlsClient {
         let observer: Arc<dyn PlatformChangeObserver> = Arc::new(CliChangeObserver);
         let keystore_for_sdk = Arc::clone(&keystore);
         #[cfg(test)]
-        let sdk = if transport.offline_archive_for_test {
-            CatbirdMlsClient::open_offline_archive_for_test(
-                cfg,
-                keystore_for_sdk,
-                transport.clone(),
-                Some(observer),
-            )?
-        } else {
-            CatbirdMlsClient::open(cfg, keystore_for_sdk, transport.clone(), Some(observer))?
+        let sdk = {
+            let sdk_transport: Arc<dyn PlatformTransport> = if transport.mock_space_store.is_some()
+            {
+                catbird_mls::client::traits::in_memory_public_reads(transport.clone())
+            } else {
+                transport.clone()
+            };
+            let open = if transport.offline_archive_for_test {
+                CatbirdMlsClient::open_offline_archive_for_test
+            } else {
+                CatbirdMlsClient::open
+            };
+            open(cfg, keystore_for_sdk, sdk_transport, Some(observer))?
         };
         #[cfg(not(test))]
         let sdk = CatbirdMlsClient::open(cfg, keystore_for_sdk, transport.clone(), Some(observer))?;
@@ -1886,16 +1945,22 @@ impl CliUnifiedMlsClient {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn enroll_with_fixture_grant(
+        &self,
+    ) -> anyhow::Result<(EnrollmentReceipt, LabyrinthBackupStatus)> {
+        let granted = catbird_mls::client::REQUIRED_LABYRINTH_OAUTH_SCOPES
+            .iter()
+            .map(|scope| scope.to_string())
+            .collect::<Vec<_>>();
+        self.enable_and_enroll(&granted)
+    }
+
     pub fn enable_and_enroll(
         &self,
-        granted_scopes: Option<&[String]>,
+        granted_scopes: &[String],
     ) -> anyhow::Result<(EnrollmentReceipt, LabyrinthBackupStatus)> {
-        let default_scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        let scopes = granted_scopes.unwrap_or(&default_scopes);
-        let receipt = self.sdk.enroll_device(scopes)?;
+        let receipt = self.sdk.enroll_device(granted_scopes)?;
         Self::set_opted_in(&self.storage_root, &self.normalized_did, true)?;
         let status = self.sdk.labyrinth_status()?;
         Ok((receipt, status))
@@ -2207,6 +2272,16 @@ mod tests {
     }
 
     #[test]
+    fn missing_session_grant_refuses_enrollment_and_leaves_opt_in_unset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let did = "did:plc:catmoscliunified00001";
+        let client =
+            CliUnifiedMlsClient::open_for_testing(tmp.path().to_owned(), did, true).unwrap();
+        assert!(client.enable_and_enroll(&[]).is_err());
+        assert!(!CliUnifiedMlsClient::is_opted_in(tmp.path(), did));
+    }
+
+    #[test]
     fn cli_unified_client_enforces_ctl2_and_completes_labyrinth_flows() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let did = "did:plc:catmoscliunified00001";
@@ -2224,7 +2299,7 @@ mod tests {
 
         let client = CliUnifiedMlsClient::open_for_testing(tmp.path().to_path_buf(), did, true)
             .expect("open unified client");
-        let (receipt, status) = client.enable_and_enroll(None).expect("enroll");
+        let (receipt, status) = client.enroll_with_fixture_grant().expect("enroll");
         let parsed_uuid =
             uuid::Uuid::parse_str(&receipt.device_id).expect("device_id must be valid UUID");
         assert_eq!(parsed_uuid.get_version_num(), 4);
@@ -2267,7 +2342,7 @@ mod tests {
             shared_transport.clone(),
         )
         .expect("open dev_a");
-        let (_receipt, status_a) = dev_a.enable_and_enroll(None).expect("enroll dev_a");
+        let (_receipt, status_a) = dev_a.enroll_with_fixture_grant().expect("enroll dev_a");
         assert_eq!(status_a.epoch_seq, 1);
         let code = dev_a.setup_recovery_code().expect("recovery code on dev_a");
 
@@ -2283,7 +2358,7 @@ mod tests {
             shared_transport,
         )
         .expect("open dev_b");
-        let (_receipt_b, _) = dev_b.enable_and_enroll(None).expect("enroll dev_b");
+        let (_receipt_b, _) = dev_b.enroll_with_fixture_grant().expect("enroll dev_b");
         let restored_b = dev_b
             .restore_recovery_code(&code)
             .expect("restore on fresh dev_b from Space listRecords");
@@ -2305,7 +2380,9 @@ mod tests {
             transport.clone(),
         )
         .expect("open live client");
-        client.enable_and_enroll(None).expect("enroll live client");
+        client
+            .enroll_with_fixture_grant()
+            .expect("enroll live client");
         transport.omit_next_control_receipt();
         let error = client
             .sdk()
@@ -2330,7 +2407,7 @@ mod tests {
         let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
         let client = CliUnifiedMlsClient::open_for_testing(tmp.path().to_path_buf(), did, true)
             .expect("open unified client");
-        let (receipt, _) = client.enable_and_enroll(None).expect("enroll");
+        let (receipt, _) = client.enroll_with_fixture_grant().expect("enroll");
         client
             .set_local_device_name(Some("MacBook CLI"))
             .expect("persist local device name");

@@ -51,15 +51,12 @@ pub async fn run() -> anyhow::Result<()> {
     let token_session = restored.token_session;
 
     // ── 4. Create ChatService ──────────────────────────────────────────
-    let resolved_pds = match &auth {
-        catmos_core::auth::AuthMethod::AppPassword { pds_url, .. } => pds_url.clone(),
-        catmos_core::auth::AuthMethod::OAuth { nest_url, .. } => nest_url.clone(),
-    };
+    let resolved_pds = auth.pds_endpoint().to_owned();
     let home_ds_did = std::env::var("CATMOS_MLS_DS_DID")
         .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
     let home_ds_endpoint =
         std::env::var("CATMOS_MLS_DS_URL").unwrap_or_else(|_| config.server.mls_url.clone());
-    let data_dir = Config::data_dir()?;
+    let data_dir = Config::native_storage_root()?;
 
     let aliases = Arc::new(RwLock::new(AliasStore::load()?));
     let service = Arc::new(ChatService::new(
@@ -905,6 +902,7 @@ mod tui_event_tests {
         reload_messages(&mut app).await;
         assert!(app.messages.is_empty());
         assert!(!screen_text(&app).contains("after cutoff"));
+        db.close().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }

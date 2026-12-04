@@ -43,12 +43,15 @@ struct ExchangeResponse {
 struct SessionResponse {
     did: String,
     handle: String,
+    #[serde(default)]
+    granted_scopes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthSessionInfo {
     pub did: String,
     pub handle: String,
+    pub granted_scopes: Vec<String>,
 }
 
 struct CallbackState {
@@ -293,13 +296,14 @@ impl OAuthAuth {
 
     /// Persist OAuth session to the session store.
     pub async fn save(&self, db: &Database) -> Result<()> {
-        db.store_session_value("auth_method", "oauth").await?;
-        db.store_session_value("session_cookie", &self.session_cookie)
-            .await?;
-        db.store_session_value("did", &self.did).await?;
-        db.store_session_value("handle", &self.handle).await?;
-        db.store_session_value("nest_url", &self.nest_url).await?;
-        Ok(())
+        db.store_session_values(&[
+            ("auth_method", "oauth"),
+            ("session_cookie", &self.session_cookie),
+            ("did", &self.did),
+            ("handle", &self.handle),
+            ("nest_url", &self.nest_url),
+        ])
+        .await
     }
 
     /// Load previously-saved OAuth auth from the session store.
@@ -344,6 +348,7 @@ impl OAuthAuth {
         Ok(OAuthSessionInfo {
             did: session_info.did,
             handle: session_info.handle,
+            granted_scopes: session_info.granted_scopes,
         })
     }
 }
@@ -462,7 +467,8 @@ mod tests {
 
         Json(json!({
             "did": "did:plc:actual",
-            "handle": "actual.test"
+            "handle": "actual.test",
+            "granted_scopes": ["atproto"]
         }))
         .into_response()
     }
@@ -705,6 +711,7 @@ mod tests {
 
         assert_eq!(validated.did, "did:plc:actual");
         assert_eq!(validated.handle, "actual.test");
+        assert_eq!(validated.granted_scopes, ["atproto"]);
     }
 
     #[tokio::test]

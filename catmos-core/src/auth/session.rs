@@ -280,6 +280,7 @@ mod tests {
         assert_eq!(auth.session.current_bearer().await.unwrap(), "old-access");
         assert_eq!(auth.session.refresh(&db).await.unwrap(), "new-access");
         drop(auth);
+        db.close().await;
         drop(db);
         let reopened = Database::open(&path, "local-test-only").await.unwrap();
         let auth = AppPasswordAuth::load(&reopened).await.unwrap().unwrap();
@@ -292,6 +293,7 @@ mod tests {
                 .as_deref(),
             Some("new-refresh")
         );
+        reopened.close().await;
         server.abort();
     }
 }

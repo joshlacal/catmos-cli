@@ -1,10 +1,10 @@
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::Row;
-use std::path::Path;
 use std::str::FromStr;
 #[cfg(any(test, feature = "fixture-storage"))]
 use std::sync::RwLock;
+use std::{cell::RefCell, future::Future, path::Path};
 
 use crate::error::{CatmosError, Result};
 use crate::recovery::{
@@ -34,7 +34,31 @@ pub struct Database {
     content_root_key: RwLock<Option<Vec<u8>>>,
 }
 
+tokio::task_local! {
+    static COMMAND_POOLS: RefCell<Vec<SqlitePool>>;
+}
+
 impl Database {
+    /// Keep pools opened by the command alive until its result is known, then wait for
+    /// SQLx's SQLite workers to release their SQLCipher handles before process teardown.
+    pub async fn run_to_completion<T>(command: impl Future<Output = T>) -> T {
+        COMMAND_POOLS
+            .scope(RefCell::new(Vec::new()), async {
+                let result = command.await;
+                let pools = COMMAND_POOLS.with(RefCell::take);
+                for pool in pools {
+                    pool.close().await;
+                }
+                result
+            })
+            .await
+    }
+
+    /// Standalone callers can explicitly finish an account database before dropping their runtime.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
     /// Open (or create) a SQLCipher database at `path` with the given encryption key.
     pub async fn open(path: &Path, encryption_key: &str) -> Result<Self> {
         let url = format!("sqlite:{}", path.display());
@@ -51,19 +75,27 @@ impl Database {
             .await?;
 
         // Verify the key works by reading from the DB
-        sqlx::query("SELECT count(*) FROM sqlite_master")
+        if sqlx::query("SELECT count(*) FROM sqlite_master")
             .fetch_one(&pool)
             .await
-            .map_err(|_| {
-                CatmosError::Storage("Database key incorrect or database corrupted".into())
-            })?;
+            .is_err()
+        {
+            pool.close().await;
+            return Err(CatmosError::Storage(
+                "Database key incorrect or database corrupted".into(),
+            ));
+        }
 
         let db = Self {
             pool,
             #[cfg(any(test, feature = "fixture-storage"))]
             content_root_key: RwLock::new(None),
         };
-        db.migrate().await?;
+        if let Err(error) = db.migrate().await {
+            db.close().await;
+            return Err(error);
+        }
+        let _ = COMMAND_POOLS.try_with(|pools| pools.borrow_mut().push(db.pool.clone()));
         Ok(db)
     }
 
@@ -347,19 +379,26 @@ impl Database {
         Ok(())
     }
 
+    /// Save the selector for the encrypted Petrel session and retire obsolete login data atomically.
+    pub async fn save_cab_account(&self, did: &str, handle: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(Self::CLEAR_AUTH_SQL).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO session (key, value) VALUES ('auth_method', 'cab'), ('did', ?1), ('handle', ?2)")
+            .bind(did)
+            .bind(handle)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    const CLEAR_AUTH_SQL: &'static str = "DELETE FROM session WHERE key IN
+        ('auth_method', 'session_cookie', 'did', 'handle', 'nest_url', 'access_jwt', 'refresh_jwt', 'pds_url')";
+
     pub async fn clear_auth_session(&self) -> Result<()> {
-        for key in [
-            "auth_method",
-            "session_cookie",
-            "did",
-            "handle",
-            "nest_url",
-            "access_jwt",
-            "refresh_jwt",
-            "pds_url",
-        ] {
-            self.delete_session_value(key).await?;
-        }
+        sqlx::query(Self::CLEAR_AUTH_SQL)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -874,6 +913,50 @@ impl Database {
             .collect();
 
         Ok(members)
+    }
+}
+
+#[cfg(test)]
+mod auth_session_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cab_login_replaces_only_authentication_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(&root.path().join("account.db"), "fixture-key")
+            .await
+            .unwrap();
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        db.store_session_values(&[
+            ("auth_method", "oauth"),
+            ("session_cookie", "old-session"),
+            ("refresh_jwt", "old-refresh"),
+            ("unrelated", "retained"),
+        ])
+        .await
+        .unwrap();
+
+        db.save_cab_account(did, "alice.test").await.unwrap();
+        for (key, expected) in [
+            ("auth_method", Some("cab")),
+            ("did", Some(did)),
+            ("handle", Some("alice.test")),
+            ("session_cookie", None),
+            ("refresh_jwt", None),
+            ("unrelated", Some("retained")),
+        ] {
+            assert_eq!(
+                db.get_session_value(key).await.unwrap().as_deref(),
+                expected
+            );
+        }
+        db.clear_auth_session().await.unwrap();
+        assert!(db.get_session_value("did").await.unwrap().is_none());
+        assert_eq!(
+            db.get_session_value("unrelated").await.unwrap().as_deref(),
+            Some("retained")
+        );
+        db.close().await;
     }
 }
 
@@ -1463,6 +1546,30 @@ mod reset_pending_tests {
                 flags.quarantine.is_none(),
                 "clear_quarantine must remove the persisted payload"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn error_return_closes_all_encrypted_account_pools() {
+        let dir = tempfile::tempdir().unwrap();
+        let result: std::result::Result<(), _> = Database::run_to_completion(async {
+            let first = Database::open(&dir.path().join("a.db"), "first-key")
+                .await
+                .unwrap();
+            let second = Database::open(&dir.path().join("b.db"), "second-key")
+                .await
+                .unwrap();
+            Err([first.pool.clone(), second.pool.clone()])
+        })
+        .await;
+        for pool in result.unwrap_err() {
+            assert!(pool.is_closed());
+            assert_eq!(pool.size(), 0);
         }
     }
 }
