@@ -1221,16 +1221,13 @@ async fn main() -> anyhow::Result<()> {
     // Bridge `log` crate (used by openmls) into tracing so the filter above works
     tracing_log::LogTracer::init().ok();
 
-    match cli.command {
-        None | Some(Commands::Chat) => {
-            catmos_tui::run().await?;
+    Database::run_to_completion(async {
+        match cli.command {
+            None | Some(Commands::Chat) => catmos_tui::run().await,
+            Some(cmd) => handle_command(cmd).await,
         }
-        Some(cmd) => {
-            handle_command(cmd).await?;
-        }
-    }
-
-    Ok(())
+    })
+    .await
 }
 
 #[cfg(test)]
