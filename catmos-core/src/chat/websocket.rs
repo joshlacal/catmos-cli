@@ -734,6 +734,7 @@ mod tests {
         drop(events);
         sockets.await.unwrap();
         ds_server.abort();
+        service.db.close().await;
     }
 
     fn error_frame(error: &str) -> Vec<u8> {
@@ -921,6 +922,7 @@ mod tests {
         drop(events);
         sockets.abort();
         ds_server.abort();
+        service.db.close().await;
     }
 
     /// Lexicon-shaped payload (camelCase keys), matching what the server

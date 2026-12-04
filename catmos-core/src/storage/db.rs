@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::Row;
-use std::path::Path;
+use std::{cell::RefCell, future::Future, path::Path};
 use std::str::FromStr;
 use std::sync::RwLock;
 
@@ -56,7 +56,31 @@ pub struct Database {
     content_root_key: RwLock<Option<Vec<u8>>>,
 }
 
+tokio::task_local! {
+    static COMMAND_POOLS: RefCell<Vec<SqlitePool>>;
+}
+
 impl Database {
+    /// Keep pools opened by the command alive until its result is known, then wait for
+    /// SQLx's SQLite workers to release their SQLCipher handles before process teardown.
+    pub async fn run_to_completion<T>(command: impl Future<Output = T>) -> T {
+        COMMAND_POOLS
+            .scope(RefCell::new(Vec::new()), async {
+                let result = command.await;
+                let pools = COMMAND_POOLS.with(RefCell::take);
+                for pool in pools {
+                    pool.close().await;
+                }
+                result
+            })
+            .await
+    }
+
+    /// Standalone callers can explicitly finish an account database before dropping their runtime.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
     /// Open (or create) a SQLCipher database at `path` with the given encryption key.
     pub async fn open(path: &Path, encryption_key: &str) -> Result<Self> {
         let url = format!("sqlite:{}", path.display());
@@ -73,18 +97,26 @@ impl Database {
             .await?;
 
         // Verify the key works by reading from the DB
-        sqlx::query("SELECT count(*) FROM sqlite_master")
+        if sqlx::query("SELECT count(*) FROM sqlite_master")
             .fetch_one(&pool)
             .await
-            .map_err(|_| {
-                CatmosError::Storage("Database key incorrect or database corrupted".into())
-            })?;
+            .is_err()
+        {
+            pool.close().await;
+            return Err(CatmosError::Storage(
+                "Database key incorrect or database corrupted".into(),
+            ));
+        }
 
         let db = Self {
             pool,
             content_root_key: RwLock::new(None),
         };
-        db.migrate().await?;
+        if let Err(error) = db.migrate().await {
+            db.close().await;
+            return Err(error);
+        }
+        let _ = COMMAND_POOLS.try_with(|pools| pools.borrow_mut().push(db.pool.clone()));
         Ok(db)
     }
 
@@ -2071,5 +2103,29 @@ fn map_message_row(row: &sqlx::sqlite::SqliteRow, root_key: Option<&[u8]>) -> Me
         created_at: DateTime::parse_from_rfc3339(&created_str)
             .unwrap_or_default()
             .with_timezone(&Utc),
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn error_return_closes_all_encrypted_account_pools() {
+        let dir = tempfile::tempdir().unwrap();
+        let result: std::result::Result<(), _> = Database::run_to_completion(async {
+            let first = Database::open(&dir.path().join("a.db"), "first-key")
+                .await
+                .unwrap();
+            let second = Database::open(&dir.path().join("b.db"), "second-key")
+                .await
+                .unwrap();
+            Err([first.pool.clone(), second.pool.clone()])
+        })
+        .await;
+        for pool in result.unwrap_err() {
+            assert!(pool.is_closed());
+            assert_eq!(pool.size(), 0);
+        }
     }
 }
