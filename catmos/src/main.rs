@@ -55,6 +55,8 @@ enum Commands {
     Messages {
         convo: String,
     },
+    /// Check account permissions and PDS support for encrypted history backups
+    BackupCheck,
     /// Authentication
     Login {
         handle: Option<String>,
@@ -450,6 +452,16 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 config.default_account = Some(session.did);
                 config.save()?;
             }
+        }
+
+        Commands::BackupCheck => {
+            let did = Config::load()?.default_account.ok_or_else(|| {
+                anyhow::anyhow!("No account configured. Run `catmos login` first.")
+            })?;
+            let db = open_account_db(&did).await?;
+            let eligibility = catmos_core::backup::check_eligibility(&db, &did).await?;
+            anyhow::ensure!(eligibility.eligible, "{}", eligibility.user_message);
+            println!("The account has the required Labyrinth OAuth permissions and its PDS recognizes the Spaces lookup method.");
         }
 
         Commands::Logout => {

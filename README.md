@@ -5,7 +5,7 @@ Rust command-line (`clap`) and terminal UI (`ratatui`) client for Catbird end-to
 ## Crates
 
 - **`catmos` (`catmos/`):** CLI entrypoint and subcommand dispatcher.
-- **`catmos-core` (`catmos-core/`):** `MlsManager` orchestration over `catbird-mls` (OpenMLS `0.10.0-rc.1`, hybrid PQ suite `0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`), OAuth loopback + app-password auth, encrypted group invite-link & join-request sync (`#3`), Labyrinth backup/recovery commands, and named multi-profile storage.
+- **`catmos-core` (`catmos-core/`):** `MlsManager` orchestration over `catbird-mls` (OpenMLS `0.10.0-rc.1`, hybrid PQ suite `0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`), OAuth loopback + app-password auth, encrypted group invite-link & join-request sync (`#3`), Labyrinth account eligibility checks, and named multi-profile storage.
 - **`catmos-tui` (`catmos-tui/`):** Interactive `ratatui` + `crossterm` terminal interface.
 
 ## Build & Run
@@ -21,3 +21,7 @@ Named multi-account CLI profile layout is documented in [docs/MLSV2_CLI_PROFILES
 ## Security
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting and coordinated disclosure.
+
+### Labyrinth account eligibility
+
+Run `catmos backup-check` to check the selected account’s OAuth grant and whether its personal data server recognizes the Spaces lookup method. A successful check verifies those two prerequisites. The CLI still needs archive setup, message backup and recovery integration.
