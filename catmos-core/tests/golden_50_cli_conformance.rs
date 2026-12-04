@@ -2,7 +2,7 @@
 //!
 //! Verifies `MANIFEST.sha256` across all 50 golden transcripts (`10` categories x `5` seeds),
 //! recomputes `wire_digest_blake3` and `post_state_blake3`, validates ATProto Space URIs,
-//! DID normalization, `D-2` pending-approval watermark guards, optional `0x004D` X-Wing TLS
+//! DID normalization, `D-2` pending-approval watermark guards, optional clean-chat TLS
 //! wire payloads, and round-trips all 50 transcripts' conversations, encrypted messages
 //! (`AES-GCM` `payload_encrypted` + chained 32-byte `entry_hmac`), and monotonic `readState`
 //! watermarks through the legacy SQLCipher fixture and the production native timeline reader.
@@ -110,7 +110,7 @@ fn verify_optional_tls_artifacts(node: &serde_json::Value) -> Result<usize, Stri
                         let kp = kp_in
                             .validate(provider.crypto(), ProtocolVersion::Mls10)
                             .map_err(|e| format!("KeyPackage validate in {k}: {e:?}"))?;
-                        if u16::from(kp.ciphersuite()) != 0x004D {
+                        if kp.ciphersuite() != catbird_mls::CLEAN_CHAT_CIPHERSUITE {
                             return Err(format!(
                                 "unexpected ciphersuite 0x{:04x}",
                                 u16::from(kp.ciphersuite())

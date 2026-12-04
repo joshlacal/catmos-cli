@@ -1863,15 +1863,19 @@ impl CliUnifiedMlsClient {
         let observer: Arc<dyn PlatformChangeObserver> = Arc::new(CliChangeObserver);
         let keystore_for_sdk = Arc::clone(&keystore);
         #[cfg(test)]
-        let sdk = if transport.offline_archive_for_test {
-            CatbirdMlsClient::open_offline_archive_for_test(
-                cfg,
-                keystore_for_sdk,
-                transport.clone(),
-                Some(observer),
-            )?
-        } else {
-            CatbirdMlsClient::open(cfg, keystore_for_sdk, transport.clone(), Some(observer))?
+        let sdk = {
+            let sdk_transport: Arc<dyn PlatformTransport> = if transport.mock_space_store.is_some()
+            {
+                catbird_mls::client::traits::in_memory_public_reads(transport.clone())
+            } else {
+                transport.clone()
+            };
+            let open = if transport.offline_archive_for_test {
+                CatbirdMlsClient::open_offline_archive_for_test
+            } else {
+                CatbirdMlsClient::open
+            };
+            open(cfg, keystore_for_sdk, sdk_transport, Some(observer))?
         };
         #[cfg(not(test))]
         let sdk = CatbirdMlsClient::open(cfg, keystore_for_sdk, transport.clone(), Some(observer))?;
