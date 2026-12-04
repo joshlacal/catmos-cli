@@ -265,6 +265,7 @@ struct MockDsState {
     send_counters: std::collections::BTreeMap<(String, String, String, u64, u64), u64>,
     omit_next_control_receipt: bool,
     enrollment_requires_approval: bool,
+    reject_diagnostic_reads: bool,
     receipt_sk: p256::ecdsa::SigningKey,
 }
 
@@ -283,6 +284,7 @@ impl MockDsState {
             send_counters: std::collections::BTreeMap::new(),
             omit_next_control_receipt: false,
             enrollment_requires_approval: false,
+            reject_diagnostic_reads: false,
             conversations: std::collections::BTreeMap::new(),
             receipt_sk,
         }
@@ -674,6 +676,17 @@ impl CliPlatformTransport {
         let mut state = store_mutex
             .lock()
             .map_err(|_| MLSError::Internal("mock space store mutex poisoned".to_string()))?;
+
+        if state.reject_diagnostic_reads
+            && (path.ends_with("/blue.catbird.chat.getOwnDevices")
+                || path.ends_with("/blue.catbird.chat.getConversationState"))
+        {
+            return Ok(PlatformHttpResponse {
+                status: 401,
+                headers: vec![],
+                body: br#"{"error":"NotAuthorized"}"#.to_vec(),
+            });
+        }
 
         if path.ends_with("/xrpc/com.atproto.sync.getRecord") {
             let did = decode_query_param(query, "did").unwrap_or_default();
@@ -2283,6 +2296,52 @@ mod tests {
         }
         pds_task.abort();
         ds_task.abort();
+    }
+
+    #[test]
+    fn diagnostics_use_the_enrolled_device_and_propagate_authorization_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = CliUnifiedMlsClient::open_live_for_testing(
+            tmp.path().into(),
+            "did:plc:z72i7hdynmk6r22z27h6tvur",
+            true,
+        )
+        .unwrap();
+        let sdk = client.sdk();
+        let cid = uuid::Uuid::new_v4().to_string();
+        assert!(sdk.available_key_package_count().is_err());
+        assert!(sdk.signed_conversation_state(&cid).is_err());
+        client.enroll_with_fixture_grant().unwrap();
+        assert!(sdk.available_key_package_count().unwrap() > 0);
+        sdk.create_group(
+            &cid,
+            "did:web:chat.catbird.blue",
+            vec![],
+            Some("diagnostics".into()),
+            None,
+        )
+        .unwrap();
+        let state = sdk.signed_conversation_state(&cid).unwrap();
+        assert_eq!(state["state"]["coordinates"]["conversationId"], cid);
+        assert_eq!(sdk.confirmed_tree_hash(&cid).unwrap().len(), 32);
+        client
+            .transport
+            .mock_space_store
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .reject_diagnostic_reads = true;
+        assert!(sdk
+            .available_key_package_count()
+            .unwrap_err()
+            .to_string()
+            .contains("NotAuthorized"));
+        assert!(sdk
+            .signed_conversation_state(&cid)
+            .unwrap_err()
+            .to_string()
+            .contains("NotAuthorized"));
     }
 
     #[test]

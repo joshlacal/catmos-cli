@@ -859,48 +859,16 @@ impl ChatService {
     }
 
     pub async fn get_key_package_status(&self) -> Result<KeyPackageStatus> {
-        let actor_device_id = self.actor_device_id().await?;
-        let resp: serde_json::Value = self
-            .xrpc_query(
-                "blue.catbird.chat.getOwnDevices",
-                &[("actorDeviceId", &actor_device_id)],
-            )
-            .await?;
-
-        if let Some(items) = resp.get("items").and_then(|v| v.as_array()) {
-            for item in items {
-                let dev = item.get("device").unwrap_or(item);
-                let dev_id = dev.get("deviceId").and_then(|v| v.as_str()).unwrap_or("");
-                if dev_id == actor_device_id || items.len() == 1 {
-                    let avail = dev
-                        .get("availablePackageCount")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    return Ok(KeyPackageStatus {
-                        available: avail as u64,
-                        target: KEY_PACKAGE_TARGET,
-                        needs_replenish: (avail as u64) < KEY_PACKAGE_LOW_THRESHOLD,
-                    });
-                }
-            }
-        }
-
-        if let Some(stats) = resp.get("stats") {
-            let avail = stats
-                .get("totalAvailable")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            return Ok(KeyPackageStatus {
-                available: avail as u64,
-                target: KEY_PACKAGE_TARGET,
-                needs_replenish: (avail as u64) < KEY_PACKAGE_LOW_THRESHOLD,
-            });
-        }
-
+        let client = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&client).await;
+        let available =
+            tokio::task::spawn_blocking(move || client.sdk().available_key_package_count())
+                .await
+                .map_err(|error| CatmosError::Other(error.to_string()))??;
         Ok(KeyPackageStatus {
-            available: 0,
+            available,
             target: KEY_PACKAGE_TARGET,
-            needs_replenish: true,
+            needs_replenish: available < KEY_PACKAGE_LOW_THRESHOLD,
         })
     }
 
@@ -1052,47 +1020,28 @@ impl ChatService {
     }
 
     pub async fn get_tree_hash(&self, convo_id: &str) -> Result<Vec<u8>> {
-        let state = self.get_group_state(convo_id).await?;
-        let coords = state
-            .get("state")
-            .and_then(|s| s.get("coordinates"))
-            .or_else(|| state.get("coordinates"))
-            .ok_or_else(|| {
-                CatmosError::Other(format!(
-                    "Missing coordinates in conversation state for {convo_id}"
-                ))
-            })?;
-        let th_val = coords.get("treeHash").ok_or_else(|| {
-            CatmosError::Other(format!(
-                "Missing treeHash in conversation state for {convo_id}"
-            ))
-        })?;
-        if let Some(b64) = th_val
-            .as_str()
-            .or_else(|| th_val.get("$bytes").and_then(|v| v.as_str()))
-        {
-            return BASE64
-                .decode(b64)
-                .map_err(|e| CatmosError::Other(format!("Invalid treeHash base64: {e}")));
-        }
-        Err(CatmosError::Other(format!(
-            "Unsupported treeHash representation for {convo_id}"
-        )))
+        let client = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&client).await;
+        let cid = self
+            .resolve_unified_conversation_id(&client, convo_id)
+            .await?;
+        let hash = tokio::task::spawn_blocking(move || client.sdk().confirmed_tree_hash(&cid))
+            .await
+            .map_err(|error| CatmosError::Other(error.to_string()))??;
+        Ok(hash)
     }
 
     pub async fn get_group_state(&self, convo_id: &str) -> Result<serde_json::Value> {
-        let actor_device_id = self.actor_device_id().await?;
-        let resp: serde_json::Value = self
-            .xrpc_query(
-                "blue.catbird.chat.getConversationState",
-                &[
-                    ("actorDeviceId", &actor_device_id),
-                    ("convoId", convo_id),
-                    ("conversationId", convo_id),
-                ],
-            )
+        let client = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&client).await;
+        let cid = self
+            .resolve_unified_conversation_id(&client, convo_id)
             .await?;
-        Ok(resp)
+        let state =
+            tokio::task::spawn_blocking(move || client.sdk().signed_conversation_state(&cid))
+                .await
+                .map_err(|error| CatmosError::Other(error.to_string()))??;
+        Ok(state)
     }
 
     pub async fn upload_blob(&self, convo_id: &str, file_path: &str) -> Result<String> {
