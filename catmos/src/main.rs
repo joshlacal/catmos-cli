@@ -5,8 +5,9 @@ use tokio::sync::RwLock;
 use tracing::info;
 
 use catmos_core::auth::app_password::AppPasswordAuth;
+use catmos_core::auth::cab::CabAuth;
 use catmos_core::auth::oauth::OAuthAuth;
-use catmos_core::auth::restore_saved_auth;
+use catmos_core::auth::{restore_saved_auth, AuthMethod};
 use catmos_core::chat::ChatService;
 use catmos_core::mls::MLS_CIPHER_SUITE;
 use catmos_core::storage::aliases::AliasStore;
@@ -45,11 +46,14 @@ enum Commands {
     Messages {
         convo: String,
     },
-    /// Authentication
+    /// Sign in through the Catmos OAuth client assertion backend
     Login {
         handle: Option<String>,
         #[arg(long)]
         app_password: bool,
+        /// Sign in through the legacy Nest OAuth gateway
+        #[arg(long, conflicts_with = "app_password")]
+        nest: bool,
     },
     Logout,
     Accounts,
@@ -285,17 +289,17 @@ async fn init_service() -> anyhow::Result<Arc<ChatService>> {
     let auth = restored.auth;
     let token_session = restored.token_session;
     let restored_handle = match &auth {
-        catmos_core::auth::AuthMethod::AppPassword { handle, .. } => Some(handle.as_str()),
-        catmos_core::auth::AuthMethod::OAuth { .. } => None,
+        AuthMethod::AppPassword { handle, .. } => Some(handle.as_str()),
+        AuthMethod::Cab { account, .. } => Some(account.handle.as_str()),
+        AuthMethod::OAuth { .. } => None,
     };
-    let _ = Config::save_account_metadata(&did, restored_handle);
+    if let Some(handle) = restored_handle {
+        let _ = Config::save_account_metadata(&did, Some(handle));
+    }
 
     let aliases = Arc::new(RwLock::new(AliasStore::load()?));
 
-    let resolved_pds = match &auth {
-        catmos_core::auth::AuthMethod::AppPassword { pds_url, .. } => pds_url.clone(),
-        catmos_core::auth::AuthMethod::OAuth { nest_url, .. } => nest_url.clone(),
-    };
+    let resolved_pds = auth.pds_endpoint().to_owned();
     let home_ds_did = std::env::var("CATMOS_MLS_DS_DID")
         .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
     let home_ds_endpoint =
@@ -363,8 +367,7 @@ async fn init_service() -> anyhow::Result<Arc<ChatService>> {
     Ok(service)
 }
 
-/// Open (or create) a per-account database for a login flow where we don't yet
-/// have a ChatService. Returns the Database so auth can be saved.
+/// Open the encrypted account database before constructing a chat service.
 async fn open_account_db(did: &str) -> anyhow::Result<Database> {
     let account_dir = Config::account_data_dir(did)?;
     let db_path = account_dir.join("catmos.db");
@@ -373,8 +376,7 @@ async fn open_account_db(did: &str) -> anyhow::Result<Database> {
     Ok(db)
 }
 
-/// Open a `CliUnifiedMlsClient` for `did`, loading any persisted bearer token
-/// and PDS/gateway endpoint from `catmos.db` when present.
+/// Open the native client with the OAuth session belonging to this account.
 async fn open_unified_for_did(
     config: &Config,
     did: &str,
@@ -388,12 +390,12 @@ async fn open_unified_with_grant(
 ) -> anyhow::Result<(catmos_core::CliUnifiedMlsClient, Vec<String>)> {
     let data_dir = Config::native_storage_root()?;
     let db = open_account_db(did).await?;
-    let oauth = OAuthAuth::load(&db).await?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "Labyrinth requires a saved OAuth session. Run `catmos login` in this profile."
-        )
-    })?;
-    let grant = oauth.validate_for_did(did).await?;
+    let restored = restore_saved_auth(&db, did)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("No saved session. Run `catmos login` first."))?;
+    if matches!(restored.auth, AuthMethod::AppPassword { .. }) {
+        anyhow::bail!("Labyrinth requires OAuth. Run `catmos login` in this profile.");
+    }
     let home_ds_did = std::env::var("CATMOS_MLS_DS_DID")
         .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
     let home_ds_endpoint =
@@ -403,10 +405,18 @@ async fn open_unified_with_grant(
         did,
         home_ds_did,
         home_ds_endpoint,
-        oauth.nest_url,
+        restored.auth.pds_endpoint().to_owned(),
     )?;
-    client.set_bearer_token(Some(oauth.session_cookie));
-    Ok((client, grant.granted_scopes))
+    client.set_session_auth(&restored.auth);
+    Ok((client, restored.granted_scopes))
+}
+
+/// Retire a previous direct OAuth session before switching this account to another method.
+async fn retire_previous_cab(db: &Database, did: &str) -> anyhow::Result<()> {
+    if db.get_session_value("auth_method").await?.as_deref() == Some("cab") {
+        CabAuth::open_profile()?.logout(did).await?;
+    }
+    Ok(())
 }
 
 // ── Command dispatch ────────────────────────────────────────────────────────
@@ -417,6 +427,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
         Commands::Login {
             handle,
             app_password,
+            nest,
         } => {
             let handle = match handle {
                 Some(h) => h,
@@ -428,7 +439,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 }
             };
 
-            if app_password {
+            let (did, saved_handle) = if app_password {
                 eprint!("App password: ");
                 let password = rpassword::read_password().or_else(|_| {
                     let mut line = String::new();
@@ -437,31 +448,35 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 })?;
 
                 let session = AppPasswordAuth::login(&handle, &password).await?;
-                println!("Logged in as {} ({})", session.handle, session.did);
 
                 let db = open_account_db(&session.did).await?;
+                retire_previous_cab(&db, &session.did).await?;
                 session.save(&db).await?;
-                let _ = Config::save_account_metadata(&session.did, Some(&session.handle));
-
-                let mut config = Config::load()?;
-                config.default_account = Some(session.did);
-                config.save()?;
-            } else {
+                (session.did, session.handle)
+            } else if nest {
                 let config = Config::load()?;
                 let nest_url = &config.server.nest_url;
 
                 println!("Starting OAuth flow for {handle}...");
                 let session = OAuthAuth::login(&handle, nest_url).await?;
-                println!("Logged in as {}", session.did);
 
                 let db = open_account_db(&session.did).await?;
+                retire_previous_cab(&db, &session.did).await?;
                 session.save(&db).await?;
-                let _ = Config::save_account_metadata(&session.did, Some(&handle));
+                (session.did, session.handle)
+            } else {
+                let auth = CabAuth::open_profile()?;
+                let account = auth.login(&handle).await?;
+                let db = open_account_db(&account.did).await?;
+                db.save_cab_account(&account.did, &account.handle).await?;
+                (account.did, account.handle)
+            };
 
-                let mut config = Config::load()?;
-                config.default_account = Some(session.did);
-                config.save()?;
-            }
+            Config::save_account_metadata(&did, Some(&saved_handle))?;
+            let mut config = Config::load()?;
+            config.default_account = Some(did.clone());
+            config.save()?;
+            println!("Logged in as {saved_handle} ({did})");
         }
 
         Commands::Logout => {
@@ -478,16 +493,9 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         }
                     }
                 }
-                if let Ok(account_dir) = Config::account_data_dir(&acct) {
-                    let db_path = account_dir.join("catmos.db");
-                    if db_path.exists() {
-                        if let Ok(db_key) = catmos_core::mls::context::get_or_create_db_key(&acct) {
-                            if let Ok(db) = Database::open(&db_path, &db_key).await {
-                                let _ = db.clear_auth_session().await;
-                            }
-                        }
-                    }
-                }
+                let db = open_account_db(&acct).await?;
+                retire_previous_cab(&db, &acct).await?;
+                db.clear_auth_session().await?;
                 if let Ok(config_dir) = Config::config_dir() {
                     let _ = catmos_core::storage::keys::delete_content_root_key(&config_dir, &acct);
                 }

@@ -379,19 +379,26 @@ impl Database {
         Ok(())
     }
 
+    /// Save the selector for the encrypted Petrel session and retire obsolete login data atomically.
+    pub async fn save_cab_account(&self, did: &str, handle: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(Self::CLEAR_AUTH_SQL).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO session (key, value) VALUES ('auth_method', 'cab'), ('did', ?1), ('handle', ?2)")
+            .bind(did)
+            .bind(handle)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    const CLEAR_AUTH_SQL: &'static str = "DELETE FROM session WHERE key IN
+        ('auth_method', 'session_cookie', 'did', 'handle', 'nest_url', 'access_jwt', 'refresh_jwt', 'pds_url')";
+
     pub async fn clear_auth_session(&self) -> Result<()> {
-        for key in [
-            "auth_method",
-            "session_cookie",
-            "did",
-            "handle",
-            "nest_url",
-            "access_jwt",
-            "refresh_jwt",
-            "pds_url",
-        ] {
-            self.delete_session_value(key).await?;
-        }
+        sqlx::query(Self::CLEAR_AUTH_SQL)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -906,6 +913,50 @@ impl Database {
             .collect();
 
         Ok(members)
+    }
+}
+
+#[cfg(test)]
+mod auth_session_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cab_login_replaces_only_authentication_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(&root.path().join("account.db"), "fixture-key")
+            .await
+            .unwrap();
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        db.store_session_values(&[
+            ("auth_method", "oauth"),
+            ("session_cookie", "old-session"),
+            ("refresh_jwt", "old-refresh"),
+            ("unrelated", "retained"),
+        ])
+        .await
+        .unwrap();
+
+        db.save_cab_account(did, "alice.test").await.unwrap();
+        for (key, expected) in [
+            ("auth_method", Some("cab")),
+            ("did", Some(did)),
+            ("handle", Some("alice.test")),
+            ("session_cookie", None),
+            ("refresh_jwt", None),
+            ("unrelated", Some("retained")),
+        ] {
+            assert_eq!(
+                db.get_session_value(key).await.unwrap().as_deref(),
+                expected
+            );
+        }
+        db.clear_auth_session().await.unwrap();
+        assert!(db.get_session_value("did").await.unwrap().is_none());
+        assert_eq!(
+            db.get_session_value("unrelated").await.unwrap().as_deref(),
+            Some("retained")
+        );
+        db.close().await;
     }
 }
 

@@ -287,9 +287,18 @@ impl MockDsState {
     }
 }
 
+#[derive(Clone)]
+enum PlatformAuth {
+    Bearer(String),
+    Cab {
+        auth: Arc<crate::auth::cab::CabAuth>,
+        did: String,
+    },
+}
+
 pub struct CliPlatformTransport {
     http: reqwest::Client,
-    bearer_token: RwLock<Option<String>>,
+    auth: RwLock<Option<PlatformAuth>>,
     pds_endpoint: RwLock<String>,
     home_ds_endpoint: RwLock<String>,
     home_ds_did: RwLock<String>,
@@ -432,7 +441,7 @@ impl CliPlatformTransport {
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             http,
-            bearer_token: RwLock::new(None),
+            auth: RwLock::new(None),
             pds_endpoint: RwLock::new("https://swan.place".to_string()),
             home_ds_endpoint: RwLock::new("https://chat.catbird.blue".to_string()),
             home_ds_did: RwLock::new("did:web:chat.catbird.blue".to_string()),
@@ -503,9 +512,15 @@ impl CliPlatformTransport {
         }
     }
 
+    pub(crate) fn set_cab_auth(&self, auth: Arc<crate::auth::cab::CabAuth>, did: String) {
+        if let Ok(mut guard) = self.auth.write() {
+            *guard = Some(PlatformAuth::Cab { auth, did });
+        }
+    }
+
     pub fn set_bearer_token(&self, token: Option<String>) {
-        if let Ok(mut guard) = self.bearer_token.write() {
-            *guard = token;
+        if let Ok(mut guard) = self.auth.write() {
+            *guard = token.map(PlatformAuth::Bearer);
         }
     }
 
@@ -1582,7 +1597,11 @@ impl PlatformTransport for CliPlatformTransport {
         }
 
         let http = self.http.clone();
-        let bearer = self.bearer_token.read().ok().and_then(|g| g.clone());
+        let auth = self
+            .auth
+            .read()
+            .map_err(|_| MLSError::Internal("account transport lock poisoned".into()))?
+            .clone();
         let pds_endpoint = self
             .pds_endpoint
             .read()
@@ -1616,29 +1635,52 @@ impl PlatformTransport for CliPlatformTransport {
                     builder = builder.header(&h.name, &h.value);
                 }
                 if !has_auth {
-                    if let Some(tok) = bearer {
-                        let req_origin = origin_key(&request.url);
-                        let delivery_method = extract_xrpc_nsid(&request.url).filter(|nsid| {
-                            req_origin.is_some()
-                                && req_origin == origin_key(&home_ds_endpoint)
-                                && crate::mls::is_delivery_service_method(nsid)
-                        });
-                        if let Some(nsid) = delivery_method {
-                            let service_jwt = crate::mls::mint_delivery_service_token(
+                    let req_origin = origin_key(&request.url);
+                    let at_delivery =
+                        req_origin.is_some() && req_origin == origin_key(&home_ds_endpoint);
+                    let at_pds = req_origin.is_some() && req_origin == origin_key(&pds_endpoint);
+                    let method = extract_xrpc_nsid(&request.url);
+                    let delivery_method = method
+                        .as_deref()
+                        .filter(|nsid| at_delivery && crate::mls::is_delivery_service_method(nsid));
+                    match (auth, delivery_method) {
+                        (Some(PlatformAuth::Cab { auth, did }), Some(nsid)) => {
+                            let audience = format!("{home_ds_did}#atproto_mls");
+                            let jwt =
+                                auth.service_token(&did, &audience, nsid)
+                                    .await
+                                    .map_err(|e| {
+                                        MLSError::Internal(format!(
+                                            "getServiceAuth for {nsid} failed: {e}"
+                                        ))
+                                    })?;
+                            builder = builder.bearer_auth(jwt);
+                        }
+                        (Some(PlatformAuth::Cab { auth, did }), None)
+                            if at_pds && method.is_some() =>
+                        {
+                            return auth.pds_exchange(&did, &request).await.map_err(|e| {
+                                MLSError::Internal(format!("authenticated PDS request failed: {e}"))
+                            });
+                        }
+                        (Some(PlatformAuth::Bearer(token)), Some(nsid)) => {
+                            let jwt = crate::mls::mint_delivery_service_token(
                                 &http,
                                 &pds_endpoint,
                                 &home_ds_did,
-                                &nsid,
-                                &tok,
+                                nsid,
+                                &token,
                             )
                             .await
                             .map_err(|e| {
                                 MLSError::Internal(format!("getServiceAuth for {nsid} failed: {e}"))
                             })?;
-                            builder = builder.bearer_auth(service_jwt);
-                        } else if req_origin.is_some() && req_origin == origin_key(&pds_endpoint) {
-                            builder = builder.bearer_auth(tok);
+                            builder = builder.bearer_auth(jwt);
                         }
+                        (Some(PlatformAuth::Bearer(token)), None) if at_pds => {
+                            builder = builder.bearer_auth(token);
+                        }
+                        _ => {}
                     }
                 }
                 if let Some(body) = request.body {
@@ -1758,6 +1800,19 @@ impl CliUnifiedMlsClient {
 
     pub fn set_bearer_token(&self, token: Option<String>) {
         self.transport.set_bearer_token(token);
+    }
+
+    pub fn set_session_auth(&self, method: &crate::auth::AuthMethod) {
+        match method {
+            crate::auth::AuthMethod::Cab { auth, account } => {
+                self.transport
+                    .set_cab_auth(Arc::clone(auth), account.did.clone());
+            }
+            crate::auth::AuthMethod::OAuth { session_cookie, .. } => {
+                self.set_bearer_token(Some(session_cookie.clone()));
+            }
+            crate::auth::AuthMethod::AppPassword { .. } => self.set_bearer_token(None),
+        }
     }
 
     /// Open a fresh hermetic account using the ordinary native reader and an

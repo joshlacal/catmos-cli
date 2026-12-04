@@ -62,6 +62,7 @@ dependencies = [
  "ctr 0.9.2",
  "ghash 0.5.1",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -780,6 +781,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hostname",
+ "http",
  "keyring-core",
  "labyrinth-protocol",
  "libsqlite3-sys",
@@ -792,6 +794,7 @@ dependencies = [
  "petrel-api",
  "petrel-catbird",
  "petrel-core",
+ "petrel-e2e",
  "rand 0.10.3",
  "reqwest 0.13.5",
  "rusqlite",
@@ -1988,6 +1991,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88a41f105fe1d5b6b34b2055e3dc59bb79b46b48b2040b9e6c7b4b5de097aa41"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "fs4"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e72ed92b67c146290f88e9c89d60ca163ea417a446f61ffd7b72df3e7f1dfd5"
+dependencies = [
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4318,12 +4331,14 @@ dependencies = [
 name = "petrel-atproto"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm 0.10.3",
  "async-lock",
  "base64 0.22.1",
  "brotli",
  "bs58",
  "bytes",
  "flate2",
+ "fs4",
  "futures-util",
  "getrandom 0.2.17",
  "gloo-timers",
@@ -4336,7 +4351,9 @@ dependencies = [
  "petrel-core",
  "petrel-crypto",
  "petrel-oauth-scopes",
+ "petrel-win-acl",
  "reqwest 0.13.5",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4397,12 +4414,114 @@ dependencies = [
 ]
 
 [[package]]
+name = "petrel-e2e"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "p256 0.14.0",
+ "petrel-api",
+ "petrel-atproto",
+ "petrel-core",
+ "petrel-server",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "petrel-lexicon"
+version = "0.1.0"
+dependencies = [
+ "async-lock",
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "http",
+ "petrel-atproto",
+ "petrel-core",
+ "petrel-crypto",
+ "petrel-repo",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "unicode-segmentation",
+ "url",
+ "web-time",
+]
+
+[[package]]
 name = "petrel-oauth-scopes"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "url",
+]
+
+[[package]]
+name = "petrel-repo"
+version = "0.1.0"
+dependencies = [
+ "async-lock",
+ "base64 0.22.1",
+ "bs58",
+ "bytes",
+ "futures-util",
+ "getrandom 0.2.17",
+ "k256 0.14.0",
+ "p256 0.14.0",
+ "petrel-atproto",
+ "petrel-core",
+ "petrel-crypto",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "web-time",
+]
+
+[[package]]
+name = "petrel-server"
+version = "0.1.0"
+dependencies = [
+ "async-lock",
+ "axum",
+ "base64 0.22.1",
+ "bs58",
+ "bytes",
+ "form_urlencoded",
+ "futures-util",
+ "getrandom 0.2.17",
+ "hmac 0.12.1",
+ "http",
+ "k256 0.14.0",
+ "p256 0.14.0",
+ "petrel-atproto",
+ "petrel-core",
+ "petrel-crypto",
+ "petrel-lexicon",
+ "petrel-oauth-scopes",
+ "petrel-repo",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower-layer",
+ "tower-service",
+ "tracing",
+ "url",
+ "uuid",
+ "web-time",
+ "zeroize",
 ]
 
 [[package]]
@@ -4426,6 +4545,13 @@ dependencies = [
  "url",
  "web-time",
  "zeroize",
+]
+
+[[package]]
+name = "petrel-win-acl"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
