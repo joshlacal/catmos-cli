@@ -36,4 +36,4 @@ catmos --profile my-native-device labyrinth enable
 catmos --profile my-native-device labyrinth recovery-setup
 ```
 
-Login opens the Catmos authorization flow in a browser. Archive enrollment requires a Spaces-capable personal data server and the requested OAuth permissions. Keep the generated recovery code private. Existing profiles on the default branch can continue to use their saved account and messaging state. Migration of that state to the native branch remains pending.
+Login opens the Catmos authorization flow in a browser. Archive enrollment requires a Spaces-capable personal data server and the requested OAuth permissions. Keep the generated recovery code private. Existing profiles on the default branch can continue to use their saved account and messaging state. Use the [native CLI’s profile transition guide](https://github.com/joshlacal/catmos-cli/blob/codex/petrel-catmos-cli-provenance-recovered/README.md#move-an-existing-account-to-a-separate-native-device) for device approval, recovery, and returning to this binary. Keep the original profile for local-only history and unfinished sends.
