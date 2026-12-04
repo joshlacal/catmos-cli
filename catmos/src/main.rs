@@ -860,7 +860,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     client.set_local_device_name(name.as_deref())?;
                 }
                 let (receipt, _status) = client.enable_and_enroll(&grants)?;
-                let pending = client.is_device_pending_approval().unwrap_or(false);
+                let pending = client.is_device_pending_approval()?;
                 println!(
                     "Registered device: id={} (pending_approval={pending})",
                     receipt.device_id
@@ -1137,7 +1137,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 LabyrinthCommands::Enable => {
                     let (client, grants) = open_unified_with_grant(&config, &did).await?;
                     let (receipt, _) = client.enable_and_enroll(&grants)?;
-                    match client.sdk().prepare_labyrinth_archive()? {
+                    match client.prepare_approved_archive()? {
                         Some(status) => println!(
                             "Labyrinth backup is ready for {} (device={}, mailbox={}, epoch={})",
                             receipt.account_did, receipt.device_id, status.mailbox_space_uri, status.epoch_seq
@@ -1150,7 +1150,9 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         println!("Labyrinth status: disabled (Chat/Spaces off by default; run `catmos labyrinth enable`).");
                     } else {
                         let client = open_unified_for_did(&config, &did).await?;
-                        let status = client.status()?;
+                        let mut status = serde_json::to_value(client.status()?)?;
+                        status["device_pending_approval"] =
+                            client.is_device_pending_approval()?.into();
                         println!("{}", serde_json::to_string_pretty(&status)?);
                     }
                 }
@@ -1164,6 +1166,9 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     let client = open_unified_for_did(&config, &did).await?;
                     let status = client.restore_recovery_code(&code)?;
                     println!("Restored Labyrinth mailbox to epoch {}", status.epoch_seq);
+                    if client.is_device_pending_approval()? {
+                        println!("Device {} is still pending chat approval. Rerun `catmos labyrinth enable` to check enrollment.", client.device_id());
+                    }
                 }
                 LabyrinthCommands::OtcInitiate => {
                     let client = open_unified_for_did(&config, &did).await?;
