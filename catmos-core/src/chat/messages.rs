@@ -1438,6 +1438,133 @@ mod tests {
         service
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fresh_device_enrolls_before_inventory_and_uses_enrolled_key_for_reads() {
+        use crate::orchestrator_api::CliApiClient;
+        use crate::orchestrator_credentials::KeyringCredentialStore;
+        use crate::orchestrator_storage::SqliteStorage;
+        use axum::{extract::State, http::HeaderMap, Json};
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use catbird_mls::orchestrator::api_client::MLSAPIClient;
+        use catbird_mls::orchestrator::canonical_transport::PreparedRequest;
+        use catbird_mls::orchestrator::{CanonicalOperation, MLSOrchestrator, OrchestratorConfig};
+        use ed25519_dalek::{Signature, VerifyingKey};
+
+        const DID: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+        const NSID: &str = "blue.catbird.chat.getOwnDevices";
+        type Registered = Arc<Mutex<Option<Value>>>;
+
+        async fn enroll(
+            State(registered): State<Registered>,
+            Json(input): Json<Value>,
+        ) -> Json<Value> {
+            let body = &input["signedRequest"]["body"];
+            assert_eq!(body["actorDid"], DID);
+            let device = serde_json::json!({
+                "deviceId": body["deviceId"],
+                "keyId": body["keyId"],
+                "signaturePublicKey": { "$bytes": BASE64.encode(catbird_mls::client::chat_wire::json_bytes(&body["signaturePublicKey"]).unwrap()) },
+                "authGeneration": 1, "status": "active",
+                "createdAt": "2026-11-03T00:00:00.000Z", "updatedAt": "2026-11-03T00:00:00.000Z",
+                "availablePackageCount": 1, "reservedPackageCount": 0,
+            });
+            assert!(registered.lock().unwrap().replace(device.clone()).is_none());
+            Json(serde_json::json!({ "device": device }))
+        }
+
+        async fn read(
+            State(registered): State<Registered>,
+            uri: axum::http::Uri,
+            headers: HeaderMap,
+        ) -> Json<Value> {
+            let device = registered
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("enroll before reading");
+            let claim = URL_SAFE_NO_PAD
+                .decode(headers["catbird-chat-read"].as_bytes())
+                .unwrap();
+            let signature = URL_SAFE_NO_PAD
+                .decode(headers["catbird-chat-read-signature"].as_bytes())
+                .unwrap();
+            let pk = BASE64
+                .decode(device["signaturePublicKey"]["$bytes"].as_str().unwrap())
+                .unwrap();
+            let verifier = VerifyingKey::from_bytes(&pk.try_into().unwrap()).unwrap();
+            let transcript = [b"CATBIRD-CHAT-READ\0".as_slice(), &claim].concat();
+            verifier
+                .verify_strict(&transcript, &Signature::from_slice(&signature).unwrap())
+                .unwrap();
+            let parsed: Value = serde_json::from_slice(&claim).unwrap();
+            assert_eq!(parsed["nsid"], NSID);
+            assert_eq!(parsed["deviceId"], device["deviceId"]);
+            assert_eq!(parsed["did"], DID);
+            let mut expected = format!("actorDeviceId={}", device["deviceId"].as_str().unwrap());
+            if uri.query().unwrap().contains("cursor=") {
+                expected.push_str("&cursor=a%2Bb+c");
+            }
+            assert_eq!(parsed["query"], expected);
+            Json(serde_json::json!({"items": [{"device": device}]}))
+        }
+
+        let router = axum::Router::new()
+            .route(
+                "/xrpc/blue.catbird.chat.enrollDevice",
+                axum::routing::post(enroll),
+            )
+            .route(
+                "/xrpc/blue.catbird.chat.getOwnDevices",
+                axum::routing::get(read),
+            )
+            .with_state(Registered::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut service = test_service().await;
+        service.auth = AuthMethod::OAuth {
+            session_cookie: "test-only".into(),
+            did: DID.into(),
+            nest_url: format!("http://{}", listener.local_addr().unwrap()),
+        };
+        let service = Arc::new(service);
+        let api = Arc::new(CliApiClient::new(service.clone()));
+        let storage = Arc::new(SqliteStorage::new(":memory:", "test-only").unwrap());
+        storage.set_mls_context(service.mls.context().clone());
+        let orchestrator = Arc::new(MLSOrchestrator::new(
+            service.mls.context().clone(),
+            storage,
+            api.clone(),
+            Arc::new(KeyringCredentialStore::new()),
+            OrchestratorConfig {
+                target_key_package_count: 0,
+                ..Default::default()
+            },
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        service.set_orchestrator(orchestrator.clone()).await;
+        orchestrator.initialize(DID).await.unwrap();
+        let identity = orchestrator.ensure_device_registered().await.unwrap();
+        assert_eq!(
+            orchestrator.ensure_device_registered().await.unwrap(),
+            identity
+        );
+        let device = service.actor_device_id().await.unwrap();
+        let _: Value = service
+            .xrpc_query(NSID, &[("cursor", "a+b c")])
+            .await
+            .unwrap();
+        let response = api
+            .submit_prepared_request(PreparedRequest {
+                operation: CanonicalOperation::GetOwnDevices,
+                method: "GET".into(),
+                path: format!("/xrpc/{NSID}?cursor=a%2Bb%20c&actorDeviceId={device}"),
+                body: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        server.abort();
+    }
+
     fn fixture_conversation(conversation_id: &str, group_id: &str) -> Conversation {
         Conversation {
             conversation_id: conversation_id.to_string(),
@@ -1498,6 +1625,7 @@ mod tests {
         service.auth = AuthMethod::OAuth {
             session_cookie: "test-cookie".into(), did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".into(), nest_url: format!("http://{address}"),
         };
+        service.provision_test_read_signer().await;
         for _ in 0..2 {
             let rows = service.fetch_conversations().await.unwrap();
             assert_eq!(rows.len(), 1);
@@ -1552,6 +1680,7 @@ mod tests {
         service.auth = AuthMethod::OAuth {
             session_cookie: "test-cookie".into(), did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".into(), nest_url: format!("http://{address}"),
         };
+        service.provision_test_read_signer().await;
         let service = Arc::new(service);
         let native_dir = tempfile::tempdir().unwrap();
         let native_path = native_dir.path().join("title-store.db");
@@ -1619,6 +1748,7 @@ mod tests {
         service.auth = AuthMethod::OAuth {
             session_cookie: "test-cookie".into(), did: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".into(), nest_url: format!("http://{address}"),
         };
+        service.provision_test_read_signer().await;
         let api = crate::orchestrator_api::CliApiClient::new(Arc::new(service));
         for (status, version) in [("pending", 41), ("active", 42)] {
             let expected = {
@@ -1822,6 +1952,7 @@ mod tests {
             did: "did:plc:test".to_string(),
             nest_url: format!("http://{address}"),
         };
+        service.provision_test_read_signer().await;
 
         let message = service
             .send_message(conversation_id, "hello")
@@ -1963,6 +2094,7 @@ mod tests {
             did: "did:plc:test".to_string(),
             nest_url: format!("http://{address}"),
         };
+        service.provision_test_read_signer().await;
 
         let error = service
             .fetch_conversations()

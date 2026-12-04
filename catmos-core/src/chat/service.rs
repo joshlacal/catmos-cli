@@ -717,6 +717,94 @@ impl ChatService {
             .map_err(|e| CatmosError::Xrpc(format!("Failed to parse {nsid} response: {e}")))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn provision_test_read_signer(&self) -> Vec<u8> {
+        let device = self.actor_device_id().await.unwrap();
+        let identity = format!("{}#{device}", self.did());
+        self.mls
+            .context()
+            .create_key_package(identity.into_bytes())
+            .unwrap()
+            .signature_public_key
+    }
+
+    /// Both typed queries and prebuilt orchestrator reads sign the URL after
+    /// serialization so pagination, repeated fields, and escaping match the wire.
+    pub(crate) async fn sign_chat_read(
+        &self,
+        nsid: &str,
+        request: &mut reqwest::Request,
+    ) -> Result<()> {
+        use catbird_mls::client::chat_wire::{
+            build_chat_read_headers_with, canonical_query_string,
+        };
+
+        if request.method() != reqwest::Method::GET || !nsid.starts_with("blue.catbird.chat.") {
+            return Ok(());
+        }
+        let pairs: Vec<_> = request.url().query_pairs().collect();
+        let params: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(k, v)| (k.as_ref(), v.as_ref()))
+            .collect();
+        let mut devices = params.iter().filter(|(k, _)| *k == "actorDeviceId");
+        let device = match (devices.next(), devices.next()) {
+            (Some((_, device)), None) if !device.is_empty() => *device,
+            _ => {
+                return Err(CatmosError::AuthFailed(
+                    "chat read requires one actorDeviceId".into(),
+                ))
+            }
+        };
+        if device != self.actor_device_id().await? {
+            return Err(CatmosError::AuthFailed(
+                "chat read does not match the active device".into(),
+            ));
+        }
+        let identity = format!("{}#{device}", self.did());
+        let headers = build_chat_read_headers_with(
+            nsid,
+            &canonical_query_string(&params),
+            self.did(),
+            device,
+            chrono::Utc::now().timestamp_millis(),
+            |transcript| {
+                self.mls
+                    .context()
+                    .sign_with_identity_key(identity, transcript.to_vec())
+            },
+        )?;
+        for header in headers {
+            let name = reqwest::header::HeaderName::from_bytes(header.name.as_bytes())
+                .map_err(|e| CatmosError::Xrpc(e.to_string()))?;
+            let value = HeaderValue::from_str(&header.value)
+                .map_err(|e| CatmosError::Xrpc(e.to_string()))?;
+            request.headers_mut().insert(name, value);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn execute_query(
+        &self,
+        nsid: &str,
+        url: String,
+        headers: HeaderMap,
+        params: &[(&str, &str)],
+    ) -> Result<reqwest::Response> {
+        let mut request = self
+            .http
+            .get(url)
+            .headers(headers)
+            .query(params)
+            .build()
+            .map_err(|e| CatmosError::Network(e.to_string()))?;
+        self.sign_chat_read(nsid, &mut request).await?;
+        self.http
+            .execute(request)
+            .await
+            .map_err(|e| CatmosError::Network(e.to_string()))
+    }
+
     pub async fn xrpc_query<R: DeserializeOwned>(
         &self,
         nsid: &str,
@@ -737,14 +825,7 @@ impl ChatService {
         let (url, headers) = self.build_request(nsid, &bearer)?;
         debug!("XRPC GET {nsid} -> {url}");
 
-        let resp = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .query(&query_params)
-            .send()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
+        let resp = self.execute_query(nsid, url, headers, &query_params).await?;
 
         let status = resp.status();
         let body_bytes = resp
@@ -762,14 +843,7 @@ impl ChatService {
             let fresh_bearer = self.get_service_token(nsid).await?;
             let (url, headers) = self.build_request(nsid, &fresh_bearer)?;
             debug!("XRPC GET {nsid} retry after refresh -> {url}");
-            let retry_resp = self
-                .http
-                .get(&url)
-                .headers(headers)
-                .query(&query_params)
-                .send()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
+            let retry_resp = self.execute_query(nsid, url, headers, &query_params).await?;
             let retry_status = retry_resp.status();
             let retry_bytes = retry_resp
                 .bytes()
@@ -1734,14 +1808,7 @@ Body: {}",
             ("blobId", blob_id),
         ];
 
-        let resp = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .query(&params)
-            .send()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
+        let resp = self.execute_query(nsid, url, headers, &params).await?;
 
         let status = resp.status();
         let body_bytes = resp
@@ -1753,14 +1820,7 @@ Body: {}",
             self.refresh_bearer().await?;
             let fresh_bearer = self.get_service_token(nsid).await?;
             let (url, headers) = self.build_request(nsid, &fresh_bearer)?;
-            let retry_resp = self
-                .http
-                .get(&url)
-                .headers(headers)
-                .query(&params)
-                .send()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
+            let retry_resp = self.execute_query(nsid, url, headers, &params).await?;
             let retry_status = retry_resp.status();
             let retry_bytes = retry_resp
                 .bytes()
@@ -2352,6 +2412,7 @@ mod tests {
             None, mls.clone(), db, Config::default(),
             Arc::new(RwLock::new(AliasStore::with_path(temporary.path().join("aliases.json")))),
         ));
+        service.provision_test_read_signer().await;
         let storage = Arc::new(SqliteStorage::new(temporary.path().join("orchestrator.db").to_str().unwrap(), "test-only").unwrap());
         storage.set_mls_context(mls.context().clone());
         storage.store_message(&catbird_mls::orchestrator::types::Message {

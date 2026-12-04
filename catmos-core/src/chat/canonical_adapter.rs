@@ -688,6 +688,8 @@ mod tests {
             nest_url,
         })
         .await;
+        service.db.store_session_value("mls_device_id", "device-1").await.unwrap();
+        service.provision_test_read_signer().await;
         let items = fetch_all_clean_chat_devices(&service, "device-1")
             .await
             .expect("both pages must be fetched");
@@ -755,6 +757,8 @@ mod tests {
             nest_url,
         })
         .await;
+        service.db.store_session_value("mls_device_id", "device-1").await.unwrap();
+        service.provision_test_read_signer().await;
         let items = fetch_all_clean_chat_devices(&service, "device-1")
             .await
             .expect("pages fetched");

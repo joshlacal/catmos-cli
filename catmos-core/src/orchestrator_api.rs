@@ -121,7 +121,9 @@ impl MLSAPIClient for CliApiClient {
         let req_body = request.body.unwrap_or_default();
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .map_err(|e| OrchestratorError::Api(e.to_string()))?;
-        let initial_request = prepared_http_request(&self.service.http, method.clone(), &url, headers, req_body.clone())?;
+        let mut initial_request = prepared_http_request(&self.service.http, method.clone(), &url, headers, req_body.clone())?;
+        self.service.sign_chat_read(nsid, &mut initial_request).await
+            .map_err(|error| OrchestratorError::Api(error.to_string()))?;
         let mut response = self.service.http.execute(initial_request).await
             .map_err(|e| OrchestratorError::Api(e.to_string()))?;
         let mut status = response.status().as_u16();
@@ -134,7 +136,9 @@ impl MLSAPIClient for CliApiClient {
                         retry_url.push('?');
                         retry_url.push_str(query);
                     }
-                    let retry_request = prepared_http_request(&self.service.http, method, &retry_url, retry_headers, req_body)?;
+                    let mut retry_request = prepared_http_request(&self.service.http, method, &retry_url, retry_headers, req_body)?;
+                    self.service.sign_chat_read(nsid, &mut retry_request).await
+                        .map_err(|error| OrchestratorError::Api(error.to_string()))?;
                     if let Ok(retry_resp) = self.service.http.execute(retry_request).await
                     {
                         response = retry_resp;
@@ -540,6 +544,7 @@ mod welcome_inventory_tests {
             Arc::new(MlsManager::new(&temporary.path().join("mls"), "did:plc:test").unwrap()),
             db, Config::default(), Arc::new(RwLock::new(AliasStore::with_path(temporary.path().join("aliases.json")))),
         ));
+        service.provision_test_read_signer().await;
         *service.inventory_session.write().await = Some(("stale".into(), "stale-fence".into()));
         let api = CliApiClient::new(service);
         assert_eq!(api.get_welcome("target").await.unwrap(), b"welcome payload");
@@ -611,6 +616,7 @@ mod welcome_inventory_tests {
             None, bob.clone(), db, Config::default(),
             Arc::new(RwLock::new(AliasStore::with_path(temporary.path().join("aliases.json")))),
         ));
+        service.provision_test_read_signer().await;
         let (envelopes, cursor) = CliApiClient::new(service).get_messages(conversation, None, 50, None, None, None).await.unwrap();
         assert_eq!(envelopes.len(), 4);
         assert!(cursor.is_none());
