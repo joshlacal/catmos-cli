@@ -110,6 +110,13 @@ impl Config {
         Ok(dir)
     }
 
+    /// Refuse legacy profiles before commands can modify configuration, sessions or keys.
+    pub fn prepare_native_profile() -> Result<()> {
+        let root = native_storage_root_at(&Self::data_dir()?)?;
+        std::fs::create_dir_all(root)?;
+        Ok(())
+    }
+
     /// Keep the SDK's artifact cleanup inside its own data directory.
     pub fn native_storage_root() -> Result<PathBuf> {
         native_storage_root_at(&Self::data_dir()?)
@@ -416,14 +423,36 @@ mod tests {
 }
 
 fn native_storage_root_at(data_dir: &Path) -> Result<PathBuf> {
-    for old in ["mls", "mls-opt-in", "catbird-mls"] {
+    let native = data_dir.join("native-chat");
+    let reject = || {
+        CatmosError::Config(
+        "This profile contains existing CLI account or MLS storage. Open it with the legacy CLI. For native chat, choose a fresh --profile name and sign in as a separate device.".into()
+    )
+    };
+    for old in ["mls", "mls-opt-in", "catbird-mls", "credentials"] {
         if data_dir.join(old).try_exists()? {
-            return Err(CatmosError::Config(
-                "This profile has existing MLS storage. Use a fresh --profile name to preserve the original device.".into()
-            ));
+            return Err(reject());
         }
     }
-    Ok(data_dir.join("native-chat"))
+    let accounts = data_dir.join("accounts");
+    if accounts.try_exists()? {
+        for entry in std::fs::read_dir(accounts)? {
+            let account = entry?.path();
+            if !account.is_dir() {
+                continue;
+            }
+            // Legacy login can save a session before MLS is initialized. Native
+            // releases wrote account.json after login, even before opting in.
+            if account.join("orchestrator.db").try_exists()?
+                || (account.join("catmos.db").try_exists()?
+                    && !native.try_exists()?
+                    && !account.join("account.json").try_exists()?)
+            {
+                return Err(reject());
+            }
+        }
+    }
+    Ok(native)
 }
 fn validate_profile(profile: &str) -> Result<&str> {
     if profile.is_empty()
@@ -471,6 +500,22 @@ mod profile_tests {
             fresh.join("native-chat")
         );
         assert_eq!(std::fs::read(existing).unwrap(), b"legacy state");
+    }
+
+    #[test]
+    fn login_only_legacy_account_is_protected_and_known_native_account_reopens() {
+        let root = tempfile::tempdir().unwrap();
+        let account = root.path().join("accounts").join("0123456789abcdef");
+        std::fs::create_dir_all(&account).unwrap();
+        std::fs::write(account.join("catmos.db"), b"saved account").unwrap();
+        assert!(native_storage_root_at(root.path()).is_err());
+        assert!(!root.path().join("native-chat").exists());
+
+        std::fs::write(account.join("account.json"), b"{}").unwrap();
+        let native = native_storage_root_at(root.path()).unwrap();
+        std::fs::create_dir(native).unwrap();
+        std::fs::write(account.join("orchestrator.db"), b"legacy history").unwrap();
+        assert!(native_storage_root_at(root.path()).is_err());
     }
 
     #[test]

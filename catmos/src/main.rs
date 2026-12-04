@@ -1251,6 +1251,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let env_profile = std::env::var("CATMOS_PROFILE").ok();
     Config::initialize_profile(cli.profile.as_deref().or(env_profile.as_deref()))?;
+    Config::prepare_native_profile()?;
     let is_tui = matches!(cli.command, None | Some(Commands::Chat));
 
     // Default filter: suppress noisy openmls internals
