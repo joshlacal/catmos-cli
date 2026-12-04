@@ -612,6 +612,7 @@ async fn verify_and_replay_transcript_in_cli_db(
         }
     }
 
+    db.close().await;
     Ok((
         parsed.index,
         parsed.slug,

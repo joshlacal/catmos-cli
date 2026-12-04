@@ -608,6 +608,7 @@ mod tests {
         assert_eq!(tickets.load(Ordering::SeqCst), 2);
         drop(events);
         sockets.await.unwrap();
+        service.db.close().await;
         pds_server.abort();
         ds_server.abort();
     }

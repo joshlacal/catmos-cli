@@ -905,6 +905,7 @@ mod tui_event_tests {
         reload_messages(&mut app).await;
         assert!(app.messages.is_empty());
         assert!(!screen_text(&app).contains("after cutoff"));
+        db.close().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }

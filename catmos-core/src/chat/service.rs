@@ -1677,6 +1677,7 @@ mod tests {
             .unwrap();
         assert_eq!(info["active"], true);
         server.abort();
+        service.db.close().await;
     }
 
     #[tokio::test]
@@ -1756,6 +1757,7 @@ mod tests {
             messages[0].content,
             crate::types::MessageContent::Text(ref t) if t == "hello from unified cli"
         ));
+        service.db.close().await;
     }
 
     #[tokio::test]
@@ -1830,6 +1832,7 @@ mod tests {
             }
             other => panic!("unexpected sync error: {other}"),
         }
+        service.db.close().await;
     }
 
     #[tokio::test]
@@ -1937,5 +1940,6 @@ mod tests {
             observed.lock().unwrap().as_slice(),
             &[("convo-1".to_string(), 9)]
         );
+        service.db.close().await;
     }
 }
