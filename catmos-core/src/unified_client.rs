@@ -264,6 +264,7 @@ struct MockDsState {
     entries: std::collections::BTreeMap<String, Vec<serde_json::Value>>,
     send_counters: std::collections::BTreeMap<(String, String, String, u64, u64), u64>,
     omit_next_control_receipt: bool,
+    enrollment_requires_approval: bool,
     receipt_sk: p256::ecdsa::SigningKey,
 }
 
@@ -281,6 +282,7 @@ impl MockDsState {
             entries: std::collections::BTreeMap::new(),
             send_counters: std::collections::BTreeMap::new(),
             omit_next_control_receipt: false,
+            enrollment_requires_approval: false,
             conversations: std::collections::BTreeMap::new(),
             receipt_sk,
         }
@@ -1052,7 +1054,7 @@ impl CliPlatformTransport {
                 "keyId": body["keyId"],
                 "signaturePublicKey": body["signaturePublicKey"],
                 "authGeneration": 1,
-                "status": "active",
+                "status": if state.enrollment_requires_approval { "pending_approval" } else { "active" },
                 "createdAt": body["signedAt"],
                 "updatedAt": body["signedAt"],
                 "availablePackageCount": body["keyPackages"].as_array().map(Vec::len).unwrap_or(0),
@@ -2025,6 +2027,18 @@ impl CliUnifiedMlsClient {
         Ok(self.sdk.is_device_pending_approval()?)
     }
 
+    pub fn prepare_approved_archive(&self) -> anyhow::Result<Option<LabyrinthBackupStatus>> {
+        if self.is_device_pending_approval()? {
+            let device = self.device_id();
+            anyhow::bail!(
+                "Device {device} is pending approval. From an active device, run `catmos device approve {device}`, \
+                 or unlock an existing backup with `catmos labyrinth recovery-restore`. \
+                 Then rerun `catmos labyrinth enable`."
+            );
+        }
+        Ok(self.sdk.prepare_labyrinth_archive()?)
+    }
+
     pub fn approve_device(&self, target_device_id: &str) -> anyhow::Result<()> {
         Ok(self.sdk.approve_device(target_device_id)?)
     }
@@ -2272,6 +2286,30 @@ mod tests {
     }
 
     #[test]
+    fn pending_enrollment_requires_approval_before_archive_setup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = CliUnifiedMlsClient::open_for_testing(
+            tmp.path().to_owned(),
+            "did:plc:z72i7hdynmk6r22z27h6tvur",
+            true,
+        )
+        .unwrap();
+        let store = client.transport.mock_space_store.as_ref().unwrap();
+        store.lock().unwrap().enrollment_requires_approval = true;
+        client.enroll_with_fixture_grant().unwrap();
+        assert!(client.is_device_pending_approval().unwrap());
+        let error = client.prepare_approved_archive().unwrap_err();
+        assert!(error
+            .to_string()
+            .contains(&format!("catmos device approve {}", client.device_id())));
+        assert!(store.lock().unwrap().spaces.is_empty());
+        store.lock().unwrap().enrollment_requires_approval = false;
+        client.enroll_with_fixture_grant().unwrap();
+        assert!(!client.is_device_pending_approval().unwrap());
+        assert!(client.prepare_approved_archive().unwrap().is_some());
+    }
+
+    #[test]
     fn missing_session_grant_refuses_enrollment_and_leaves_opt_in_unset() {
         let tmp = tempfile::tempdir().unwrap();
         let did = "did:plc:catmoscliunified00001";
@@ -2329,7 +2367,7 @@ mod tests {
     #[test]
     fn cli_unified_client_restores_recovery_code_on_fresh_device_from_space_records() {
         let shared_transport = Arc::new(CliPlatformTransport::new_mock(true, true));
-        let did = "did:plc:catmosclifreshdev00002";
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
 
         let dev_a_dir = tempfile::tempdir().expect("dev_a tempdir");
         let dev_a = CliUnifiedMlsClient::open_inner(
@@ -2347,6 +2385,13 @@ mod tests {
         let code = dev_a.setup_recovery_code().expect("recovery code on dev_a");
 
         // Fresh Device B has empty local SQLite storage and restores purely via Space listRecords.
+        shared_transport
+            .mock_space_store
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .enrollment_requires_approval = true;
         let dev_b_dir = tempfile::tempdir().expect("dev_b tempdir");
         let dev_b = CliUnifiedMlsClient::open_inner(
             dev_b_dir.path().to_path_buf(),
@@ -2359,6 +2404,8 @@ mod tests {
         )
         .expect("open dev_b");
         let (_receipt_b, _) = dev_b.enroll_with_fixture_grant().expect("enroll dev_b");
+        assert!(dev_b.is_device_pending_approval().unwrap());
+        assert!(dev_b.prepare_approved_archive().is_err());
         let restored_b = dev_b
             .restore_recovery_code(&code)
             .expect("restore on fresh dev_b from Space listRecords");
