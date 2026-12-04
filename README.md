@@ -12,3 +12,9 @@ Keep the legacy binary and its profile for reading old messages and completing a
 4. Check `catmos --profile my-native-device device list` and `catmos --profile my-native-device labyrinth status`, then open an expected conversation and verify its history. Archive recovery covers records previously backed up. Old local-only messages, pending sends and legacy group state stay in the original profile. Keep that profile and its saved login available through the legacy binary.
 
 To go back, run the legacy binary with the original profile name (omit `--profile` for the original default profile). Leave both device registrations and both profiles intact. Copying a device ID, SQLCipher database or signing key between profiles can break access.
+
+## Native package qualification
+
+The **Native CLI packages** workflow builds a release executable against the pinned sibling commits and locked dependency graph on Linux x86-64, macOS arm64 and Windows x86-64. Each successful job uploads a ZIP and its SHA-256 checksum. The archive includes the executable, this profile transition guide and `build.json` with the precise source revisions, Rust compiler, target and executable checksum. The job runs the extracted binary, opens a new uniquely named profile and verifies that a separate synthetic legacy profile remains intact.
+
+Download the artifact for the platform from a successful workflow run and verify the ZIP against its accompanying checksum before extracting it. These are CI qualification artifacts. The workflow has read-only repository access. Public distribution of a signed or notarized executable is a separate release step.
