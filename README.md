@@ -15,6 +15,14 @@ To go back, run the legacy binary with the original profile name (omit `--profil
 
 ## Native package qualification
 
-The **Native CLI packages** workflow builds a release executable against the pinned sibling commits and locked dependency graph on Linux x86-64, macOS arm64 and Windows x86-64. Each successful job uploads a ZIP and its SHA-256 checksum. The archive includes the executable, this profile transition guide and `build.json` with the precise source revisions, Rust compiler, target and executable checksum. The job runs the extracted binary, opens a new uniquely named profile and verifies that a separate synthetic legacy profile remains intact.
+The **Native CLI packages** workflow builds a release executable against the pinned sibling commits and locked dependency graph on Linux x86-64, macOS arm64 and Windows x86-64. Each successful job uploads a ZIP and its SHA-256 checksum. The archive includes the executable, this guide, both project license files, the security reporting policy and `build.json`. The manifest records the source revisions, Rust compiler, target, and SHA-256 checksums for the executable and documents. The job runs the extracted binary, opens a new uniquely named profile and verifies that a separate synthetic legacy profile remains intact.
 
 Download the artifact for the platform from a successful workflow run and verify the ZIP against its accompanying checksum before extracting it. These are CI qualification artifacts. The workflow has read-only repository access. Public distribution of a signed or notarized executable is a separate release step.
+
+### Runtime requirements
+
+| Platform | Requirements and qualification |
+| --- | --- |
+| Linux x86-64 | The qualified binary declares glibc 2.39 and imports functions added in glibc 2.38. Use Ubuntu 24.04 or a compatible system with glibc 2.39 or later. The package was tested on Ubuntu 24.04. |
+| Windows x86-64 | The executable needs the x64 Visual C++ runtime (`VCRUNTIME140.dll`) and the Universal C Runtime. The Windows Server 2025 qualification runner supplied both. |
+| Apple Silicon macOS | The executable declares macOS 11.0 as its minimum and links system frameworks. It was tested on macOS 15. The CI build has an ad hoc signature. |

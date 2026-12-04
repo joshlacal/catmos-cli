@@ -1,1 +1,5 @@
 Cargo.lock text eol=lf
+LICENSE-APACHE text eol=lf
+LICENSE-MIT text eol=lf
+SECURITY.md text eol=lf
+README.md text eol=lf
