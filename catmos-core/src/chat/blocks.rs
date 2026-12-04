@@ -93,7 +93,7 @@ impl ChatService {
         }
         if let Some(error) = failure {
             let permission = if matches!(self.auth, crate::auth::AuthMethod::Cab { .. }) {
-                " Removing a block requires OAuth delete access to app.bsky.graph.block."
+                " Removing a block requires OAuth delete access to app.bsky.graph.block. If this profile only authorized block creation, run `catmos login` again and retry."
             } else {
                 ""
             };
