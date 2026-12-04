@@ -29,6 +29,8 @@ SCOPES = ["atproto", "blob:*/*", "repo:blue.catbird.labyrinth.mailboxKeys",
 
 
 def decode(value):
+    if isinstance(value, dict):
+        value = value["$bytes"]
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
@@ -62,7 +64,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.route()
         except Exception as error:
-            self.server.error = type(error).__name__ + " at " + urlsplit(self.path).path
+            self.server.error = f"{type(error).__name__} at {urlsplit(self.path).path} (line {error.__traceback__.tb_next.tb_lineno})"
             self.answer(403, {"error": "InvalidRequest"})
 
     do_POST = do_GET = dispatch
@@ -106,14 +108,14 @@ class Handler(BaseHTTPRequestHandler):
             if nsid.endswith(".enrollDevice"):
                 dev = body["signedRequest"]["body"]
                 assert dev["actorDid"] == ACTOR and len(dev["keyPackages"]) == 2
-                key = decode(dev["signaturePublicKey"]["$bytes"])
+                key = decode(dev["signaturePublicKey"])
                 assert len(key) == 32 and decode(dev["keyId"]) == hashlib.sha256(key).digest()
                 server.device = {k: dev[k] for k in ("deviceId", "keyId", "signaturePublicKey")}
                 server.device.update(status="active", authGeneration=1)
                 self.answer(200, {"device": server.device})
             elif nsid.endswith(".replenishKeyPackages"):
                 packages = body["signedRequest"]["body"]["keyPackages"]
-                assert len(packages) == 4 and all(decode(p["keyPackageRef"]["$bytes"]) for p in packages)
+                assert len(packages) == 4 and all(decode(p["keyPackageRef"]) for p in packages)
                 server.uploads += len(packages)
                 self.answer(200, {"acceptedCount": len(packages)})
             elif nsid.endswith(".publishDirectRequestKeys"):
@@ -125,7 +127,7 @@ class Handler(BaseHTTPRequestHandler):
                 assert fields["did"] == ACTOR and fields["deviceId"] == server.device["deviceId"]
                 assert fields["nsid"] == nsid and fields["query"] == uri.query
                 assert abs(time.time() * 1000 - fields["issuedAt"]) < 120000
-                key = Ed25519PublicKey.from_public_bytes(decode(server.device["signaturePublicKey"]["$bytes"]))
+                key = Ed25519PublicKey.from_public_bytes(decode(server.device["signaturePublicKey"]))
                 key.verify(proof, b"CATBIRD-CHAT-READ\0" + claim)
                 server.reads += 1
                 self.answer(200, {"items": [dict(server.device, availablePackageCount=server.uploads + 2)], "hasMore": False})
@@ -158,10 +160,15 @@ def run_session(binary, gateway):
     def command(*parts):
         result = subprocess.run([*args, *parts], env=env, capture_output=True, text=True, timeout=60)
         if result.returncode:
-            raise RuntimeError(f"{parts[0]} failed: {result.stderr.replace(gateway.session, '[fixture session]')[-1200:]}")
+            raise RuntimeError(f"{parts[0]} failed ({gateway.error}): {result.stderr.replace(gateway.session, '[fixture session]')[-1200:]}")
         assert gateway.error is None, gateway.error
         return result.stdout
 
+    # A released CAB client must refuse a private issuer before launching a consent browser.
+    cab = subprocess.run([*args, "login", "https://127.0.0.1:1"], env=env, capture_output=True, text=True, timeout=20)
+    if not cab.returncode or "expected a canonical HTTPS or loopback HTTP origin" not in cab.stderr:
+        raise RuntimeError(f"Expected direct CAB origin validation, got {cab.stderr[-300:]}")
+    print("Direct CAB private issuer refusal:", cab.stderr.strip().splitlines()[-1])
     login = subprocess.Popen([*args, "login", "--nest", HANDLE], env=env, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True)
     # Headless runners may have no default browser. The CLI prints its consent URL on that path.
