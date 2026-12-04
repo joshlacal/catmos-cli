@@ -13,6 +13,7 @@ import uuid
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
+PACKAGE_DOCS = ("README.md", "LICENSE-APACHE", "LICENSE-MIT", "SECURITY.md")
 PINS = ROOT / "scripts/canonical-sibling-provenance.env"
 REPOS = {"catbird-mls": "CATBIRD_MLS", "catbird-atproto": "CATBIRD_ATPROTO",
          "Petrel": "PETREL", "PetrelCatbird": "PETREL_CATBIRD", "labyrinth": "LABYRINTH"}
@@ -98,19 +99,28 @@ def package():
     binary = ROOT / "target/release" / executable
     metadata = {"cli": commit, "siblings": revisions, "target": target,
                 "rustc": output("rustc", "--version"), "cargo_lock_sha256": digest(ROOT / "Cargo.lock"),
-                "executable_sha256": digest(binary)}
+                "executable_sha256": digest(binary),
+                "document_sha256": {name: digest(ROOT / name) for name in PACKAGE_DOCS}}
     out = ROOT / "dist"
     out.mkdir(exist_ok=True)
     archive = out / f"catmos-native-{target}-{commit[:12]}.zip"
+    entries = [(executable, binary.read_bytes(), 0o755)]
+    entries.extend((name, (ROOT / name).read_bytes(), 0o644) for name in PACKAGE_DOCS)
+    entries.append(("build.json", (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode(), 0o644))
     with ZipFile(archive, "w") as bundle:
-        for name, contents, mode in [(executable, binary.read_bytes(), 0o755),
-                                    ("README.md", (ROOT / "README.md").read_bytes(), 0o644),
-                                    ("build.json", (json.dumps(metadata, indent=2, sort_keys=True)+"\n").encode(), 0o644)]:
+        for name, contents, mode in entries:
             entry = ZipInfo(name, (1980, 1, 1, 0, 0, 0))
             entry.create_system = 3
             entry.external_attr = (stat.S_IFREG | mode) << 16
             bundle.writestr(entry, contents, compress_type=ZIP_DEFLATED)
     with tempfile.TemporaryDirectory() as work, ZipFile(archive) as bundle:
+        if sorted(bundle.namelist()) != sorted((executable, "build.json", *PACKAGE_DOCS)):
+            raise ValueError("Unexpected ZIP contents")
+        if json.loads(bundle.read("build.json")) != metadata:
+            raise ValueError("Packaged build manifest mismatch")
+        for name in PACKAGE_DOCS:
+            if hashlib.sha256(bundle.read(name)).hexdigest() != metadata["document_sha256"][name]:
+                raise ValueError(f"Packaged document digest mismatch: {name}")
         extracted = Path(bundle.extract(executable, work))
         extracted.chmod(0o755)
         if digest(extracted) != metadata["executable_sha256"]:
