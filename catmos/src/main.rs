@@ -1017,10 +1017,8 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 let svc = init_service().await?;
                 svc.fetch_conversations().await?;
                 let convo_id = svc.resolve_convo(&convo).await?;
-                match svc.get_tree_hash(&convo_id).await {
-                    Ok(hash) => println!("Tree hash: {}", hex::encode(&hash)),
-                    Err(e) => println!("Failed to read tree hash: {e}"),
-                }
+                let hash = svc.get_tree_hash(&convo_id).await?;
+                println!("Tree hash: {}", hex::encode(&hash));
             }
         },
 
