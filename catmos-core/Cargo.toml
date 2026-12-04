@@ -48,6 +48,7 @@ futures-util = "0.3.34"
 hostname = "0.4.2"
 
 [dev-dependencies]
+petrel-server = { path = "../../Petrel/rust/petrel-server", features = ["axum", "native", "test-support"] }
 petrel-e2e = { path = "../../Petrel/rust/petrel-e2e" }
 serde_ipld_dagcbor = "0.7.0"
 catmos-core = { path = ".", features = ["fixture-storage"] }

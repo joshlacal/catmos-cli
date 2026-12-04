@@ -49,6 +49,9 @@ jobs:
         run: cargo build --locked --release -p catmos --features catmos-core/vendored-openssl
       - name: Package and test the extracted executable
         run: python scripts/package-native.py package
+      - name: Verify CLI confidential assertion exchange against the local Petrel servers
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        run: cargo test --release --locked -p catmos-core --features vendored-openssl --lib auth::cab::cab_tests::portable_cab_login_reopens_and_signs_pds_request -- --exact
       - name: Verify persistent packaged session and signed device inventory
         if: runner.os == 'Linux' || runner.os == 'Windows'
         shell: bash

@@ -1,7 +1,7 @@
 //! Exercise the CLI's hosted-callback flow against Petrel's Swift authorization
 //! server and client assertion backend. Set PETREL_E2E_SERVER_BIN_DIR to run.
 use std::{
-    future::{ready, Future},
+    future::{Future, ready},
     net::IpAddr,
     path::Path,
     sync::Arc,
@@ -20,8 +20,8 @@ use petrel::{
 };
 use petrel_core::{Did, Handle};
 use petrel_e2e::{
-    headless_approve, CabClient, ExampleServer, FakePlc, ServerBins, CAB_CLIENT_ID, CAB_REDIRECT,
-    DEMO_DID, DEMO_HANDLE, DEMO_SCOPE,
+    CAB_CLIENT_ID, CAB_REDIRECT, CabClient, DEMO_DID, DEMO_HANDLE, DEMO_SCOPE, ExampleServer,
+    FakePlc, ServerBins, headless_approve,
 };
 use url::Url;
 
@@ -108,16 +108,33 @@ async fn cli_cab_sign_in_reopens_encrypted_session_and_signs_a_pds_request() {
         .spawn(&bins, issuer.origin(), true, &[])
         .await
         .unwrap();
-    let plc = FakePlc::start(DEMO_DID, issuer.origin()).await.unwrap();
+    prove_login(issuer.origin(), cab.origin(), false).await;
+}
+
+#[path = "cab_portable_fixture.rs"]
+mod portable;
+
+#[tokio::test]
+async fn portable_cab_login_reopens_and_signs_pds_request() {
+    let origin = portable::start().await;
+    prove_login(&origin, &origin, true).await;
+}
+
+async fn prove_login(issuer: &Url, cab: &Url, rust_consent: bool) {
+    let plc = FakePlc::start(DEMO_DID, issuer).await.unwrap();
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().canonicalize().unwrap();
-    let auth = open_profile(&dir, &plc, cab.origin());
-    let issuer_url = issuer.origin().clone();
+    let auth = open_profile(&dir, &plc, cab);
+    let issuer_url = issuer.clone();
     let signed_in = auth
         .login_with_opener(DEMO_HANDLE, move |authorization| async move {
-            let callback = headless_approve(&issuer_url, &authorization)
-                .await
-                .map_err(anyhow::Error::from_boxed)?;
+            let callback = if rust_consent {
+                portable::approve(&issuer_url, &authorization).await?
+            } else {
+                headless_approve(&issuer_url, &authorization)
+                    .await
+                    .map_err(anyhow::Error::from_boxed)?
+            };
             assert_eq!(callback.origin(), Url::parse(CAB_REDIRECT)?.origin());
             let state = callback
                 .query_pairs()
@@ -147,7 +164,7 @@ async fn cli_cab_sign_in_reopens_encrypted_session_and_signs_a_pds_request() {
     assert_eq!(signed_in.granted_scopes, ["atproto", "transition:generic"]);
     drop(auth);
 
-    let restarted = Arc::new(open_profile(&dir, &plc, cab.origin()));
+    let restarted = Arc::new(open_profile(&dir, &plc, cab));
     let restored = restarted.restore_for_did(DEMO_DID).await.unwrap();
     assert_eq!(restored.did, DEMO_DID);
     let transport = crate::unified_client::CliPlatformTransport::new();
@@ -177,8 +194,10 @@ async fn cli_cab_sign_in_reopens_encrypted_session_and_signs_a_pds_request() {
         DEMO_DID
     );
     restarted.logout(DEMO_DID).await.unwrap();
-    assert!(open_profile(&dir, &plc, cab.origin())
-        .restore_for_did(DEMO_DID)
-        .await
-        .is_err());
+    assert!(
+        open_profile(&dir, &plc, cab)
+            .restore_for_did(DEMO_DID)
+            .await
+            .is_err()
+    );
 }

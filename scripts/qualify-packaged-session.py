@@ -130,7 +130,7 @@ class Handler(BaseHTTPRequestHandler):
                 key = Ed25519PublicKey.from_public_bytes(decode(server.device["signaturePublicKey"]))
                 key.verify(proof, b"CATBIRD-CHAT-READ\0" + claim)
                 server.reads += 1
-                self.answer(200, {"items": [dict(server.device, availablePackageCount=server.uploads + 2)], "hasMore": False})
+                self.answer(200, {"items": [{"device": dict(server.device, availablePackageCount=server.uploads + 2)}], "hasMore": False})
             else:
                 self.answer(404, {"error": "MethodNotFound"})
         else:
