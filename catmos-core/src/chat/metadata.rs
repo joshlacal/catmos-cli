@@ -648,14 +648,7 @@ impl ChatService {
             ("actorDeviceId", actor_device_id.as_str()),
             ("blobId", blob_id),
         ];
-        let resp = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .query(&params)
-            .send()
-            .await
-            .map_err(|e| CatmosError::Network(e.to_string()))?;
+        let resp = self.execute_query(NSID, url, headers, &params).await?;
 
         let status = resp.status();
         let body_bytes = resp
@@ -667,14 +660,7 @@ impl ChatService {
             self.refresh_bearer().await?;
             let new_bearer = self.get_service_token(NSID).await?;
             let (url, headers) = self.build_request(NSID, &new_bearer)?;
-            let retry_resp = self
-                .http
-                .get(&url)
-                .headers(headers)
-                .query(&params)
-                .send()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
+            let retry_resp = self.execute_query(NSID, url, headers, &params).await?;
             let retry_status = retry_resp.status();
             let retry_bytes = retry_resp
                 .bytes()
