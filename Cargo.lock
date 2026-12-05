@@ -795,6 +795,7 @@ dependencies = [
  "petrel-catbird",
  "petrel-core",
  "petrel-e2e",
+ "petrel-server",
  "rand 0.10.3",
  "reqwest 0.13.5",
  "rusqlite",
