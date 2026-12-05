@@ -1,35 +1,26 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-static SKIP_STARTUP_SYNC: AtomicBool = AtomicBool::new(false);
 
 use clap::Parser;
 use tokio::sync::RwLock;
 use tracing::info;
 
 use catmos_core::auth::app_password::AppPasswordAuth;
+use catmos_core::auth::cab::CabAuth;
 use catmos_core::auth::oauth::OAuthAuth;
-use catmos_core::auth::restore_saved_auth;
+use catmos_core::auth::{restore_saved_auth, AuthMethod};
 use catmos_core::chat::ChatService;
-use catmos_core::mls::{MlsManager, MLS_CIPHER_SUITE};
+use catmos_core::mls::MLS_CIPHER_SUITE;
 use catmos_core::storage::aliases::AliasStore;
 use catmos_core::storage::config::Config;
 use catmos_core::storage::db::Database;
-use catmos_core::orchestrator_api::CliApiClient;
-use catmos_core::orchestrator_credentials::KeyringCredentialStore;
-use catmos_core::orchestrator_storage::SqliteStorage;
-use catmos_core::CliOrchestrator;
 use catmos_core::types::MessageContent;
 
 #[derive(Parser)]
 #[command(name = "catmos", about = "MLS group chat in your terminal")]
 struct Cli {
-    /// Isolated local device profile (also CATMOS_PROFILE); never reuses another profile's keys
+    /// Isolate account files and keyring entries in a separate local device profile
     #[arg(long, global = true)]
     profile: Option<String>,
-    /// Skip automatic recovery of unrelated conversations before a CLI command
-    #[arg(long, global = true)]
-    no_startup_sync: bool,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -55,13 +46,14 @@ enum Commands {
     Messages {
         convo: String,
     },
-    /// Check account permissions and PDS support for encrypted history backups
-    BackupCheck,
-    /// Authentication
+    /// Sign in through the Catmos OAuth client assertion backend
     Login {
         handle: Option<String>,
         #[arg(long)]
         app_password: bool,
+        /// Sign in through the legacy Nest OAuth gateway
+        #[arg(long, conflicts_with = "app_password")]
+        nest: bool,
     },
     Logout,
     Accounts,
@@ -101,6 +93,43 @@ enum Commands {
     /// Manage Bluesky blocks (syncs with MLS group membership).
     #[command(subcommand)]
     Block(BlockCommands),
+    /// Manage Labyrinth 1.1 Spaces history backup, 40-char recovery codes, and PQ OTC pairing.
+    #[command(subcommand)]
+    Labyrinth(LabyrinthCommands),
+}
+
+#[derive(clap::Subcommand)]
+enum LabyrinthCommands {
+    /// Opt into MLS + Labyrinth 1.1 over ATProto Spaces and enroll this device
+    Enable,
+    /// Show Labyrinth 1.1 backup status, active epoch, and enrolled devices
+    Status,
+    /// Generate and bind a 40-character GF(32) recovery code
+    RecoverySetup,
+    /// Restore mailbox epoch using a 40-character GF(32) recovery code
+    RecoveryRestore,
+    /// Generate a 6-digit hybrid PQ (CPace + ML-KEM-768) One-Time Code
+    OtcInitiate,
+    /// Complete 6-digit hybrid PQ (CPace + ML-KEM-768) One-Time Code pairing
+    OtcComplete { code: String },
+    /// Initiate a live 2-device hybrid PQ OTC pairing session
+    OtcStart { code: String },
+    /// Respond to a live 2-device hybrid PQ OTC pairing session
+    OtcRespond {
+        session_id: String,
+        #[arg(long)]
+        code: Option<String>,
+    },
+    /// Verify and reindex Labyrinth history for a conversation
+    Reindex { convo: String },
+    /// Read or advance MAX-CRDT read state
+    ReadState {
+        convo: Option<String>,
+        #[arg(long)]
+        advance_to: Option<u64>,
+    },
+    /// Revoke a peer Labyrinth device and rotate the mailbox epoch
+    RevokeDevice { device_id: String },
 }
 
 #[derive(clap::Subcommand)]
@@ -149,34 +178,16 @@ enum ConvoCommands {
         #[arg(long)]
         group_context_hash: Option<String>,
     },
-    /// Fulfill a pending device admission or recovery for one conversation
-    #[command(alias = "fulfill-recovery")]
+    Decline {
+        convo: String,
+    },
     Fulfill {
-        convo: String,
-        #[arg(long)]
-        recovery_request_id: Option<String>,
-        #[arg(long)]
-        requester_did: Option<String>,
-        #[arg(long)]
-        requester_device_id: Option<String>,
-        #[arg(long)]
-        key_package_base64: Option<String>,
-        #[arg(long)]
-        key_package_ref_base64: Option<String>,
-    },
-    /// Finish one member's pending group leave using this device's MLS state
-    FulfillLeave {
-        convo: String,
-    },
-    /// Verify terminal access for one exact conversation ID and show durable state
-    ReconcileAccess {
-        convo_id: String,
+        convo: Option<String>,
     },
     JoinWelcome {
         convo: String,
     },
-    /// Re-admit this device after losing its MLS group: asks a live leaf to
-    /// re-add us, or resets the conversation when nobody can (admin only).
+    /// Sync and process any pending Welcome for a conversation.
     RequestRecovery {
         convo: String,
     },
@@ -224,9 +235,13 @@ enum DeviceCommands {
         #[arg(long)]
         name: Option<String>,
     },
+    Approve {
+        device_id: String,
+    },
     Remove {
         device_id: String,
     },
+    Retire,
 }
 
 #[derive(clap::Subcommand)]
@@ -234,9 +249,6 @@ enum DebugCommands {
     Epoch { convo: String },
     GroupState { convo: String },
     TreeHash { convo: String },
-    /// Fault injection: drop the local MLS group (simulates a reinstall) and
-    /// mark the conversation for rejoin.
-    WipeGroup { convo: String },
 }
 
 #[derive(clap::Subcommand)]
@@ -273,110 +285,80 @@ async fn init_service() -> anyhow::Result<Arc<ChatService>> {
     let restored = restore_saved_auth(&db, &did)
         .await?
         .ok_or_else(|| anyhow::anyhow!("No saved session found. Run `catmos login` first."))?;
-    info!("Restored saved session for {did}");
+    info!("Restored validated session for {did}");
     let auth = restored.auth;
     let token_session = restored.token_session;
-
-    let mls_dir = Config::data_dir()?.join("mls");
-    let mls = Arc::new(MlsManager::new(&mls_dir, &did)?);
-
-    // Install the per-DID content-root key for the MLS field-level
-    // encryption layer (`catbird_mls::field_encryption`). Materialized to
-    // `{config_dir}/mls-content-root/{sha256(did)}.key` on first call;
-    // shared between the orchestrator's `MLSContext` and the `Database`
-    // write/read paths so encrypted rows round-trip.
-    let content_root_key =
-        catmos_core::storage::keys::load_or_create_content_root_key(&Config::config_dir()?, &did)?;
-    mls.context()
-        .set_content_root_key(content_root_key.clone())?;
-    db.set_content_root_key(content_root_key);
+    let restored_handle = match &auth {
+        AuthMethod::AppPassword { handle, .. } => Some(handle.as_str()),
+        AuthMethod::Cab { account, .. } => Some(account.handle.as_str()),
+        AuthMethod::OAuth { .. } => None,
+    };
+    if let Some(handle) = restored_handle {
+        let _ = Config::save_account_metadata(&did, Some(handle));
+    }
 
     let aliases = Arc::new(RwLock::new(AliasStore::load()?));
+
+    let resolved_pds = auth.pds_endpoint().to_owned();
+    let home_ds_did = std::env::var("CATMOS_MLS_DS_DID")
+        .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
+    let home_ds_endpoint =
+        std::env::var("CATMOS_MLS_DS_URL").unwrap_or_else(|_| config.server.mls_url.clone());
+    let data_dir = Config::native_storage_root()?;
 
     let db = Arc::new(db);
     let service = Arc::new(ChatService::new(
         auth,
         token_session,
-        mls.clone(),
         db.clone(),
         config,
         aliases,
     ));
 
-    let orchestrator_db = account_dir.join("orchestrator.db");
-    let orchestrator_storage = Arc::new(
-        SqliteStorage::new(
-            orchestrator_db.to_string_lossy().as_ref(),
-            &db_key,
-        )?,
-    );
-    orchestrator_storage.set_mls_context(mls.context().clone());
-    let orchestrator_api = Arc::new(CliApiClient::new(service.clone()));
-    let credentials = Arc::new(KeyringCredentialStore::try_new()
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?);
-    let orchestrator: Arc<CliOrchestrator> = Arc::new(catbird_mls::orchestrator::MLSOrchestrator::new(
-        mls.context().clone(),
-        orchestrator_storage,
-        orchestrator_api,
-        credentials,
-        catbird_mls::orchestrator::OrchestratorConfig::default(),
-    ));
-    service.set_orchestrator(orchestrator.clone()).await;
-    orchestrator.initialize(&did).await
-        .map_err(|error| anyhow::anyhow!("MLS initialization failed: {error}"))?;
-    orchestrator.ensure_device_registered().await
-        .map_err(|error| anyhow::anyhow!("Device registration failed: {error}"))?;
-    service.ensure_device_record_published().await
-        .map_err(|error| anyhow::anyhow!("Device identity publication failed: {error}"))?;
-    // Canonical sync also handles invitation acceptance, device recovery, and
-    // fulfillment for other devices. Keep explicit recovery commands usable
-    // when one conversation needs further repair.
-    if !SKIP_STARTUP_SYNC.load(Ordering::Relaxed) {
-        if let Err(error) = orchestrator.sync_with_server(false).await {
-            tracing::warn!("Conversation synchronization incomplete: {error}");
-        }
+    if !catmos_core::CliUnifiedMlsClient::is_opted_in(&data_dir, &did) {
+        info!("Chat/Spaces disabled by default (ctl #2); skipping unsolicited MLS sync");
+        return Ok(service);
     }
 
-    // Fetch conversations and join any that lack local MLS state
-    match service.fetch_conversations().await {
-        Ok(_convos) if !SKIP_STARTUP_SYNC.load(Ordering::Relaxed) => {
-            // Block reconciliation: leave any MLS group containing a
-            // user from this account's own block list. Catches up on
-            // blocks made from other clients (iOS, web, etc.) before
-            // catmos-cli last ran.
-            match service.list_own_blocks().await {
-                Ok(blocks) if !blocks.is_empty() => {
-                    let blocked: std::collections::HashSet<String> =
-                        blocks.into_iter().collect();
-                    let convos_to_leave: Vec<String> = service
-                        .conversations()
-                        .await
-                        .into_iter()
-                        .filter(|c| c.members.iter().any(|m| blocked.contains(&m.user_did)))
-                        .map(|c| c.group_id)
-                        .collect();
+    let unified = Arc::new(catmos_core::CliUnifiedMlsClient::open_desktop(
+        data_dir,
+        &did,
+        home_ds_did,
+        home_ds_endpoint,
+        resolved_pds,
+    )?);
+    service.set_unified_client(unified).await;
 
-                    let mut left = 0usize;
-                    for id in &convos_to_leave {
-                        if let Err(e) = service.leave_conversation(id).await {
-                            tracing::warn!("reconcile leave {id}: {e}");
-                        } else {
-                            left += 1;
-                        }
-                    }
-                    if left > 0 {
-                        println!(
-                            "Reconciled: left {left} group(s) containing blocked users."
-                        );
+    // Sync unified conversations from mls-ds and reconcile block list
+    match service.fetch_conversations().await {
+        Ok(_convos) => match service.list_own_blocks().await {
+            Ok(blocks) if !blocks.is_empty() => {
+                let blocked: std::collections::HashSet<String> = blocks.into_iter().collect();
+                let convos_to_leave: Vec<String> = service
+                    .conversations()
+                    .await
+                    .into_iter()
+                    .filter(|c| c.members.iter().any(|m| blocked.contains(&m.user_did)))
+                    .map(|c| c.conversation_id)
+                    .collect();
+
+                let mut left = 0usize;
+                for id in &convos_to_leave {
+                    if let Err(e) = service.leave_conversation(id).await {
+                        tracing::warn!("reconcile leave {id}: {e}");
+                    } else {
+                        left += 1;
                     }
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!("Failed to fetch own block list: {e}");
+                if left > 0 {
+                    println!("Reconciled: left {left} group(s) containing blocked users.");
                 }
             }
-        }
-        Ok(_) => {}
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("Failed to fetch own block list: {e}");
+            }
+        },
         Err(e) => {
             tracing::warn!("Failed to fetch conversations: {e}");
         }
@@ -385,8 +367,7 @@ async fn init_service() -> anyhow::Result<Arc<ChatService>> {
     Ok(service)
 }
 
-/// Open (or create) a per-account database for a login flow where we don't yet
-/// have a ChatService. Returns the Database so auth can be saved.
+/// Open the encrypted account database before constructing a chat service.
 async fn open_account_db(did: &str) -> anyhow::Result<Database> {
     let account_dir = Config::account_data_dir(did)?;
     let db_path = account_dir.join("catmos.db");
@@ -395,10 +376,47 @@ async fn open_account_db(did: &str) -> anyhow::Result<Database> {
     Ok(db)
 }
 
-fn configured_delivery_service() -> anyhow::Result<String> {
-    let config = Config::load()?;
-    Ok(format!("did:web:{}", config.server.mls_url.trim_start_matches("https://")
-        .trim_start_matches("http://").trim_end_matches('/')))
+/// Open the native client with the OAuth session belonging to this account.
+async fn open_unified_for_did(
+    config: &Config,
+    did: &str,
+) -> anyhow::Result<catmos_core::CliUnifiedMlsClient> {
+    Ok(open_unified_with_grant(config, did).await?.0)
+}
+
+async fn open_unified_with_grant(
+    config: &Config,
+    did: &str,
+) -> anyhow::Result<(catmos_core::CliUnifiedMlsClient, Vec<String>)> {
+    let data_dir = Config::native_storage_root()?;
+    let db = open_account_db(did).await?;
+    let restored = restore_saved_auth(&db, did)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("No saved session. Run `catmos login` first."))?;
+    if matches!(restored.auth, AuthMethod::AppPassword { .. }) {
+        anyhow::bail!("Labyrinth requires OAuth. Run `catmos login` in this profile.");
+    }
+    let home_ds_did = std::env::var("CATMOS_MLS_DS_DID")
+        .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
+    let home_ds_endpoint =
+        std::env::var("CATMOS_MLS_DS_URL").unwrap_or_else(|_| config.server.mls_url.clone());
+    let client = catmos_core::CliUnifiedMlsClient::open_desktop(
+        data_dir,
+        did,
+        home_ds_did,
+        home_ds_endpoint,
+        restored.auth.pds_endpoint().to_owned(),
+    )?;
+    client.set_session_auth(&restored.auth);
+    Ok((client, restored.granted_scopes))
+}
+
+/// Retire a previous direct OAuth session before switching this account to another method.
+async fn retire_previous_cab(db: &Database, did: &str) -> anyhow::Result<()> {
+    if db.get_session_value("auth_method").await?.as_deref() == Some("cab") {
+        CabAuth::open_profile()?.logout(did).await?;
+    }
+    Ok(())
 }
 
 // ── Command dispatch ────────────────────────────────────────────────────────
@@ -409,6 +427,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
         Commands::Login {
             handle,
             app_password,
+            nest,
         } => {
             let handle = match handle {
                 Some(h) => h,
@@ -420,7 +439,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 }
             };
 
-            if app_password {
+            let (did, saved_handle) = if app_password {
                 eprint!("App password: ");
                 let password = rpassword::read_password().or_else(|_| {
                     let mut line = String::new();
@@ -429,44 +448,57 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 })?;
 
                 let session = AppPasswordAuth::login(&handle, &password).await?;
-                println!("Logged in as {} ({})", session.handle, session.did);
 
                 let db = open_account_db(&session.did).await?;
+                retire_previous_cab(&db, &session.did).await?;
                 session.save(&db).await?;
-
-                let mut config = Config::load()?;
-                config.default_account = Some(session.did);
-                config.save()?;
-            } else {
+                (session.did, session.handle)
+            } else if nest {
                 let config = Config::load()?;
                 let nest_url = &config.server.nest_url;
 
                 println!("Starting OAuth flow for {handle}...");
                 let session = OAuthAuth::login(&handle, nest_url).await?;
-                println!("Logged in as {}", session.did);
 
                 let db = open_account_db(&session.did).await?;
+                retire_previous_cab(&db, &session.did).await?;
                 session.save(&db).await?;
+                (session.did, session.handle)
+            } else {
+                let auth = CabAuth::open_profile()?;
+                let account = auth.login(&handle).await?;
+                let db = open_account_db(&account.did).await?;
+                db.save_cab_account(&account.did, &account.handle).await?;
+                (account.did, account.handle)
+            };
 
-                let mut config = Config::load()?;
-                config.default_account = Some(session.did);
-                config.save()?;
-            }
-        }
-
-        Commands::BackupCheck => {
-            let did = Config::load()?.default_account.ok_or_else(|| {
-                anyhow::anyhow!("No account configured. Run `catmos login` first.")
-            })?;
-            let db = open_account_db(&did).await?;
-            let eligibility = catmos_core::backup::check_eligibility(&db, &did).await?;
-            anyhow::ensure!(eligibility.eligible, "{}", eligibility.user_message);
-            println!("The account has the required Labyrinth OAuth permissions and its PDS recognizes the Spaces lookup method.");
+            Config::save_account_metadata(&did, Some(&saved_handle))?;
+            let mut config = Config::load()?;
+            config.default_account = Some(did.clone());
+            config.save()?;
+            println!("Logged in as {saved_handle} ({did})");
         }
 
         Commands::Logout => {
             let mut config = Config::load()?;
-            if let Some(ref acct) = config.default_account {
+            if let Some(acct) = config.default_account.clone() {
+                if let Ok(data_dir) = Config::native_storage_root() {
+                    if catmos_core::CliUnifiedMlsClient::is_opted_in(&data_dir, &acct) {
+                        if let Ok(client) = open_unified_for_did(&config, &acct).await {
+                            if let Err(e) = client.logout_and_retire() {
+                                tracing::warn!(
+                                    "logout_and_retire for {acct} encountered error: {e}"
+                                );
+                            }
+                        }
+                    }
+                }
+                let db = open_account_db(&acct).await?;
+                retire_previous_cab(&db, &acct).await?;
+                db.clear_auth_session().await?;
+                if let Ok(config_dir) = Config::config_dir() {
+                    let _ = catmos_core::storage::keys::delete_content_root_key(&config_dir, &acct);
+                }
                 println!("Logged out of {acct}");
             }
             config.default_account = None;
@@ -474,26 +506,48 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
         }
 
         Commands::Accounts => {
+            let config = Config::load()?;
             let data_dir = Config::data_dir()?;
-            let accounts_dir = data_dir.join("accounts");
-            if accounts_dir.exists() {
-                for entry in std::fs::read_dir(&accounts_dir)? {
-                    let entry = entry?;
-                    if entry.file_type()?.is_dir() {
-                        println!("  {}", entry.file_name().to_string_lossy());
+            let saved =
+                Config::list_saved_accounts_at(&data_dir, config.default_account.as_deref())?;
+            if saved.is_empty() {
+                println!("No accounts found.");
+            } else {
+                for acct in &saved {
+                    let active_marker = if config
+                        .default_account
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(&acct.did))
+                    {
+                        " [active]"
+                    } else {
+                        ""
+                    };
+                    match acct.handle.as_deref() {
+                        Some(handle) => {
+                            println!("  {} (@{}){active_marker}", acct.did, handle);
+                        }
+                        None => {
+                            println!("  {}{active_marker}", acct.did);
+                        }
                     }
                 }
-            } else {
-                println!("No accounts found.");
             }
         }
 
         Commands::Switch { handle } => {
-            // The handle here is actually a DID; update config
             let mut config = Config::load()?;
-            config.default_account = Some(handle.clone());
+            let data_dir = Config::data_dir()?;
+            let saved =
+                Config::list_saved_accounts_at(&data_dir, config.default_account.as_deref())?;
+            let resolvers = vec![
+                config.server.nest_url.clone(),
+                "https://public.api.bsky.app".to_string(),
+            ];
+            let canonical_did = Config::resolve_switch_target(&handle, &saved, &resolvers).await?;
+            config.default_account = Some(canonical_did.clone());
             config.save()?;
-            println!("Switched to {handle}");
+            println!("Switched to {canonical_did}");
         }
 
         // ── Data commands ────────────────────────────────────────────────
@@ -512,7 +566,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     "  {name}  members={} epoch={} id={}",
                     c.members.len(),
                     c.epoch,
-                    &c.conversation_id
+                    &c.group_id[..12.min(c.group_id.len())]
                 );
             }
         }
@@ -521,23 +575,16 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             let svc = init_service().await?;
             svc.fetch_conversations().await?;
             let convo_id = svc.resolve_convo(&convo).await?;
-            let orch_messages = svc.load_canonical_message_history(&convo_id, 50).await
-                .map_err(|error| anyhow::anyhow!("Could not load messages: {error}"))?;
-            use catbird_mls::orchestrator::types::ConversationState;
-            let terminal = matches!(svc.canonical_conversation_state(&convo_id).await?, Some(ConversationState::DeviceRemoved | ConversationState::Closed));
-            let own_device_id = svc.actor_device_id().await?;
-            let messages: Vec<catmos_core::types::Message> = orch_messages.into_iter().map(|message| {
-                let content = canonical_message_content(&message, svc.did(), &own_device_id, terminal);
-                catmos_core::types::Message {
-                    id: message.id,
-                    convo_id: message.conversation_id,
-                    sender_did: Some(message.sender_did),
-                    content,
-                    epoch: message.epoch,
-                    seq: message.sequence_number,
-                    created_at: message.timestamp,
+            let messages = svc.fetch_messages(&convo_id, 50).await?;
+            if let Some(max_seq) =
+                catmos_core::chat::service::ChatService::max_viewed_message_seq(&messages)
+            {
+                if let Err(e) = svc.advance_read_state(&convo_id, max_seq).await {
+                    tracing::warn!(
+                        "Failed to advance OwnerMailbox readState for {convo_id} to {max_seq}: {e}"
+                    );
                 }
-            }).collect();
+            }
             let handle_cache = svc.handle_cache().await;
             let my_did = svc.did().to_string();
 
@@ -565,22 +612,19 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 }
 
                 let sender_did = m.sender_did.as_deref().unwrap_or("unknown");
-                let sender = if sender_did == my_did {
+                let bare_sender = sender_did.split('#').next().unwrap_or(sender_did);
+                let sender = if bare_sender == my_did {
                     "you".to_string()
-                } else if let Some(handle) = handle_cache.get(sender_did) {
+                } else if let Some(handle) = handle_cache.get(bare_sender) {
                     handle.clone()
                 } else {
-                    sender_did
+                    bare_sender
                         .rsplit(':')
                         .next()
-                        .unwrap_or(sender_did)
+                        .unwrap_or(bare_sender)
                         .to_string()
                 };
                 let ts = m.created_at.format("%H:%M");
-                if let MessageContent::System(label) = &m.content {
-                    println!("[{ts}] ── {label} ──");
-                    continue;
-                }
                 let body = match &m.content {
                     MessageContent::Text(t) => t.clone(),
                     MessageContent::Reaction { emoji, .. } => format!("[reaction: {emoji}]"),
@@ -598,11 +642,8 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             let svc = init_service().await?;
             svc.fetch_conversations().await?;
             let convo_id = svc.resolve_convo(&convo).await?;
-            let orch = svc.orchestrator().await
-                .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-            let msg = orch.send_message(&convo_id, &message).await
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            println!("Sent (epoch={})", msg.epoch);
+            let msg = svc.send_message(&convo_id, &message).await?;
+            println!("Sent (epoch={}, seq={})", msg.epoch, msg.seq);
         }
 
         Commands::Members { convo } => {
@@ -613,7 +654,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             let convos = svc.conversations().await;
             let convo_data = convos
                 .iter()
-                .find(|c| c.conversation_id == convo_id)
+                .find(|c| c.group_id == convo_id || c.conversation_id == convo_id)
                 .ok_or_else(|| anyhow::anyhow!("Conversation not found after fetch"))?;
 
             if convo_data.members.is_empty() {
@@ -651,11 +692,9 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             } => {
                 let svc = init_service().await?;
                 let member_list = members.unwrap_or_default();
-                let delivery_service = configured_delivery_service()?;
-                svc.require_chat_declaration(&delivery_service).await?;
-                anyhow::ensure!(svc.orchestrator().await.is_some(), "MLS orchestrator unavailable");
-                let convo = svc.create_conversation(&name, &member_list, description.as_deref()).await
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                let convo = svc
+                    .create_conversation(&name, &member_list, description.as_deref())
+                    .await?;
                 println!("Created conversation: {}", convo.conversation_id);
             }
 
@@ -663,17 +702,8 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 let svc = init_service().await?;
                 svc.fetch_conversations().await?;
                 let convo_id = svc.resolve_convo(&convo).await?;
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                use catbird_mls::orchestrator::lifecycle::LeaveOutcome;
-                match orch.leave_conversation(&convo_id).await
-                    .map_err(|error| anyhow::anyhow!("Could not leave conversation: {error}"))?
-                {
-                    LeaveOutcome::Left => println!("Left conversation {convo_id}"),
-                    LeaveOutcome::Pending { leave_request_id } => println!(
-                        "Leave requested for {convo_id}. Waiting for another member's device to finish removing you (request={leave_request_id})."
-                    ),
-                }
+                svc.leave_conversation(&convo_id).await?;
+                println!("Left conversation {convo}");
             }
 
             ConvoCommands::Info { convo } => {
@@ -684,17 +714,17 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 let convos = svc.conversations().await;
                 let c = convos
                     .iter()
-                    .find(|c| c.conversation_id == convo_id)
+                    .find(|c| c.group_id == convo_id || c.conversation_id == convo_id)
                     .ok_or_else(|| anyhow::anyhow!("Conversation not found"))?;
 
-                let (creator, created) = creation_info_values(c);
                 println!("Name:         {}", c.name.as_deref().unwrap_or("<unnamed>"));
+                println!("Convo ID:     {}", c.conversation_id);
                 println!("Group ID:     {}", c.group_id);
-                println!("Creator:      {creator}");
+                println!("Creator:      {}", c.creator);
                 println!("Epoch:        {}", c.epoch);
                 println!("Cipher suite: {}", c.cipher_suite);
                 println!("Members:      {}", c.members.len());
-                println!("Created:      {created}");
+                println!("Created:      {}", c.created_at);
                 if let Some(ref desc) = c.description {
                     println!("Description:  {desc}");
                 }
@@ -706,132 +736,47 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
 
             ConvoCommands::Join { convo_id } => {
                 let svc = init_service().await?;
-                let convo_id = svc.resolve_convo(&convo_id).await?;
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                let epoch = orch.join_or_rejoin(&convo_id).await
-                    .map_err(|error| anyhow::anyhow!("Could not join conversation: {error}"))?;
-                println!("Joined conversation {convo_id} (epoch={epoch})");
-            }
-            ConvoCommands::Accept {
-                convo,
-                inviter_did,
-                inviter_device_id,
-                invitation_transition_id,
-                group_id,
-                confirmation_tag,
-                group_context_hash,
-            } => {
-                let svc = init_service().await?;
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                let res = if let (Some(inv_trans), Some(inv_did), Some(inv_dev), Some(gid), Some(tag), Some(gch)) = (
-                    invitation_transition_id,
-                    inviter_did,
-                    inviter_device_id,
-                    group_id,
-                    confirmation_tag,
-                    group_context_hash,
-                ) {
-                    let prior = serde_json::json!({
-                        "conversationId": convo,
-                        "groupId": gid,
-                        "epoch": 0,
-                        "generation": 0,
-                        "stateVersion": 0,
-                        "groupContextHash": gch,
-                        "confirmationTag": tag,
-                        "lifecycle": "active"
-                    });
-                    orch.accept_conversation_with_invitation(&convo, &inv_trans, &inv_did, &inv_dev, prior).await
-                        .map_err(|e| anyhow::anyhow!(e.to_string()))?
-                } else {
-                    orch.accept_conversation(&convo).await
-                        .map_err(|e| anyhow::anyhow!(e.to_string()))?
-                };
-                println!("Accepted conversation {convo}: {}", serde_json::to_string(&res)?);
+                let joined = svc.sync_and_join_welcome_unified(&convo_id).await?;
+                println!(
+                    "Joined conversation via Welcome: {} (epoch={})",
+                    joined.conversation_id, joined.epoch
+                );
             }
 
-            ConvoCommands::Fulfill {
-                convo,
-                recovery_request_id,
-                requester_did,
-                requester_device_id,
-                key_package_base64,
-                key_package_ref_base64,
-            } => {
+            ConvoCommands::Accept { convo, .. } => {
                 let svc = init_service().await?;
-                let convo_id = if convo.len() == 36 && convo.contains('-') {
-                    convo.clone()
-                } else {
-                    let _ = svc.fetch_conversations().await;
-                    svc.resolve_convo(&convo).await.unwrap_or_else(|_| convo.clone())
-                };
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                let res = orch.fulfill_leaf_recovery_with_target(
-                    &convo_id,
-                    recovery_request_id.as_deref(),
-                    requester_did.as_deref(),
-                    requester_device_id.as_deref(),
-                    key_package_base64.as_deref(),
-                    key_package_ref_base64.as_deref(),
-                ).await
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                println!("Fulfilled leaf recovery for {convo}: {}", serde_json::to_string(&res)?);
+                svc.accept_conversation_unified(&convo).await?;
+                println!("Accepted conversation {convo}");
             }
 
-            ConvoCommands::FulfillLeave { convo } => {
+            ConvoCommands::Decline { convo } => {
                 let svc = init_service().await?;
-                let convo_id = svc.resolve_convo(&convo).await?;
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                let fulfilled = orch.fulfill_pending_group_leave(&convo_id).await
-                    .map_err(|error| anyhow::anyhow!("Could not fulfill group leave: {error}"))?;
-                if fulfilled {
-                    println!("Finished pending group leave for {convo_id}");
-                } else {
-                    println!("No pending group leave was completed for {convo_id}");
-                }
+                svc.decline_conversation_unified(&convo).await?;
+                println!("Declined conversation {convo}");
             }
 
-            ConvoCommands::ReconcileAccess { convo_id } => {
-                use catbird_mls::orchestrator::storage::MLSStorageBackend;
-                catbird_mls::chat_v2::ids::ConversationId::parse(&convo_id)
-                    .map_err(|error| anyhow::anyhow!("Use the exact conversation UUID: {error}"))?;
+            ConvoCommands::Fulfill { convo: _ } => {
                 let svc = init_service().await?;
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                let reconciled = orch.reconcile_terminal_conversation(&convo_id).await
-                    .map_err(|error| anyhow::anyhow!("Could not verify conversation access: {error}"))?;
-                let state = orch.storage().get_conversation_state(&convo_id).await
-                    .map_err(|error| anyhow::anyhow!("Could not read persisted access state: {error}"))?;
-                println!("{}", serde_json::json!({
-                    "conversationId": convo_id, "terminalProofApplied": reconciled,
-                    "persistedState": state,
-                }));
+                let fulfilled = svc.fulfill_pending_leaves_unified().await?;
+                println!("Fulfilled {fulfilled} pending leave request(s)");
             }
 
             ConvoCommands::JoinWelcome { convo } => {
                 let svc = init_service().await?;
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                // Welcome-first join (pending-welcome inventory → process →
-                // acknowledgeWelcome), the same path iOS takes; entries never
-                // carry a Welcome for a device that is not yet a leaf.
-                let convo_id = svc.resolve_convo(&convo).await?;
-                let epoch = orch.join_or_rejoin(&convo_id).await
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                println!("Joined conversation via Welcome: {convo} (epoch={epoch})");
+                let joined = svc.sync_and_join_welcome_unified(&convo).await?;
+                println!(
+                    "Joined conversation via Welcome: {} (epoch={})",
+                    joined.conversation_id, joined.epoch
+                );
             }
+
             ConvoCommands::RequestRecovery { convo } => {
                 let svc = init_service().await?;
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                let convo_id = svc.resolve_convo(&convo).await?;
-                let epoch = orch.join_or_rejoin(&convo_id).await
-                    .map_err(|error| anyhow::anyhow!("Recovery has not completed for {convo_id}: {error}"))?;
-                println!("Rejoined {convo_id} (epoch={epoch})");
+                let joined = svc.sync_and_join_welcome_unified(&convo).await?;
+                println!(
+                    "Synced conversation {} (epoch={})",
+                    joined.conversation_id, joined.epoch
+                );
             }
 
             ConvoCommands::Update {
@@ -842,10 +787,8 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 let svc = init_service().await?;
                 svc.fetch_conversations().await?;
                 let convo_id = svc.resolve_convo(&convo).await?;
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                orch.update_group_metadata_encrypted(&convo_id, name.as_deref(), description.as_deref(), None, None, None).await
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                svc.update_conversation(&convo_id, name.as_deref(), description.as_deref())
+                    .await?;
                 println!("Updated conversation {convo}");
             }
 
@@ -853,21 +796,15 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 let svc = init_service().await?;
                 svc.fetch_conversations().await?;
                 let convo_id = svc.resolve_convo(&convo).await?;
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                orch.add_members(&convo_id, &[did.clone()]).await
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                println!("Invited {did} to {convo} (pending acceptance)");
+                svc.add_member(&convo_id, &did).await?;
+                println!("Invited {did} to {convo}");
             }
 
             ConvoCommands::RemoveMember { convo, did } => {
                 let svc = init_service().await?;
                 svc.fetch_conversations().await?;
                 let convo_id = svc.resolve_convo(&convo).await?;
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                orch.remove_accounts(&convo_id, &[did.clone()]).await
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                svc.remove_member(&convo_id, &did).await?;
                 println!("Removed {did} from {convo}");
             }
 
@@ -909,26 +846,54 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     }
                 }
             }
-            DeviceCommands::Register { name: _ } => {
+            DeviceCommands::Register { name } => {
+                let config = Config::load()?;
+                let did = config
+                    .default_account
+                    .as_deref()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("No account configured. Run `catmos login` first.")
+                    })?
+                    .to_string();
+                let (client, grants) = open_unified_with_grant(&config, &did).await?;
+                if name.is_some() {
+                    client.set_local_device_name(name.as_deref())?;
+                }
+                let (receipt, _status) = client.enable_and_enroll(&grants)?;
+                let pending = client.is_device_pending_approval()?;
+                println!(
+                    "Registered device: id={} (pending_approval={pending})",
+                    receipt.device_id
+                );
+            }
+            DeviceCommands::Approve { device_id } => {
                 let svc = init_service().await?;
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                let device_id = orch.ensure_device_registered().await
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                println!("Registered device: id={device_id}");
-                // A registered device is invisible to other users until the
-                // account's repo declares which DS serves it.
-                let ds_did = configured_delivery_service()?;
-                svc.ensure_chat_declaration(&ds_did).await?;
-                println!("Secure chat ready: deliveryService={ds_did}");
+                svc.approve_device_unified(&device_id).await?;
+                println!("Approved device {device_id}");
             }
             DeviceCommands::Remove { device_id } => {
                 let svc = init_service().await?;
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                orch.remove_device(&device_id).await
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                println!("Removed device {device_id}");
+                let report = svc.revoke_device_unified(&device_id).await?;
+                println!(
+                    "Revoked device {} (mailbox_epoch={:?}, groups_updated={})",
+                    report.target_device_id, report.new_epoch_seq, report.groups_updated
+                );
+                if let Some(ref rekeyed) = report.rekeyed_recovery_code {
+                    println!("Re-keyed 40-char recovery code:\n{rekeyed}");
+                }
+            }
+            DeviceCommands::Retire => {
+                let config = Config::load()?;
+                let did = config
+                    .default_account
+                    .as_deref()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("No account configured. Run `catmos login` first.")
+                    })?
+                    .to_string();
+                let client = open_unified_for_did(&config, &did).await?;
+                client.retire_current_device()?;
+                println!("Retired current device ({})", client.device_id());
             }
         },
 
@@ -936,15 +901,15 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             KeyPackageCommands::Status => {
                 let svc = init_service().await?;
                 let status = svc.get_key_package_status().await?;
-                println!("Key packages: {}/{} (replenish={})", status.available, status.target, status.needs_replenish);
+                println!(
+                    "Key packages: {}/{} (replenish={})",
+                    status.available, status.target, status.needs_replenish
+                );
             }
             KeyPackageCommands::Replenish => {
                 let svc = init_service().await?;
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                orch.replenish_if_needed().await
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                println!("Key packages replenished");
+                let uploaded = svc.replenish_key_packages().await?;
+                println!("Key packages replenished ({uploaded} uploaded)");
             }
         },
 
@@ -1005,13 +970,29 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
         // ── Reset group ──────────────────────────────────────────────────
         Commands::ResetGroup { convo, reason } => {
             let svc = init_service().await?;
-            let orch = svc.orchestrator().await
-                .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-            let outcome = orch
-                .reset_conversation(&convo, reason.as_deref().unwrap_or("manualRecovery"))
-                .await
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            println!("Reset {convo}: {outcome:?}");
+            svc.fetch_conversations().await?;
+            let convo_id = svc.resolve_convo(&convo).await?;
+
+            // Generate a new random group ID
+            let new_group_id = hex::encode(rand::random::<[u8; 16]>());
+
+            let req = serde_json::json!({
+                "convoId": convo_id,
+                "newGroupId": new_group_id,
+                "cipherSuite": MLS_CIPHER_SUITE,
+                "reason": reason,
+            });
+
+            let resp: serde_json::Value = svc
+                .xrpc_procedure("blue.catbird.chat.requestReset", &req)
+                .await?;
+
+            println!(
+                "Group reset: {} -> {} (generation {})",
+                &convo_id[..12.min(convo_id.len())],
+                &new_group_id[..12.min(new_group_id.len())],
+                resp["resetGeneration"]
+            );
         }
 
         // ── Debug ────────────────────────────────────────────────────────
@@ -1019,8 +1000,8 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             DebugCommands::Epoch { convo } => {
                 let svc = init_service().await?;
                 svc.fetch_conversations().await?;
-                let group_id = svc.resolve_mls_group_id(&convo).await?;
-                match svc.get_epoch(&group_id) {
+                let convo_id = svc.resolve_convo(&convo).await?;
+                match svc.get_epoch(&convo_id).await {
                     Ok(epoch) => println!("Local MLS epoch: {epoch}"),
                     Err(e) => println!("Failed to read local epoch: {e}"),
                 }
@@ -1035,20 +1016,9 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             DebugCommands::TreeHash { convo } => {
                 let svc = init_service().await?;
                 svc.fetch_conversations().await?;
-                let group_id = svc.resolve_mls_group_id(&convo).await?;
-                match svc.get_tree_hash(&group_id) {
-                    Ok(hash) => println!("Tree hash: {}", hex::encode(&hash)),
-                    Err(e) => println!("Failed to read tree hash: {e}"),
-                }
-            }
-            DebugCommands::WipeGroup { convo } => {
-                let svc = init_service().await?;
-                let convo_id = convo;
-                let orch = svc.orchestrator().await
-                    .ok_or_else(|| anyhow::anyhow!("MLS orchestrator unavailable"))?;
-                let res = orch.debug_wipe_local_group_for_recovery(&convo_id).await
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                println!("Wiped local group for {convo_id}: {res:?}");
+                let convo_id = svc.resolve_convo(&convo).await?;
+                let hash = svc.get_tree_hash(&convo_id).await?;
+                println!("Tree hash: {}", hex::encode(&hash));
             }
         },
 
@@ -1152,6 +1122,122 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             }
         },
 
+        Commands::Labyrinth(subcmd) => {
+            let config = Config::load()?;
+            let did = config
+                .default_account
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("No account configured. Run `catmos login` first."))?
+                .to_string();
+            let data_dir = Config::native_storage_root()?;
+
+            match subcmd {
+                LabyrinthCommands::Enable => {
+                    let (client, grants) = open_unified_with_grant(&config, &did).await?;
+                    let (receipt, _) = client.enable_and_enroll(&grants)?;
+                    match client.prepare_approved_archive()? {
+                        Some(status) => println!(
+                            "Labyrinth backup is ready for {} (device={}, mailbox={}, epoch={})",
+                            receipt.account_did, receipt.device_id, status.mailbox_space_uri, status.epoch_seq
+                        ),
+                        None => println!("Device enrolled. Unlock the existing backup with `catmos labyrinth recovery-restore`."),
+                    }
+                }
+                LabyrinthCommands::Status => {
+                    if !catmos_core::CliUnifiedMlsClient::is_opted_in(&data_dir, &did) {
+                        println!("Labyrinth status: disabled (Chat/Spaces off by default; run `catmos labyrinth enable`).");
+                    } else {
+                        let client = open_unified_for_did(&config, &did).await?;
+                        let mut status = serde_json::to_value(client.status()?)?;
+                        status["device_pending_approval"] =
+                            client.is_device_pending_approval()?.into();
+                        println!("{}", serde_json::to_string_pretty(&status)?);
+                    }
+                }
+                LabyrinthCommands::RecoverySetup => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    let code = client.setup_recovery_code()?;
+                    println!("40-character GF(32) Labyrinth recovery code:\n{code}");
+                }
+                LabyrinthCommands::RecoveryRestore => {
+                    let code = rpassword::prompt_password("Labyrinth recovery code: ")?;
+                    let client = open_unified_for_did(&config, &did).await?;
+                    let status = client.restore_recovery_code(&code)?;
+                    println!("Restored Labyrinth mailbox to epoch {}", status.epoch_seq);
+                    if client.is_device_pending_approval()? {
+                        println!("Device {} is still pending chat approval. Rerun `catmos labyrinth enable` to check enrollment.", client.device_id());
+                    }
+                }
+                LabyrinthCommands::OtcInitiate => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    let offer = client.initiate_otc()?;
+                    println!("6-digit hybrid PQ OTC code: {}", offer.formatted_code);
+                }
+                LabyrinthCommands::OtcComplete { code } => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    let done = client.complete_otc(&code)?;
+                    println!(
+                        "Completed hybrid PQ CPace + ML-KEM-768 pairing (ek={}B, ct={}B, epoch={})",
+                        done.initiator_mlkem768_ek_len,
+                        done.responder_mlkem768_ct_len,
+                        done.new_epoch_seq
+                    );
+                }
+                LabyrinthCommands::OtcStart { code } => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    let session = client.start_otc(&code)?;
+                    println!(
+                        "Started live 2-device OTC session: session_id={} expires_at_ms={}",
+                        session.session_id_hex, session.expires_at_ms
+                    );
+                }
+                LabyrinthCommands::OtcRespond { session_id, code } => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    client.respond_otc(&session_id, code.as_deref())?;
+                    println!("Responded to live 2-device OTC session {session_id}");
+                }
+                LabyrinthCommands::Reindex { convo } => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    let indexed = client.verify_and_reindex_history(&convo)?;
+                    println!("Verified and reindexed {indexed} history message(s) for {convo}");
+                }
+                LabyrinthCommands::ReadState { convo, advance_to } => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    match (convo, advance_to) {
+                        (Some(cid), Some(seq)) => {
+                            let rec = client.advance_read_state(&cid, seq)?;
+                            println!("{}", serde_json::to_string_pretty(&rec)?);
+                        }
+                        (Some(cid), None) => {
+                            let rec = client.get_read_state(&cid)?;
+                            println!("{}", serde_json::to_string_pretty(&rec)?);
+                        }
+                        (None, Some(_)) => {
+                            anyhow::bail!("`--advance-to` requires a conversation ID");
+                        }
+                        (None, None) => {
+                            let list = client.list_read_states()?;
+                            println!("{}", serde_json::to_string_pretty(&list)?);
+                        }
+                    }
+                }
+                LabyrinthCommands::RevokeDevice { device_id } => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    let report = client.revoke_device_unified(&device_id)?;
+                    println!(
+                        "Revoked {device_id} (groups_updated={})",
+                        report.groups_updated
+                    );
+                    if let Some(epoch) = report.new_epoch_seq {
+                        println!("Rotated the Labyrinth mailbox to epoch {epoch}.");
+                    }
+                    if let Some(ref rekeyed) = report.rekeyed_recovery_code {
+                        println!("Re-keyed 40-char recovery code:\n{rekeyed}");
+                    }
+                }
+            }
+        }
+
         Commands::Chat => {
             unreachable!("handled in main");
         }
@@ -1160,50 +1246,13 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn canonical_message_content(
-    message: &catbird_mls::orchestrator::types::Message,
-    own_did: &str,
-    own_device_id: &str,
-    has_durable_terminal_state: bool,
-) -> MessageContent {
-    use catbird_mls::orchestrator::types::MLSMessageType;
-    if let Some(payload) = message.payload() {
-        if payload.version == 1 && payload.message_type == MLSMessageType::System {
-            let label = match payload.text.as_deref() {
-                Some("history_boundary.new_member") => Some("You joined this conversation. Earlier messages are not available on this device."),
-                Some("history_boundary.device_rejoined") => Some("This device rejoined the conversation. Earlier messages may not be available."),
-                Some("conversation.closed") => Some("Conversation status changed."),
-                Some("membership.left") => Some(if catmos_core::types::is_local_membership_left_marker(message, own_did, own_device_id, has_durable_terminal_state) {
-                    "You left this conversation."
-                } else {
-                    "Membership update"
-                }),
-                _ => None,
-            };
-            if let Some(label) = label {
-                return MessageContent::System(label.to_owned());
-            }
-        }
-    }
-    // Literal marker keys and JSON in ordinary text are still user messages.
-    MessageContent::Text(message.text.clone())
-}
-
-fn creation_info_values(conversation: &catmos_core::types::Conversation) -> (String, String) {
-    (
-        conversation.creator.as_deref().filter(|value| !value.trim().is_empty()).unwrap_or("<unknown>").to_owned(),
-        conversation.created_at.map(|value| value.to_string()).unwrap_or_else(|| "<unknown>".to_owned()),
-    )
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let environment_profile = std::env::var("CATMOS_PROFILE").ok();
-    Config::initialize_profile(cli.profile.as_deref().or(environment_profile.as_deref()))?;
+    let env_profile = std::env::var("CATMOS_PROFILE").ok();
+    Config::initialize_profile(cli.profile.as_deref().or(env_profile.as_deref()))?;
+    Config::prepare_native_profile()?;
     let is_tui = matches!(cli.command, None | Some(Commands::Chat));
-    anyhow::ensure!(!is_tui || !cli.no_startup_sync, "--no-startup-sync requires a CLI command");
-    SKIP_STARTUP_SYNC.store(cli.no_startup_sync, Ordering::Relaxed);
 
     // Default filter: suppress noisy openmls internals
     let default_filter = "warn,catmos=info,catmos_core=info,catmos_core::chat=debug,catmos_tui=info,openmls=off,openmls_rust_crypto=off,openmls_memory_storage=off";
@@ -1240,96 +1289,4 @@ async fn main() -> anyhow::Result<()> {
         }
     })
     .await
-}
-
-#[cfg(test)]
-mod cli_tests {
-    use super::*;
-
-    #[test]
-    fn history_boundary_labels_require_a_supported_structured_system_payload() {
-        use catbird_mls::orchestrator::types::{MLSMessagePayload, Message};
-        let own_device = "11111111-1111-4111-8111-111111111111";
-        let render = |message: &Message| canonical_message_content(message, "did:plc:test", own_device, true);
-        let make = |text: &str, payload: Option<String>| -> Message {
-            serde_json::from_value(serde_json::json!({
-                "id": format!("membership-left:22222222-2222-4222-8222-222222222222:{own_device}"),
-                "conversation_id": "conversation", "sender_did": "did:plc:test",
-                "text": text, "timestamp": "2026-09-05T02:34:00Z", "epoch": 1,
-                "sequence_number": 0, "is_own": true, "payload_json": payload,
-            })).unwrap()
-        };
-        for (key, expected) in [
-            ("history_boundary.new_member", "You joined this conversation. Earlier messages are not available on this device."),
-            ("history_boundary.device_rejoined", "This device rejoined the conversation. Earlier messages may not be available."),
-            ("membership.left", "You left this conversation."),
-            ("conversation.closed", "Conversation status changed."),
-        ] {
-            let payload = serde_json::to_string(&MLSMessagePayload::system(key)).unwrap();
-            assert!(matches!(render(&make(key, Some(payload))), MessageContent::System(label) if label == expected));
-            assert!(matches!(render(&make(key, None)), MessageContent::Text(text) if text == key));
-            let text_payload = serde_json::to_string(&MLSMessagePayload::text(key)).unwrap();
-            assert!(matches!(render(&make(key, Some(text_payload))), MessageContent::Text(text) if text == key));
-            let mut future = MLSMessagePayload::system(key);
-            future.version = 2;
-            assert!(matches!(render(&make(key, Some(serde_json::to_string(&future).unwrap()))), MessageContent::Text(text) if text == key));
-        }
-        let membership = make("You left this conversation.", Some(serde_json::to_string(&MLSMessagePayload::system("membership.left")).unwrap()));
-        for (wrong_id, wrong_sender, own_flag, terminal) in [
-            ("peer-chosen-id", "did:plc:test", true, true),
-            ("membership-left:22222222-2222-1222-8222-222222222222:11111111-1111-4111-8111-111111111111", "did:plc:test", true, true),
-            ("membership-left:22222222-2222-4222-8222-222222222222:33333333-3333-4333-8333-333333333333", "did:plc:test", true, true),
-            (membership.id.as_str(), "did:plc:peer", true, true),
-            (membership.id.as_str(), "did:plc:test", false, true),
-            (membership.id.as_str(), "did:plc:test", true, false),
-        ] {
-            let mut unverified = membership.clone();
-            unverified.id = wrong_id.into();
-            unverified.sender_did = wrong_sender.into();
-            unverified.is_own = own_flag;
-            assert!(matches!(canonical_message_content(&unverified, "did:plc:test", own_device, terminal), MessageContent::System(label) if label == "Membership update"));
-        }
-        let literal_json = r#"{"version":1,"messageType":"system","text":"history_boundary.new_member"}"#;
-        assert!(matches!(render(&make(literal_json, None)), MessageContent::Text(text) if text == literal_json));
-        let closed = make("Conversation closed.", Some(serde_json::to_string(&MLSMessagePayload::system("conversation.closed")).unwrap()));
-        assert!(matches!(canonical_message_content(&closed, "did:plc:other", own_device, false), MessageContent::System(label) if label == "Conversation status changed."));
-    }
-
-    #[test]
-    fn creation_info_renders_unknown_without_inventing_a_member_or_timestamp() {
-        let mut value = serde_json::json!({
-            "conversation_id": "conversation", "group_id": "group", "epoch": 0,
-            "cipher_suite": "suite", "members": [], "unread_count": 0,
-        });
-        let unknown = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(creation_info_values(&unknown), ("<unknown>".into(), "<unknown>".into()));
-        value["creator"] = serde_json::json!("did:plc:creator");
-        value["created_at"] = serde_json::json!("2026-09-05T02:34:00Z");
-        let explicit = serde_json::from_value(value).unwrap();
-        assert_eq!(creation_info_values(&explicit), (
-            "did:plc:creator".into(), "2026-09-05 02:34:00 UTC".into(),
-        ));
-    }
-
-    #[test]
-    fn scoped_profile_flags_work_after_subcommands() {
-        let cli = Cli::try_parse_from(["catmos", "convo", "fulfill-leave", "conversation", "--profile", "device-b", "--no-startup-sync"]).unwrap();
-        assert_eq!(cli.profile.as_deref(), Some("device-b"));
-        assert!(cli.no_startup_sync);
-        assert!(matches!(cli.command, Some(Commands::Convo(ConvoCommands::FulfillLeave { .. }))));
-    }
-
-    #[test]
-    fn explicit_recovery_alias_targets_the_same_command() {
-        let cli = Cli::try_parse_from(["catmos", "convo", "fulfill-recovery", "conversation"]).unwrap();
-        assert!(matches!(cli.command, Some(Commands::Convo(ConvoCommands::Fulfill { .. }))));
-    }
-
-    #[test]
-    fn scoped_terminal_reconciliation_keeps_exact_conversation_id() {
-        let id = "11111111-1111-4111-8111-111111111111";
-        let cli = Cli::try_parse_from(["catmos", "--profile", "device-a2", "--no-startup-sync", "convo", "reconcile-access", id]).unwrap();
-        assert!(cli.no_startup_sync);
-        assert!(matches!(cli.command, Some(Commands::Convo(ConvoCommands::ReconcileAccess { convo_id })) if convo_id == id));
-    }
 }

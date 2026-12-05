@@ -4,13 +4,22 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
+[features]
+# Hermetic per-account SQLCipher fixtures for CLI and TUI integration tests.
+fixture-storage = []
+# Keep packaged binaries independent of a runner-specific OpenSSL installation.
+vendored-openssl = ["libsqlite3-sys/bundled-sqlcipher-vendored-openssl"]
+
 [dependencies]
 catbird-mls = { workspace = true }
-petrel = { workspace = true }
+petrel = { workspace = true, features = ["file-store"] }
+http = "1"
 petrel-api = { workspace = true }
 petrel-core = { workspace = true }
 petrel-catbird = { workspace = true }
-url = "2"
+labyrinth-protocol = { workspace = true }
+p256 = { workspace = true }
+url = "2.5.8"
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -18,28 +27,46 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 bytes = { workspace = true }
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
 libsqlite3-sys = { version = "0.39", features = ["bundled-sqlcipher"], default-features = false }
-keyring = { version = "3", features = ["apple-native", "linux-native"] }
-toml = "0.8"
-dirs = "6"
-base64 = "0.22"
-uuid = { version = "1", features = ["v4"] }
-chrono = "0.4"
-hex = "0.4"
-serde_ipld_dagcbor = "0.6"
+keyring = { package = "keyring-core", version = "1.0.1" }
+toml = "0.9.8"
+dirs = "7.0.0"
+base64 = "0.23.1"
+uuid = { version = "1.29.0", features = ["v4"] }
+chrono = "0.4.45"
+hex = "0.4.3"
 ulid = { workspace = true }
-sha2 = "0.10"
-reqwest = { version = "0.12", features = ["json"] }
+sha2 = "0.11.1"
+reqwest = { version = "0.13.5", features = ["query", "json"] }
 rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
-axum = "0.8"
-open = "5"
-async-trait = "0.1"
-rand = "0.8"
-tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
-futures-util = "0.3"
-hostname = "0.4"
+axum = "0.8.9"
+open = "5.4.5"
+async-trait = "0.1.92"
+rand = "0.10.3"
+tokio-tungstenite = { version = "0.30.0", features = ["native-tls"] }
+futures-util = "0.3.34"
+hostname = "0.4.2"
 
 [dev-dependencies]
-ed25519-dalek = "2"
-tempfile = "3"
+petrel-server = { path = "../../Petrel/rust/petrel-server", features = ["axum", "native", "test-support"] }
+petrel-e2e = { path = "../../Petrel/rust/petrel-e2e" }
+serde_ipld_dagcbor = "0.7.0"
+catmos-core = { path = ".", features = ["fixture-storage"] }
+tempfile = "3.27.0"
+blake3 = "1.8.7"
+atproto-spaces = { workspace = true }
+openmls = { version = "=0.10.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83" }
+openmls_libcrux_crypto = { version = "=0.5.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83" }
+tls_codec = "0.5.0"
+# Unit tests open catbird-mls's explicit offline archive harness (`open_offline_archive_for_test`).
+catbird-mls = { workspace = true, features = ["test-utils"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+linux-keyutils-keyring-store = "1.0.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1.1.0"

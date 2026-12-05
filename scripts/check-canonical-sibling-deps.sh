@@ -22,7 +22,7 @@ if grep -Fq '.codex-workspaces' "$manifest"; then
   exit 1
 fi
 
-required_mls_canonical='catbird-mls = { path = "../catbird-mls", package = "catbird_mls", features = ["legacy-orchestrator"] }'
+required_mls_canonical='catbird-mls = { path = "../catbird-mls", package = "catbird_mls" }'
 for expected in \
   "$required_mls_canonical" \
   'petrel = { path = "../Petrel/rust/petrel" }' \

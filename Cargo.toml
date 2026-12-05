@@ -5,17 +5,20 @@ resolver = "2"
 [workspace.dependencies]
 catmos-core = { path = "catmos-core" }
 catmos-tui = { path = "catmos-tui" }
-catbird-mls = { path = "../catbird-mls", package = "catbird_mls", features = ["legacy-orchestrator"] }
+catbird-mls = { path = "../catbird-mls", package = "catbird_mls" }
 petrel = { path = "../Petrel/rust/petrel" }
 petrel-api = { path = "../Petrel/rust/petrel-api", features = ["com_atproto"] }
 petrel-core = { path = "../Petrel/rust/petrel-core" }
 petrel-catbird = { path = "../PetrelCatbird/rust/petrel-catbird" }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-thiserror = "1"
-anyhow = "1"
-bytes = { version = "1", features = ["serde"] }
-ulid = "1"
+atproto-spaces = { path = "../catbird-atproto/atproto-spaces", default-features = false }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+thiserror = "2.0.21"
+anyhow = "1.0.104"
+bytes = { version = "1.12.1", features = ["serde"] }
+ulid = "3.0.0"
+labyrinth-protocol = { path = "../labyrinth/labyrinth-protocol" }
+p256 = { version = "0.13", features = ["ecdsa", "jwk"] }

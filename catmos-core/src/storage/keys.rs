@@ -2,9 +2,8 @@
 //!
 //! The content-root key is a 32-byte secret used by
 //! `catbird_mls::field_encryption` to derive per-conversation AES-GCM content
-//! keys and HMAC chain keys. It is held in process memory inside the
-//! `Database` (and the orchestrator's `MLSContext`) and must be available on
-//! every cold start, so we persist it as a binary file under
+//! keys and HMAC chain keys. It is held in process memory inside `Database`
+//! and must be available on every cold start, so we persist it as a binary file under
 //! `{config_dir}/mls-content-root/{sha256(did)}.key`.
 //!
 //! The file is protected by OS-level filesystem permissions (`0o600` on
@@ -19,7 +18,7 @@
 //! the call site supplies the directory explicitly.
 
 use anyhow::{anyhow, Context, Result};
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
@@ -55,7 +54,7 @@ pub fn load_or_create_content_root_key(config_dir: &Path, user_did: &str) -> Res
     }
 
     let mut buf = vec![0u8; KEY_LEN];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     fs::write(&path, &buf).context("write new content root key")?;
 
     #[cfg(unix)]

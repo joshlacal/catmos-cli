@@ -35,11 +35,11 @@ fn fixture_convo(convo_id: &str) -> Conversation {
         group_id: format!("group-{convo_id}"),
         name: None,
         description: None,
-        creator: Some("did:plc:tester".to_string()),
+        creator: "did:plc:tester".to_string(),
         epoch: 0,
         cipher_suite: "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519".to_string(),
         members: vec![],
-        created_at: Some(Utc::now()),
+        created_at: Utc::now(),
         last_message_at: None,
         unread_count: 0,
         alias: None,
@@ -227,4 +227,55 @@ async fn entry_hmac_chains_across_writes() {
         h1, h2,
         "chained HMAC tags for distinct messages must differ"
     );
+}
+
+#[tokio::test]
+async fn legacy_display_projection_upgrade_preserves_session_and_conversations() {
+    let path = tmp_db_path();
+    let key = "display-upgrade-test-key";
+    let db = Database::open(&path, key).await.unwrap();
+    let convo = "display-upgrade";
+    seed_convo(&db, convo).await;
+    db.store_session_value("handle", "existing-account")
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM migration_status WHERE name = 'MLSNativeTimelineOnlyV2'")
+        .execute(db.pool_for_test())
+        .await
+        .unwrap();
+    db.store_message(&fixture_message(convo, "legacy-clear", 1, "legacy fixture"))
+        .await
+        .unwrap();
+    db.set_content_root_key(vec![0x72; 32]);
+    db.store_message(&fixture_message(
+        convo,
+        "legacy-encrypted",
+        2,
+        "encrypted fixture",
+    ))
+    .await
+    .unwrap();
+    assert_eq!(db.get_messages(convo, 10, None).await.unwrap().len(), 2);
+    db.pool_for_test().close().await;
+    for _ in 0..2 {
+        let reopened = Database::open(&path, key).await.unwrap();
+        assert!(reopened
+            .get_messages(convo, 10, None)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            reopened.list_conversations().await.unwrap()[0].conversation_id,
+            convo
+        );
+        assert_eq!(
+            reopened
+                .get_session_value("handle")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("existing-account")
+        );
+        reopened.pool_for_test().close().await;
+    }
 }

@@ -1,34 +1,19 @@
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::Row;
-use std::{cell::RefCell, future::Future, path::Path};
 use std::str::FromStr;
+#[cfg(any(test, feature = "fixture-storage"))]
 use std::sync::RwLock;
+use std::{cell::RefCell, future::Future, path::Path};
 
 use crate::error::{CatmosError, Result};
 use crate::recovery::{
     PersistedRecoveryFlags, QuarantinePayload, QuarantineReason, ResetPendingPayload,
 };
-use crate::types::{Conversation, Member, Message, MessageContent};
+use crate::types::{Conversation, Member};
 
-/// Version tag stamped into `payload_key_version` on every encrypted row.
-/// Field-level encryption layer v1: AES-256-GCM payload + HMAC-SHA256 entry
-/// chain, both keyed off the per-DID content root key (see
-/// `crate::storage::keys`).
-const PAYLOAD_KEY_VERSION_V1: i64 = 1;
-
-/// JSON-shaped canonical plaintext that gets sealed by the field-level
-/// encryption layer before persistence. Storing the rich payload (rather
-/// than only the bare `content_json` column) means encrypted rows retain
-/// enough fidelity to rebuild the in-memory `MessageContent` enum after a
-/// round-trip, while the `content_type`/`content_json NOT NULL` schema
-/// constraints are satisfied by writing placeholder values to those legacy
-/// columns when the encrypted payload is the source of truth.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct CanonicalMessageBody {
-    content_type: String,
-    content_json: String,
-}
+#[cfg(any(test, feature = "fixture-storage"))]
+mod legacy_message_fixture;
 
 /// Map a persisted quarantine reason tag back into the enum. Unknown tags
 /// fall back to `RepeatedFramingFailures` — the most generic reason — so a
@@ -45,14 +30,7 @@ fn quarantine_reason_from_tag(tag: &str) -> QuarantineReason {
 /// SQLCipher-encrypted database for per-account storage.
 pub struct Database {
     pool: SqlitePool,
-    /// Per-DID content-root key for the field-level encryption layer
-    /// (`catbird_mls::field_encryption`). Installed via
-    /// [`Database::set_content_root_key`] from the session bootstrap path
-    /// after `load_or_create_content_root_key` returns. When `None` — or
-    /// before login completes — `store_message` falls back to the legacy
-    /// plaintext columns so the orchestrator can keep functioning during
-    /// the bootstrap window (initial sync may run before login installs
-    /// the key).
+    #[cfg(any(test, feature = "fixture-storage"))]
     content_root_key: RwLock<Option<Vec<u8>>>,
 }
 
@@ -87,7 +65,7 @@ impl Database {
         let options = SqliteConnectOptions::from_str(&url)
             .map_err(|e| CatmosError::Storage(format!("Invalid DB path: {e}")))?
             .create_if_missing(true)
-            .pragma("key", format!("'{encryption_key}'"))
+            .pragma("key", format!("'{}'", encryption_key.replace('\'', "''")))
             .pragma("cipher_page_size", "4096".to_string())
             .pragma("journal_mode", "WAL".to_string());
 
@@ -110,6 +88,7 @@ impl Database {
 
         let db = Self {
             pool,
+            #[cfg(any(test, feature = "fixture-storage"))]
             content_root_key: RwLock::new(None),
         };
         if let Err(error) = db.migrate().await {
@@ -135,53 +114,11 @@ impl Database {
 
         let db = Self {
             pool,
+            #[cfg(any(test, feature = "fixture-storage"))]
             content_root_key: RwLock::new(None),
         };
         db.migrate().await?;
         Ok(db)
-    }
-
-    /// Install the per-DID content-root key for the field-level encryption
-    /// layer. Called once from the session bootstrap path
-    /// (`catmos/src/main.rs::init_service` and
-    /// `catmos-tui/src/lib.rs::run`) after the key file is materialized via
-    /// `crate::storage::keys::load_or_create_content_root_key`. Idempotent;
-    /// later calls replace the binding. Sync (RwLock write, no await needed).
-    pub fn set_content_root_key(&self, key: Vec<u8>) {
-        if let Ok(mut guard) = self.content_root_key.write() {
-            *guard = Some(key);
-        }
-    }
-
-    /// Drop the in-memory content-root key. Called from logout. Existing
-    /// encrypted rows remain readable on the next session bootstrap (the
-    /// key file on disk is what makes that possible).
-    #[allow(dead_code)]
-    pub fn clear_content_root_key(&self) {
-        if let Ok(mut guard) = self.content_root_key.write() {
-            *guard = None;
-        }
-    }
-
-    /// Snapshot the current content-root key, if installed. Returns `None`
-    /// when the bootstrap path has not yet called
-    /// [`set_content_root_key`] (e.g. the initial sync racing against
-    /// login completion).
-    fn content_root_key_snapshot(&self) -> Option<Vec<u8>> {
-        self.content_root_key
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().cloned())
-    }
-
-    /// Test-only accessor for the underlying `SqlitePool`. Integration
-    /// tests in `tests/` need to issue raw `PRAGMA` / `SELECT` queries to
-    /// inspect the schema and the encrypted/legacy column populations.
-    /// Not part of the public API — `#[doc(hidden)]` keeps it out of
-    /// rustdoc but still reachable from the integration test crate.
-    #[doc(hidden)]
-    pub fn pool_for_test(&self) -> &SqlitePool {
-        &self.pool
     }
 
     async fn migrate(&self) -> Result<()> {
@@ -236,20 +173,6 @@ impl Database {
                 "CREATE INDEX IF NOT EXISTS idx_messages_convo_seq ON messages(convo_id, seq)",
             ),
             (
-                "conversation_group_aliases",
-                "CREATE TABLE IF NOT EXISTS conversation_group_aliases (
-                conversation_id TEXT NOT NULL,
-                group_id       TEXT NOT NULL,
-                first_seen_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-                PRIMARY KEY (conversation_id, group_id)
-            )",
-            ),
-            (
-                "idx_conversation_group_aliases_group",
-                "CREATE INDEX IF NOT EXISTS idx_conversation_group_aliases_group
-                 ON conversation_group_aliases(group_id)",
-            ),
-            (
                 "session",
                 "CREATE TABLE IF NOT EXISTS session (
                 key   TEXT PRIMARY KEY,
@@ -259,7 +182,7 @@ impl Database {
         ];
 
         for (name, sql) in &statements {
-            sqlx::query(sqlx::AssertSqlSafe(*sql))
+            sqlx::query(*sql)
                 .execute(&self.pool)
                 .await
                 .map_err(|e| CatmosError::Storage(format!("Migration '{name}' failed: {e}")))?;
@@ -312,6 +235,8 @@ impl Database {
                 continue;
             }
             let stmt = format!("ALTER TABLE conversations ADD COLUMN {col} {decl}");
+            // Both identifiers and declarations come only from the fixed
+            // migration array above; no request/user values enter this SQL.
             sqlx::query(sqlx::AssertSqlSafe(stmt))
                 .execute(&self.pool)
                 .await
@@ -355,9 +280,14 @@ impl Database {
                 continue;
             }
             let stmt = format!("ALTER TABLE messages ADD COLUMN {col} {decl}");
-            sqlx::query(sqlx::AssertSqlSafe(stmt)).execute(&self.pool).await.map_err(|e| {
-                CatmosError::Storage(format!("Add messages column '{col}' failed: {e}"))
-            })?;
+            // Both identifiers and declarations come only from the fixed
+            // migration array above; no request/user values enter this SQL.
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&self.pool)
+                .await
+                .map_err(|e| {
+                    CatmosError::Storage(format!("Add messages column '{col}' failed: {e}"))
+                })?;
         }
 
         // ── MLSMessageFieldMigrationV1: drop pre-cutover plaintext rows ──
@@ -380,29 +310,25 @@ impl Database {
         .await
         .map_err(|e| CatmosError::Storage(format!("Create migration_status failed: {e}")))?;
 
-        let applied: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM migration_status WHERE name = 'MLSMessageFieldMigrationV1'",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| CatmosError::Storage(format!("Probe migration_status failed: {e}")))?;
-        if applied == 0 {
-            sqlx::query("DELETE FROM messages")
-                .execute(&self.pool)
-                .await
-                .map_err(|e| {
-                    CatmosError::Storage(format!("Drop pre-cutover messages failed: {e}"))
-                })?;
-            sqlx::query(
-                "INSERT INTO migration_status (name, applied_at) VALUES (?1, strftime('%s','now'))",
+        // Every row of this table is a secondary MLS display copy. Its old
+        // encrypted rows also lack the native author's verified erasure cutoff.
+        // The native timeline lives in a separate database. Preserve all other
+        // CLI state and make an upgrade safe to retry across simultaneous opens.
+        let mut tx = self.pool.begin().await?;
+        for migration in ["MLSMessageFieldMigrationV1", "MLSNativeTimelineOnlyV2"] {
+            let inserted = sqlx::query(
+                "INSERT OR IGNORE INTO migration_status (name, applied_at) VALUES (?1, strftime('%s','now'))",
             )
-            .bind("MLSMessageFieldMigrationV1")
-            .execute(&self.pool)
-            .await
-            .map_err(|e| {
-                CatmosError::Storage(format!("Record MLSMessageFieldMigrationV1 failed: {e}"))
-            })?;
+            .bind(migration)
+            .execute(&mut *tx)
+            .await?;
+            if inserted.rows_affected() != 0 {
+                sqlx::query("DELETE FROM messages")
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
+        tx.commit().await?;
 
         Ok(())
     }
@@ -410,63 +336,30 @@ impl Database {
     // ── Session key-value store ──────────────────────────────────────────
 
     pub async fn store_session_value(&self, key: &str, value: &str) -> Result<()> {
-        sqlx::query("INSERT OR REPLACE INTO session (key, value) VALUES (?1, ?2)")
-            .bind(key)
-            .bind(value)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        self.store_session_values(&[(key, value)]).await
     }
 
-    /// Commit related credentials together so interruption cannot split a
-    /// rotated access/refresh pair. Unrelated session/device rows are retained.
     pub(crate) async fn store_session_values(&self, values: &[(&str, &str)]) -> Result<()> {
-        let mut transaction = self.pool.begin().await?;
-        for (key, value) in values {
+        let mut tx = self.pool.begin().await?;
+        for &(key, value) in values {
             sqlx::query("INSERT OR REPLACE INTO session (key, value) VALUES (?1, ?2)")
-                .bind(key).bind(value).execute(&mut *transaction).await?;
+                .bind(key)
+                .bind(value)
+                .execute(&mut *tx)
+                .await?;
         }
-        transaction.commit().await?;
+        tx.commit().await?;
         Ok(())
     }
 
-    /// A completed refresh may race a newer login or another process. Compare
-    /// the complete auth snapshot under a short writer transaction before
-    /// publishing the new pair. No network work occurs while this lock is held.
-    pub(crate) async fn compare_and_store_session_values(
+    /// Load the token pair and its principal in one SQLite snapshot.
+    pub(crate) async fn app_password_values(
         &self,
-        expected: &std::collections::HashMap<String, String>,
-        values: &[(&str, &str)],
-    ) -> Result<bool> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        for (key, _) in values {
-            let current: Option<String> = sqlx::query_scalar("SELECT value FROM session WHERE key = ?1")
-                .bind(key).fetch_optional(&mut *transaction).await?;
-            if current.as_ref() != expected.get(*key) {
-                transaction.rollback().await?;
-                return Ok(false);
-            }
-        }
-        for (key, value) in values {
-            sqlx::query("INSERT OR REPLACE INTO session (key, value) VALUES (?1, ?2)")
-                .bind(key).bind(value).execute(&mut *transaction).await?;
-        }
-        transaction.commit().await?;
-        Ok(true)
-    }
-
-    /// Read a consistent snapshot even if another process replaces auth while
-    /// this process is restoring its session.
-    pub(crate) async fn get_session_values(&self, keys: &[&str]) -> Result<std::collections::HashMap<String, String>> {
-        let mut transaction = self.pool.begin().await?;
-        let mut values = std::collections::HashMap::new();
-        for key in keys {
-            let value: Option<String> = sqlx::query_scalar("SELECT value FROM session WHERE key = ?1")
-                .bind(key).fetch_optional(&mut *transaction).await?;
-            if let Some(value) = value { values.insert((*key).to_string(), value); }
-        }
-        transaction.commit().await?;
-        Ok(values)
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT key, value FROM session WHERE key IN ('auth_method', 'handle', 'did', 'access_jwt', 'refresh_jwt', 'pds_url')"
+        ).fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().collect())
     }
 
     pub async fn get_session_value(&self, key: &str) -> Result<Option<String>> {
@@ -486,110 +379,30 @@ impl Database {
         Ok(())
     }
 
+    /// Save the selector for the encrypted Petrel session and retire obsolete login data atomically.
+    pub async fn save_cab_account(&self, did: &str, handle: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(Self::CLEAR_AUTH_SQL).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO session (key, value) VALUES ('auth_method', 'cab'), ('did', ?1), ('handle', ?2)")
+            .bind(did)
+            .bind(handle)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    const CLEAR_AUTH_SQL: &'static str = "DELETE FROM session WHERE key IN
+        ('auth_method', 'session_cookie', 'did', 'handle', 'nest_url', 'access_jwt', 'refresh_jwt', 'pds_url')";
+
     pub async fn clear_auth_session(&self) -> Result<()> {
-        for key in [
-            "auth_method",
-            "session_cookie",
-            "did",
-            "handle",
-            "nest_url",
-            "access_jwt",
-            "refresh_jwt",
-            "pds_url",
-        ] {
-            self.delete_session_value(key).await?;
-        }
+        sqlx::query(Self::CLEAR_AUTH_SQL)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
     // ── Conversations ────────────────────────────────────────────────────
-
-    /// Remember a group ID under its stable conversation owner. Historical
-    /// message rows remain keyed by this source group because field-level
-    /// encryption/HMAC bind the exact stored conversation ID.
-    pub async fn record_conversation_group_alias(
-        &self,
-        conversation_id: &str,
-        group_id: &str,
-    ) -> Result<()> {
-        if conversation_id.is_empty() || group_id.is_empty() {
-            return Ok(());
-        }
-        sqlx::query(
-            "INSERT OR IGNORE INTO conversation_group_aliases
-             (conversation_id, group_id) VALUES (?1, ?2)",
-        )
-        .bind(conversation_id)
-        .bind(group_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Return every current and historical group source owned by a stable
-    /// conversation, in no particular order. Callers must decrypt each
-    /// bucket using its returned source ID before normalizing for display.
-    pub async fn list_conversation_group_ids(&self, conversation_id: &str) -> Result<Vec<String>> {
-        let rows = sqlx::query(
-            "SELECT group_id FROM conversations WHERE conversation_id = ?1
-             UNION
-             SELECT group_id FROM conversation_group_aliases WHERE conversation_id = ?1",
-        )
-        .bind(conversation_id)
-        .fetch_all(&self.pool)
-        .await?;
-        let group_ids: Vec<String> = rows.iter().map(|row| row.get("group_id")).collect();
-        for group_id in &group_ids {
-            let owners = self.find_conversation_ids_by_group_id(group_id).await?;
-            let owner_ids: std::collections::HashSet<&str> =
-                owners.iter().map(|(owner, _)| owner.as_str()).collect();
-            if owner_ids.len() > 1
-                || owner_ids
-                    .iter()
-                    .next()
-                    .is_some_and(|owner| *owner != conversation_id)
-            {
-                return Err(CatmosError::Storage(format!(
-                    "historical MLS group {group_id} has ambiguous ownership"
-                )));
-            }
-        }
-        Ok(group_ids)
-    }
-
-    /// Find stable owners for a legacy/current group source. The caller must
-    /// reject more than one owner as an ambiguity rather than guessing.
-    pub async fn find_conversation_ids_by_group_id(
-        &self,
-        group_id: &str,
-    ) -> Result<Vec<(String, String)>> {
-        let rows = sqlx::query(
-            "SELECT conversation_id, group_id FROM conversations WHERE group_id = ?1
-             UNION
-             SELECT conversation_id, group_id FROM conversation_group_aliases WHERE group_id = ?1",
-        )
-        .bind(group_id)
-        .fetch_all(&self.pool)
-        .await?;
-        let all: std::collections::HashSet<(String, String)> = rows
-            .iter()
-            .map(|row| (row.get("conversation_id"), row.get("group_id")))
-            .collect();
-        // Legacy source rows can use the group ID as their conversation ID.
-        // If a stable owner also claims that source, expose the non-self
-        // owner(s) for ambiguity checking instead of counting the spelling
-        // twice as two conversations.
-        let canonical: std::collections::HashSet<(String, String)> = all
-            .iter()
-            .filter(|(conversation_id, _)| conversation_id != group_id)
-            .cloned()
-            .collect();
-        Ok(if canonical.is_empty() {
-            all.into_iter().collect()
-        } else {
-            canonical.into_iter().collect()
-        })
-    }
 
     pub async fn store_conversation(&self, convo: &Conversation) -> Result<()> {
         // Hydration-order safety (post-MLS-metadata-cutover):
@@ -603,21 +416,9 @@ impl Database {
         // metadata_version, metadata_blob_locator, avatar_*) so that
         // server-driven refreshes never overwrite local-only state with NULL.
         //
-        // Server-authoritative columns (group_id, epoch, members
+        // Server-authoritative columns (group_id, creator, epoch, members
         // table, etc.) still take the new value unconditionally — those move
         // forward on every refresh and must reflect the server's view.
-        let previous_group_id: Option<String> =
-            sqlx::query_scalar("SELECT group_id FROM conversations WHERE conversation_id = ?1")
-                .bind(&convo.conversation_id)
-                .fetch_optional(&self.pool)
-                .await?;
-        if let Some(previous_group_id) = previous_group_id {
-            self.record_conversation_group_alias(&convo.conversation_id, &previous_group_id)
-                .await?;
-        }
-        self.record_conversation_group_alias(&convo.conversation_id, &convo.group_id)
-            .await?;
-
         sqlx::query(
             "INSERT INTO conversations
              (conversation_id, group_id, name, description, creator, epoch,
@@ -630,10 +431,10 @@ impl Database {
                  group_id        = excluded.group_id,
                  name            = COALESCE(excluded.name,            conversations.name),
                  description     = COALESCE(excluded.description,     conversations.description),
-                 creator         = COALESCE(NULLIF(excluded.creator, ''), conversations.creator),
+                 creator         = excluded.creator,
                  epoch           = excluded.epoch,
                  cipher_suite    = excluded.cipher_suite,
-                 created_at      = COALESCE(NULLIF(excluded.created_at, ''), conversations.created_at),
+                 created_at      = excluded.created_at,
                  last_message_at = excluded.last_message_at,
                  unread_count    = excluded.unread_count,
                  alias           = COALESCE(excluded.alias,           conversations.alias),
@@ -647,10 +448,10 @@ impl Database {
         .bind(&convo.group_id)
         .bind(&convo.name)
         .bind(&convo.description)
-        .bind(convo.creator.as_deref().unwrap_or_default())
+        .bind(&convo.creator)
         .bind(convo.epoch as i64)
         .bind(&convo.cipher_suite)
-        .bind(convo.created_at.map(|value| value.to_rfc3339()).unwrap_or_default())
+        .bind(convo.created_at.to_rfc3339())
         .bind(convo.last_message_at.map(|t| t.to_rfc3339()))
         .bind(convo.unread_count as i32)
         .bind(&convo.alias)
@@ -698,19 +499,20 @@ impl Database {
         let convos = rows
             .iter()
             .map(|row| {
+                let created_str: String = row.get("created_at");
                 let last_msg_str: Option<String> = row.get("last_message_at");
                 Conversation {
                     conversation_id: row.get("conversation_id"),
                     group_id: row.get("group_id"),
                     name: row.get("name"),
                     description: row.get("description"),
-                    // Historical rows may contain inventory-generated guesses.
-                    // Keep their bytes, but do not promote them as evidence.
-                    creator: None,
+                    creator: row.get("creator"),
                     epoch: row.get::<i64, _>("epoch") as u64,
                     cipher_suite: row.get("cipher_suite"),
                     members: vec![], // loaded separately
-                    created_at: None,
+                    created_at: DateTime::parse_from_rfc3339(&created_str)
+                        .unwrap_or_default()
+                        .with_timezone(&Utc),
                     last_message_at: last_msg_str.and_then(|s| {
                         DateTime::parse_from_rfc3339(&s)
                             .ok()
@@ -768,197 +570,6 @@ impl Database {
         .execute(&self.pool)
         .await?;
         Ok(())
-    }
-
-    // ── Messages ─────────────────────────────────────────────────────────
-
-    pub async fn store_message(&self, msg: &Message) -> Result<()> {
-        let (content_type, content_json) = serialize_content(&msg.content);
-
-        // Attempt field-level encryption. Falls back to legacy plaintext
-        // when the content-root key is not yet installed (initial sync may
-        // run before login completes). Encryption + HMAC failures also fall
-        // back with a warning rather than panic — the row still lands so
-        // the orchestrator can keep going, and a later session with the
-        // key bound will surface the plaintext columns.
-        let sealed = self
-            .try_encrypt_message_body(msg, &content_type, &content_json)
-            .await;
-
-        match sealed {
-            Some((encrypted, entry_hmac)) => {
-                sqlx::query(
-                    "INSERT OR REPLACE INTO messages
-                     (id, convo_id, sender_did, content_type, content_json, epoch, seq, created_at,
-                      payload_encrypted, entry_hmac, payload_key_version)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                )
-                .bind(&msg.id)
-                .bind(&msg.convo_id)
-                .bind(&msg.sender_did)
-                // Placeholder values for the NOT NULL legacy columns when
-                // the encrypted payload is the source of truth. The read
-                // path checks `payload_encrypted IS NOT NULL` first and
-                // ignores these on sealed rows.
-                .bind("sealed")
-                .bind("")
-                .bind(msg.epoch as i64)
-                .bind(msg.seq as i64)
-                .bind(msg.created_at.to_rfc3339())
-                .bind(encrypted)
-                .bind(entry_hmac)
-                .bind(PAYLOAD_KEY_VERSION_V1)
-                .execute(&self.pool)
-                .await?;
-            }
-            None => {
-                sqlx::query(
-                    "INSERT OR REPLACE INTO messages
-                     (id, convo_id, sender_did, content_type, content_json, epoch, seq, created_at,
-                      payload_encrypted, entry_hmac, payload_key_version)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, NULL)",
-                )
-                .bind(&msg.id)
-                .bind(&msg.convo_id)
-                .bind(&msg.sender_did)
-                .bind(&content_type)
-                .bind(&content_json)
-                .bind(msg.epoch as i64)
-                .bind(msg.seq as i64)
-                .bind(msg.created_at.to_rfc3339())
-                .execute(&self.pool)
-                .await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Look up the most recent (highest seq) `entry_hmac` for a
-    /// conversation so the next encrypted row can extend the HMAC chain.
-    /// Returns `None` for the first row in a conversation (chain seed = 32
-    /// zero bytes is supplied by `compute_entry_hmac` when `prev_hmac =
-    /// None`) or when prior rows are legacy plaintext (no chain to extend).
-    async fn last_entry_hmac(&self, convo_id: &str) -> Option<Vec<u8>> {
-        sqlx::query_scalar::<_, Option<Vec<u8>>>(
-            "SELECT entry_hmac FROM messages
-             WHERE convo_id = ?1 AND entry_hmac IS NOT NULL
-             ORDER BY seq DESC LIMIT 1",
-        )
-        .bind(convo_id)
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .flatten()
-    }
-
-    /// Seal a message body via `catbird_mls::field_encryption`. Returns
-    /// `None` when the content-root key is not installed, so the caller can
-    /// fall back to legacy plaintext columns and keep the orchestrator
-    /// running through the bootstrap window. Errors from the encryption /
-    /// HMAC primitives are also surfaced as `None` (with a `warn!` log)
-    /// rather than panicking — landing the row is more important than the
-    /// field-level layer for a transient cryptographic edge case, and a
-    /// later session can replay the row.
-    async fn try_encrypt_message_body(
-        &self,
-        msg: &Message,
-        content_type: &str,
-        content_json: &str,
-    ) -> Option<(Vec<u8>, Vec<u8>)> {
-        let root = self.content_root_key_snapshot()?;
-        let body = CanonicalMessageBody {
-            content_type: content_type.to_string(),
-            content_json: content_json.to_string(),
-        };
-        let plaintext = match serde_json::to_vec(&body) {
-            Ok(v) => v,
-            Err(err) => {
-                tracing::warn!(
-                    message_id = %msg.id,
-                    error = %err,
-                    "try_encrypt_message_body: canonical body serialization failed; falling back to plaintext"
-                );
-                return None;
-            }
-        };
-        let encrypted = match catbird_mls::field_encryption::encrypt_payload(
-            &root,
-            &msg.convo_id,
-            &plaintext,
-        ) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::warn!(
-                    message_id = %msg.id,
-                    error = %err,
-                    "try_encrypt_message_body: encrypt_payload failed; falling back to plaintext"
-                );
-                return None;
-            }
-        };
-        let prev_hmac = self.last_entry_hmac(&msg.convo_id).await;
-        let hmac = match catbird_mls::field_encryption::compute_entry_hmac(
-            &root,
-            &msg.convo_id,
-            prev_hmac.as_deref(),
-            &msg.id,
-            &encrypted,
-        ) {
-            Ok(tag) => tag,
-            Err(err) => {
-                tracing::warn!(
-                    message_id = %msg.id,
-                    error = %err,
-                    "try_encrypt_message_body: compute_entry_hmac failed; falling back to plaintext"
-                );
-                return None;
-            }
-        };
-        Some((encrypted, hmac.to_vec()))
-    }
-
-    pub async fn get_messages(
-        &self,
-        convo_id: &str,
-        limit: u32,
-        before_seq: Option<u64>,
-    ) -> Result<Vec<Message>> {
-        // Fetch the complete source bucket before applying the page boundary:
-        // entry HMACs chain across rows, so verifying a suffix as if it were a
-        // new chain would reject a valid page or miss a tampered predecessor.
-        let rows = sqlx::query(
-            "SELECT id, convo_id, sender_did, content_type, content_json, epoch, seq, created_at,
-                    payload_encrypted, entry_hmac, is_tombstone
-             FROM messages WHERE convo_id = ?1
-             ORDER BY seq ASC",
-        )
-        .bind(convo_id)
-        .fetch_all(&self.pool)
-        .await?;
-        let root = self.content_root_key_snapshot();
-        verify_message_bucket(&rows, root.as_deref(), convo_id)?;
-        let mut messages: Vec<Message> = rows
-            .iter()
-            .filter(|row| before_seq.map_or(true, |seq| row.get::<i64, _>("seq") < seq as i64))
-            .filter(|row| row.get::<i64, _>("is_tombstone") == 0)
-            .map(|r| map_message_row(r, root.as_deref()))
-            .collect();
-        if messages.len() > limit as usize {
-            messages.drain(..messages.len() - limit as usize);
-        }
-        Ok(messages)
-    }
-
-    /// Get the highest seq number stored locally for a conversation.
-    /// Used to request only newer messages from the server via `sinceSeq`.
-    pub async fn get_max_seq(&self, convo_id: &str) -> Result<Option<i64>> {
-        let row: Option<(i64,)> =
-            sqlx::query_as("SELECT MAX(seq) FROM messages WHERE convo_id = ?1 AND seq > 0")
-                .bind(convo_id)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(row.map(|(seq,)| seq))
     }
 
     // ── Members ──────────────────────────────────────────────────────────
@@ -1251,12 +862,6 @@ impl Database {
     ) -> Result<bool> {
         let landed_epoch = i64::try_from(landed_epoch)
             .map_err(|_| CatmosError::Storage("landed reset epoch exceeds SQLite range".into()))?;
-        let mut tx = self.pool.begin().await?;
-        let previous_group_id: Option<String> =
-            sqlx::query_scalar("SELECT group_id FROM conversations WHERE conversation_id = ?1")
-                .bind(convo_id)
-                .fetch_optional(&mut *tx)
-                .await?;
         let result = sqlx::query(
             "UPDATE conversations
              SET group_id = ?1,
@@ -1275,29 +880,8 @@ impl Database {
         .bind(convo_id)
         .bind(expected_generation)
         .bind(landed_epoch)
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await?;
-        if result.rows_affected() == 1 {
-            if let Some(previous_group_id) = previous_group_id {
-                sqlx::query(
-                    "INSERT OR IGNORE INTO conversation_group_aliases
-                     (conversation_id, group_id) VALUES (?1, ?2)",
-                )
-                .bind(convo_id)
-                .bind(previous_group_id)
-                .execute(&mut *tx)
-                .await?;
-            }
-            sqlx::query(
-                "INSERT OR IGNORE INTO conversation_group_aliases
-                 (conversation_id, group_id) VALUES (?1, ?2)",
-            )
-            .bind(convo_id)
-            .bind(expected_new_target)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
         Ok(result.rows_affected() == 1)
     }
 
@@ -1333,6 +917,51 @@ impl Database {
 }
 
 #[cfg(test)]
+mod auth_session_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cab_login_replaces_only_authentication_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(&root.path().join("account.db"), "fixture-key")
+            .await
+            .unwrap();
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        db.store_session_values(&[
+            ("auth_method", "oauth"),
+            ("session_cookie", "old-session"),
+            ("refresh_jwt", "old-refresh"),
+            ("unrelated", "retained"),
+        ])
+        .await
+        .unwrap();
+
+        db.save_cab_account(did, "alice.test").await.unwrap();
+        for (key, expected) in [
+            ("auth_method", Some("cab")),
+            ("did", Some(did)),
+            ("handle", Some("alice.test")),
+            ("session_cookie", None),
+            ("refresh_jwt", None),
+            ("unrelated", Some("retained")),
+        ] {
+            assert_eq!(
+                db.get_session_value(key).await.unwrap().as_deref(),
+                expected
+            );
+        }
+        db.clear_auth_session().await.unwrap();
+        assert!(db.get_session_value("did").await.unwrap().is_none());
+        assert_eq!(
+            db.get_session_value("unrelated").await.unwrap().as_deref(),
+            Some("retained")
+        );
+        db.close().await;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod reset_pending_tests {
     use super::*;
     use crate::types::Conversation;
@@ -1343,11 +972,11 @@ mod reset_pending_tests {
             group_id: group_id.to_string(),
             name: None,
             description: None,
-            creator: Some(String::new()),
+            creator: String::new(),
             epoch: 0,
             cipher_suite: String::new(),
             members: vec![],
-            created_at: Some(Utc::now()),
+            created_at: Utc::now(),
             last_message_at: None,
             unread_count: 0,
             alias: None,
@@ -1409,38 +1038,12 @@ mod reset_pending_tests {
             post, new_group_id,
             "exact completion must project the verified reset target"
         );
-        let mut sources = db.list_conversation_group_ids(convo_id).await.unwrap();
-        sources.sort();
-        let mut expected_sources = vec![old_group_id.to_string(), new_group_id.to_string()];
-        expected_sources.sort();
-        assert_eq!(sources, expected_sources);
         assert!(db
             .get_recovery_flags(convo_id)
             .await
             .unwrap()
             .reset
             .is_none());
-    }
-
-    #[tokio::test]
-    async fn stable_group_source_reads_reject_multiple_historical_owners() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("aliases-ownership.db");
-        let db = Database::open_unencrypted(&path).await.unwrap();
-        db.store_conversation(&fixture_convo("owner-a", "group-a"))
-            .await
-            .unwrap();
-        db.store_conversation(&fixture_convo("owner-b", "group-b"))
-            .await
-            .unwrap();
-        db.record_conversation_group_alias("owner-b", "group-a")
-            .await
-            .unwrap();
-
-        assert!(
-            db.list_conversation_group_ids("owner-a").await.is_err(),
-            "stable source reads must fail closed on historical ownership collision"
-        );
     }
 
     #[tokio::test]
@@ -1944,165 +1547,6 @@ mod reset_pending_tests {
                 "clear_quarantine must remove the persisted payload"
             );
         }
-    }
-}
-
-// ── Helpers ──────────────────────────────────────────────────────────────
-
-fn serialize_content(content: &MessageContent) -> (String, String) {
-    match content {
-        MessageContent::Text(text) => ("text".into(), text.clone()),
-        MessageContent::Reaction {
-            target_message_id,
-            emoji,
-            action,
-        } => (
-            "reaction".into(),
-            serde_json::json!({
-                "target_message_id": target_message_id,
-                "emoji": emoji,
-                "action": action,
-            })
-            .to_string(),
-        ),
-        MessageContent::System(text) => ("system".into(), text.clone()),
-        MessageContent::Unknown => ("unknown".into(), String::new()),
-    }
-}
-
-fn deserialize_content(content_type: &str, content_json: &str) -> MessageContent {
-    match content_type {
-        "text" => MessageContent::Text(content_json.to_string()),
-        "reaction" => {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(content_json) {
-                MessageContent::Reaction {
-                    target_message_id: v["target_message_id"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string(),
-                    emoji: v["emoji"].as_str().unwrap_or_default().to_string(),
-                    action: serde_json::from_value(v["action"].clone())
-                        .unwrap_or(crate::types::ReactionAction::Add),
-                }
-            } else {
-                MessageContent::Unknown
-            }
-        }
-        "system" => MessageContent::System(content_json.to_string()),
-        _ => MessageContent::Unknown,
-    }
-}
-
-/// Verify one source bucket using its original stored conversation ID. The
-/// HMAC chain is intentionally walked before any UI-facing normalization, so
-/// a stable-ID projection cannot make an old group-keyed row unverifiable.
-fn verify_message_bucket(
-    rows: &[sqlx::sqlite::SqliteRow],
-    root_key: Option<&[u8]>,
-    convo_id: &str,
-) -> Result<()> {
-    let Some(root_key) = root_key else {
-        return Ok(());
-    };
-
-    let mut previous_hmac: Option<Vec<u8>> = None;
-    for row in rows {
-        let payload: Option<Vec<u8>> = row.get("payload_encrypted");
-        let stored_hmac: Option<Vec<u8>> = row.get("entry_hmac");
-        let Some(payload) = payload.filter(|payload| !payload.is_empty()) else {
-            if stored_hmac.is_some() {
-                return Err(CatmosError::Storage(format!(
-                    "message HMAC exists without encrypted payload in bucket {convo_id}"
-                )));
-            }
-            continue;
-        };
-        let Some(stored_hmac) = stored_hmac else {
-            return Err(CatmosError::Storage(format!(
-                "encrypted message is missing HMAC in bucket {convo_id}"
-            )));
-        };
-        let message_id: String = row.get("id");
-        let valid = catbird_mls::field_encryption::verify_entry_hmac(
-            root_key,
-            convo_id,
-            previous_hmac.as_deref(),
-            &message_id,
-            &payload,
-            &stored_hmac,
-        )
-        .map_err(|error| {
-            CatmosError::Storage(format!("message HMAC verification failed: {error}"))
-        })?;
-        if !valid {
-            return Err(CatmosError::Storage(format!(
-                "message HMAC mismatch in bucket {convo_id} for {message_id}"
-            )));
-        }
-        previous_hmac = Some(stored_hmac);
-    }
-    Ok(())
-}
-
-fn map_message_row(row: &sqlx::sqlite::SqliteRow, root_key: Option<&[u8]>) -> Message {
-    let id: String = row.get("id");
-    let convo_id: String = row.get("convo_id");
-    let legacy_content_type: String = row.get("content_type");
-    let legacy_content_json: String = row.get("content_json");
-    let created_str: String = row.get("created_at");
-    let payload_encrypted: Option<Vec<u8>> = row.get("payload_encrypted");
-
-    // Prefer the encrypted column when present and the content-root key is
-    // installed; fall back to the legacy plaintext columns for rows written
-    // during a bootstrap-race window or before the field-encryption
-    // migration ran. A sealed row read without a key bound surfaces as
-    // `MessageContent::Unknown` (placeholder `content_type = "sealed"` is
-    // not parseable as plaintext) — preferable to a panic.
-    let (content_type, content_json) = match (payload_encrypted.as_deref(), root_key) {
-        (Some(wire), Some(root)) if !wire.is_empty() => {
-            match catbird_mls::field_encryption::decrypt_payload(root, &convo_id, wire) {
-                Ok(plaintext) => match serde_json::from_slice::<CanonicalMessageBody>(&plaintext) {
-                    Ok(body) => (body.content_type, body.content_json),
-                    Err(err) => {
-                        tracing::warn!(
-                            message_id = %id,
-                            error = %err,
-                            "map_message_row: canonical body deserialize failed; row will surface as Unknown"
-                        );
-                        (legacy_content_type, legacy_content_json)
-                    }
-                },
-                Err(err) => {
-                    tracing::warn!(
-                        message_id = %id,
-                        error = %err,
-                        "map_message_row: decrypt_payload failed; falling back to legacy columns"
-                    );
-                    (legacy_content_type, legacy_content_json)
-                }
-            }
-        }
-        (Some(_), None) => {
-            tracing::error!(
-                message_id = %id,
-                "map_message_row: sealed row read with no content-root key bound; \
-                 payload will surface as Unknown until the key is installed"
-            );
-            (legacy_content_type, legacy_content_json)
-        }
-        _ => (legacy_content_type, legacy_content_json),
-    };
-
-    Message {
-        id,
-        convo_id,
-        sender_did: row.get("sender_did"),
-        content: deserialize_content(&content_type, &content_json),
-        epoch: row.get::<i64, _>("epoch") as u64,
-        seq: row.get::<i64, _>("seq") as u64,
-        created_at: DateTime::parse_from_rfc3339(&created_str)
-            .unwrap_or_default()
-            .with_timezone(&Utc),
     }
 }
 

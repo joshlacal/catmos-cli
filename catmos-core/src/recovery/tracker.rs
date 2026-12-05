@@ -1,9 +1,5 @@
 //! `RecoveryTracker` and `GroupInfo404Tracker` — process-wide bookkeeping for
-//! External Commit rejoin attempts.
-//!
-//! Mirrors `catbird-mls/src/orchestrator/recovery.rs`'s `RecoveryTracker` and
-//! `GroupInfo404Tracker` so that catmos-cli (which uses `MLSContext` directly,
-//! not `MLSOrchestrator`) enforces the same invariants:
+//! persisted quarantine and recovery cooldown windows (`docs/MLS_CLIENT_PROTOCOL.md §8, §10`):
 //!
 //! - Process-wide minimum interval between any two rejoin attempts
 //!   (`MIN_REJOIN_INTERVAL`, spec §10), enforced across ALL conversations to

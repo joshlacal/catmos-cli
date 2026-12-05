@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-`catmos-cli` is a Rust CLI + TUI MLS group-chat client for the Catbird/Bluesky messaging stack. It consumes the `catbird-mls` Rust orchestrator **directly** (no UniFFI/WASM layer — unlike iOS, desktop, or web), via a Cargo path dependency. It talks to the same backends as the other clients: `nest` (OAuth BFF) for auth and `chat.catbird.blue` (mls-ds) for the MLS delivery service.
+`catmos-cli` is a Rust CLI + TUI MLS group-chat client for the Catbird/Bluesky messaging stack. It consumes the unified `CatbirdMlsClient` SDK in `catbird-mls` **directly** (no UniFFI/WASM layer — unlike iOS, Android, desktop, or web), via a Cargo path dependency. Fresh OAuth profiles use the Catmos client assertion backend (CAB) and Petrel for direct PDS access. Existing Nest sessions use their saved OAuth gateway. Both use ATProto Spaces (`com.atproto.space.*`) for Labyrinth 1.1 backup + encrypted attachments, and `chat.catbird.blue` (mls-ds) for the MLS delivery service.
 
 > **Name collision warning:** the binary crate here is named `catmos` and lives in `catmos-cli/catmos/`. This is **not** the same as the top-level `catmos/` Tauri desktop app (Svelte). When in this workspace, `catmos` = the CLI/TUI binary.
 
@@ -19,9 +19,9 @@ A Cargo workspace (`resolver = "2"`) with three members:
 | `catmos-tui` | `catmos-tui/` | lib | `ratatui` + `crossterm` terminal UI: app/event loop, keybinds, sidebar/messages/members/input/status-bar/avatar widgets. Entered via `catmos_tui::run()`. |
 
 Path deps to sibling repos (declared in workspace `Cargo.toml`):
-- `catbird-mls = { path = "../catbird-mls", package = "catbird_mls", features = ["legacy-orchestrator"] }`
-- `../Petrel/rust` provides the SDK, identity and core AT Protocol Lexicons.
-- `../PetrelCatbird/rust/petrel-catbird` provides the generated Catbird routes and subscription events.
+- `catbird-mls = { path = "../catbird-mls", package = "catbird_mls" }`
+- `../Petrel/rust` supplies app-password sessions, identity resolution, generated AT Protocol types and subscription framing.
+- `../PetrelCatbird/rust/petrel-catbird` supplies the generated Catbird chat types.
 
 `catmos-core` module roots: `auth/`, `chat/`, `mls/`, `recovery/`, `storage/`, `types`, `error`.
 
@@ -62,18 +62,18 @@ Optional TUI feature: `--features catmos-tui/terminal-images` enables inline kit
 
 ### Subcommands (verify before scripting)
 
-Per the workspace smoke-test discipline, confirm a flag/subcommand exists before scripting a sweep against it. Current top-level subcommands (see `catmos/src/main.rs`): `chat`, `send`, `convos`, `members`, `messages`, `login`, `logout`, `accounts`, `switch`, `convo {create,join,leave,info,update,add-member,remove-member,promote}`, `react`/`unreact`, `key-package {status,replenish}`, `device {list,register,remove}`, `reset-group`, `debug {epoch,group-state,tree-hash}`, `blob {upload,download,usage}`, `alias {set,list,remove}`, `block {add,remove,list}`.
+Per the workspace smoke-test discipline, confirm a flag/subcommand exists before scripting a sweep against it. Current top-level subcommands (see `catmos/src/main.rs`): `chat`, `send`, `convos`, `members`, `messages`, `login`, `logout`, `accounts`, `switch`, `convo {create,join,accept,decline,fulfill,join-welcome,request-recovery,leave,info,update,add-member,remove-member,promote}`, `react`/`unreact`, `key-package {status,replenish}`, `device {list,register,approve,remove,retire}`, `reset-group`, `debug {epoch,group-state,tree-hash}`, `blob {upload,download,usage}`, `alias {set,list,remove}`, `block {add,remove,list}`, `labyrinth {enable,status,recovery-setup,recovery-restore,otc-initiate,otc-complete,otc-start,otc-respond,reindex,read-state,revoke-device}`.
 
 ## Architecture
 
 ```
 catmos (bin: clap dispatch, tracing)
   ├─ catmos-tui  (ratatui TUI: catmos_tui::run())
-  └─ catmos-core (ChatService, MlsManager, auth, storage)
-        └─ catbird-mls  (OpenMLS orchestrator — used DIRECTLY, no FFI)
+  └─ catmos-core (ChatService, CliUnifiedMlsClient, MlsManager, auth, storage)
+        └─ catbird-mls  (CatbirdMlsClient + Labyrinth 1.1 — used DIRECTLY, no FFI)
         └─ Petrel / PetrelCatbird  (ATProto types + identity)
               ↓ XRPC
-        nest (OAuth BFF)  +  mls-ds (chat.catbird.blue)
+        Petrel OAuth + Catmos CAB (or saved Nest session), ATProto Spaces, mls-ds
 ```
 
 Startup path (`init_service()` in `main.rs`; mirrored in `catmos_tui::run()`):
@@ -81,10 +81,11 @@ Startup path (`init_service()` in `main.rs`; mirrored in `catmos_tui::run()`):
 2. Open per-account encrypted SQLite (`catmos.db`) with a per-DID key from `mls::context::get_or_create_db_key(did)`.
 3. `restore_saved_auth(&db, did)` → restore + validate the saved session.
 4. `MlsManager::new(mls_dir, did)` → install per-DID content-root key, wire OpenMLS.
-5. Build `ChatService` (sync loop, WebSocket).
+5. Build `ChatService` and, when opted in (`catmos labyrinth enable`), attach `CliUnifiedMlsClient` (`CatbirdMlsClient`).
 
 Auth (`catmos-core/src/auth/`):
-- **OAuth (default):** loopback flow through `nest` — opens a browser to `{nest_url}/auth/login`, captures the callback on `127.0.0.1:{port}`, then `GET {nest_url}/auth/session`. Persists `nest_url` + session cookie in the DB.
+- **Direct OAuth (default):** Petrel obtains client assertions from `https://api.catbird.blue/cab/catmos`. The registered desktop callback forwards the browser to the CLI’s loopback listener. Petrel stores the session and proof-of-possession key in the active profile, signs PDS requests, and obtains a service token scoped to each MLS method. Labyrinth uses the permissions granted to the account.
+- **Nest OAuth (`--nest`):** restores existing gateway sessions from the encrypted account database. Use `catmos login <handle> --nest` to renew one through the gateway.
 - **App-password (`--app-password`):** direct ATProto session via handle + app password (read with `rpassword`).
 
 Default endpoints (`storage/config.rs`, overridable via `config.toml`):
@@ -93,9 +94,9 @@ Default endpoints (`storage/config.rs`, overridable via `config.toml`):
 
 ## Relationship to catbird-mls
 
-- This is the only client that uses `mls-orchestrator` as a **native Rust path dependency** — no UniFFI (iOS), no WASM (web), no Tauri command bridge (desktop). Calls go straight into `catbird_mls`.
-- Changes to the shared MLS API and generated Petrel types affect the CLI. Check the pinned sibling revisions with `scripts/check-canonical-sibling-provenance.sh`.
-- OpenMLS crypto / recovery policy / sync logic live in `catbird-mls`; this workspace owns CLI/TUI UX, storage coordination, auth, and config.
+- This is the only client that uses `catbird-mls` (`CatbirdMlsClient`) as a **native Rust path dependency** — no UniFFI (iOS/Android), no WASM (web), no Tauri command bridge (desktop). Calls go straight into `catbird_mls`.
+- Changes to the sibling Petrel checkout or its generated overlay affect the CLI immediately. Run the CLI workspace tests after changing either.
+- OpenMLS crypto / Labyrinth 1.1 Spaces backup / recovery policy / sync logic live in `catbird-mls`; this workspace owns CLI/TUI UX, storage coordination, auth, and config.
 
 ## Storage & Logs
 
@@ -115,9 +116,9 @@ On **macOS**, `dirs::config_dir()` and `dirs::data_dir()` both resolve to `~/Lib
 
 ## Known Issues / Gotchas
 
-- **MLS group-joining blocker (Apr 2026, runtime-unverified).** Session memory `project_catmos_cli_status.md` records a "cannot join group" history. The join path is in `catmos-core/src/mls/onboarding.rs` (base64 Welcome processing + external-commit join + auto-join on device registration). Do **not** assert it's fixed or still broken without running it; pull that memory rather than re-diagnosing from scratch.
+- **Group joining is Welcome-only.** `CatbirdMlsClient` joins existing groups strictly via server-delivered MLS Welcomes (`convo join` / `convo join-welcome`); unsolicited External Commits are disabled.
 - **`catmos` vs top-level `catmos/`** — don't confuse the bin crate (`catmos-cli/catmos/`) with the desktop Tauri app (`../catmos/`).
-- **No `Cargo.lock` / no `.env` committed** (`.gitignore` excludes `Cargo.lock`); config is `config.toml`, not env vars (except `RUST_LOG` and the CMake var).
+- **Tracked `Cargo.lock` & sibling provenance** — `Cargo.lock` and `scripts/canonical-sibling-provenance.env` are tracked and verified by `scripts/check-canonical-sibling-deps.sh` and `scripts/check-canonical-sibling-provenance.sh`.
 - **Blocking a user leaves shared MLS groups** (`block add` prompts first); **unblocking does not rejoin** — MLS requires a fresh invite.
 - Strip ANSI from captured TUI output before analysis: `sed 's/\x1b\[[0-9;]*[mGKH]//g'`.
 
@@ -125,5 +126,5 @@ On **macOS**, `dirs::config_dir()` and `dirs::data_dir()` both resolve to `~/Lib
 
 - Standard Rust: run `cargo fmt` + `cargo clippy --all-targets` before committing.
 - Commit prefix convention (workspace-wide): scoped imperative, e.g. `catmos-cli: Fix convo create after CreateConvo regen`.
-- Don't hand-edit generated ATProto types — fix the canonical Petrel or PetrelCatbird lexicon source and regenerate, then reconcile consumers here.
+- Update the source lexicons and regenerate the Petrel overlay before reconciling CLI consumers.
 - This is a jj-colocated git repo (`cd catmos-cli` before any VCS op); prefer `jj` for routine work, `git` for hooks/signing.

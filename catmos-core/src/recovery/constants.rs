@@ -1,10 +1,6 @@
 //! MLS Client Protocol §10 constants — single source of truth for catmos-cli.
 //!
-//! These values MUST match `catbird-mls/src/orchestrator/constants.rs` exactly
-//! (catmos-cli uses `MLSContext` directly rather than the orchestrator, so the
-//! constants are duplicated by necessity, not by design). Spec §10 is the
-//! authoritative source — any divergence between this file and the spec is a
-//! bug.
+//! These values match `docs/MLS_CLIENT_PROTOCOL.md §10` (Recovery & Quarantine Constants).
 //!
 //! Spec: docs/MLS_CLIENT_PROTOCOL.md §8 (Recovery), §10 (Constants).
 

@@ -162,10 +162,11 @@ impl App {
 
     /// Get display name for a DID: handle if cached, otherwise short DID.
     pub fn display_name(&self, did: &str) -> String {
-        if let Some(handle) = self.handle_cache.get(did) {
+        let bare_did = did.split('#').next().unwrap_or(did);
+        if let Some(handle) = self.handle_cache.get(bare_did) {
             handle.clone()
         } else {
-            did.rsplit(':').next().unwrap_or(did).to_string()
+            bare_did.rsplit(':').next().unwrap_or(bare_did).to_string()
         }
     }
 
