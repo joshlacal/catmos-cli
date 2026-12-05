@@ -2,6 +2,7 @@
 name = "catmos-core"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 
 [features]
 # Hermetic per-account SQLCipher fixtures for CLI and TUI integration tests.

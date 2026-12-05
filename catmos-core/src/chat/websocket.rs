@@ -332,9 +332,9 @@ impl ChatService {
     }
 }
 
-/// Convert a decoded `SubscriptionMessage` into a `WsEvent`.
-fn convert_event(event: SubscriptionMessage) -> WsEvent {
-    match event {
+/// Convert a decoded subscription message when the terminal client handles it.
+fn convert_event(event: SubscriptionMessage) -> Option<WsEvent> {
+    Some(match event {
         SubscriptionMessage::EventEnvelope(env) => match env.payload {
             ProtocolEventPayload::MessageAvailableEvent(msg_evt) => {
                 let convo_id = msg_evt.conversation_id.to_string();
@@ -359,6 +359,9 @@ fn convert_event(event: SubscriptionMessage) -> WsEvent {
                 request_event_id: evt.reset_request_id.to_string(),
                 expected_new_mls_group_id: None,
             },
+            // Invite-link join requests are handled by an approving member;
+            // they carry no epoch or message signal for this client.
+            ProtocolEventPayload::JoinRequestEvent(_) => return None,
             _ => WsEvent::EpochAdvanced {
                 convo_id: String::new(),
                 new_epoch: 0,
@@ -369,7 +372,7 @@ fn convert_event(event: SubscriptionMessage) -> WsEvent {
             sender_did: evt.actor_did.to_string(),
             is_typing: evt.is_typing,
         },
-    }
+    })
 }
 
 /// Attempt to decode a raw framed binary message for event types not yet in the
@@ -412,7 +415,7 @@ fn decode_event(data: &[u8]) -> std::result::Result<Option<WsEvent>, ()> {
         "#groupResetEvent" | "#resetRequestedEvent" => decode_legacy_event(&message_type, &payload),
         _ => SubscriptionMessage::from_value(payload)
             .ok()
-            .map(convert_event),
+            .and_then(convert_event),
     })
 }
 
@@ -502,6 +505,29 @@ mod tests {
         assert!(
             matches!(decode_event(&event), Ok(Some(WsEvent::Typing { convo_id, is_typing: true, .. })) if convo_id == "room")
         );
+    }
+
+    #[test]
+    fn join_request_event_envelope_decodes_cleanly_without_wedging() {
+        let convo_id = "11111111-1111-4111-8111-111111111111";
+        let event = frame(
+            "blue.catbird.chat.defs#eventEnvelope",
+            &serde_json::json!({
+                "previousCursor": "cur-join-req-0",
+                "cursor": "cur-join-req-1",
+                "createdAt": "2026-12-02T12:00:00.000Z",
+                "payload": {
+                    "$type": "blue.catbird.chat.defs#joinRequestEvent",
+                    "kind": "requested",
+                    "conversationId": convo_id,
+                    "sequencerDid": "did:web:chat.catbird.blue",
+                    "inviteLinkId": "22222222-2222-4222-8222-222222222222",
+                    "joinRequestId": "33333333-3333-4333-8333-333333333333",
+                    "requesterDid": "did:plc:z72i7hdynmk6r22z27h6tvur"
+                }
+            }),
+        );
+        assert!(matches!(decode_event(&event), Ok(None)));
     }
 
     #[tokio::test]

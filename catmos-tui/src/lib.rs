@@ -648,7 +648,7 @@ mod tui_event_tests {
             description: None,
             creator: "did:plc:z72i7hdynmk6r22z27h6tvur".to_string(),
             epoch: 1,
-            cipher_suite: "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519".to_string(),
+            cipher_suite: "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519".to_string(),
             members: Vec::new(),
             created_at: chrono::Utc::now(),
             last_message_at: None,
