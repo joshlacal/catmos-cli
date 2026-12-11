@@ -15,13 +15,14 @@ A Cargo workspace (`resolver = "2"`) with three members:
 | Crate | Dir | Kind | Owns |
 |-------|-----|------|------|
 | `catmos` | `catmos/` | bin (`[[bin]] name = "catmos"`) | Entrypoint, `clap` arg parsing, subcommand dispatch, `tracing` setup, interactive prompts (`rpassword`). Delegates to `catmos-core` + `catmos-tui`. |
-| `catmos-core` | `catmos-core/` | lib | Shared logic: MLS wiring (`MlsManager` over `catbird-mls`), `ChatService`, auth (OAuth loopback + app-password), encrypted SQLite/SQLCipher storage, config, key packages, device onboarding, recovery, WebSocket sync, blocks/aliases. |
+| `catmos-core` | `catmos-core/` | lib | Shared logic: MLS wiring (`CliUnifiedMlsClient` over `catbird-mls`), `ChatService`, auth (OAuth loopback + app-password), encrypted SQLite/SQLCipher storage, config, key packages, device onboarding, recovery, WebSocket sync, blocks/aliases. |
 | `catmos-tui` | `catmos-tui/` | lib | `ratatui` + `crossterm` terminal UI: app/event loop, keybinds, sidebar/messages/members/input/status-bar/avatar widgets. Entered via `catmos_tui::run()`. |
 
 Path deps to sibling repos (declared in workspace `Cargo.toml`):
 - `catbird-mls = { path = "../catbird-mls", package = "catbird_mls" }`
 - `../Petrel/rust` supplies app-password sessions, identity resolution, generated AT Protocol types and subscription framing.
 - `../PetrelCatbird/rust/petrel-catbird` supplies the generated Catbird chat types.
+- `../catbird-atproto/atproto-spaces` and `../labyrinth/labyrinth-protocol` supply Spaces and encrypted archive support.
 
 `catmos-core` module roots: `auth/`, `chat/`, `mls/`, `recovery/`, `storage/`, `types`, `error`.
 
@@ -29,13 +30,13 @@ Path deps to sibling repos (declared in workspace `Cargo.toml`):
 
 ### CMake workaround (REQUIRED)
 
-This workspace transitively depends on `audiopus_sys` (via `catbird-mls`), which hits a CMake 4.x policy regression (`CMP0114/0115/0116`). There is **no `.cargo/config.toml`** setting this — you must export it yourself before any cargo invocation:
+This workspace transitively depends on `audiopus_sys` (via `catbird-mls`), which hits a CMake 4.x policy regression (`CMP0114/0115/0116`). Set the compatibility floor before building with CMake 4.x. The local Cargo configuration sets only the macOS runner.
 
 ```bash
 export CMAKE_POLICY_VERSION_MINIMUM=3.5    # set once per shell; workspace backlog item N2
 ```
 
-Without it, the build fails in the native `audiopus_sys` step. With it, the C build succeeds (this is necessary **and** sufficient for the audiopus layer — it is not the same as a green workspace build; see Known Issues).
+Run the [sibling provenance check](scripts/check-canonical-sibling-provenance.sh) from the repository root before building. Cargo resolves path dependencies through the adjacent repositories.
 
 ### Commands
 
@@ -69,7 +70,7 @@ Per the workspace smoke-test discipline, confirm a flag/subcommand exists before
 ```
 catmos (bin: clap dispatch, tracing)
   ├─ catmos-tui  (ratatui TUI: catmos_tui::run())
-  └─ catmos-core (ChatService, CliUnifiedMlsClient, MlsManager, auth, storage)
+  └─ catmos-core (ChatService, CliUnifiedMlsClient, auth, storage)
         └─ catbird-mls  (CatbirdMlsClient + Labyrinth 1.1 — used DIRECTLY, no FFI)
         └─ Petrel / PetrelCatbird  (ATProto types + identity)
               ↓ XRPC
@@ -80,8 +81,8 @@ Startup path (`init_service()` in `main.rs`; mirrored in `catmos_tui::run()`):
 1. `Config::load()` → resolve `default_account` DID (errors if none — run `catmos login`).
 2. Open per-account encrypted SQLite (`catmos.db`) with a per-DID key from `mls::context::get_or_create_db_key(did)`.
 3. `restore_saved_auth(&db, did)` → restore + validate the saved session.
-4. `MlsManager::new(mls_dir, did)` → install per-DID content-root key, wire OpenMLS.
-5. Build `ChatService` and, when opted in (`catmos labyrinth enable`), attach `CliUnifiedMlsClient` (`CatbirdMlsClient`).
+4. Build `ChatService` with the restored authentication, account database and aliases.
+5. If this device has enrolled, open `CliUnifiedMlsClient` in the profile’s `native-chat` directory. Attach it to the service, fetch the conversations and reconcile group membership with the account’s block list.
 
 Auth (`catmos-core/src/auth/`):
 - **Direct OAuth (default):** Petrel obtains client assertions from `https://api.catbird.blue/cab/catmos`. The registered desktop callback forwards the browser to the CLI’s loopback listener. Petrel stores the session and proof-of-possession key in the active profile, signs PDS requests, and obtains a service token scoped to each MLS method. Labyrinth uses the permissions granted to the account.
@@ -94,7 +95,7 @@ Default endpoints (`storage/config.rs`, overridable via `config.toml`):
 
 ## Relationship to catbird-mls
 
-- This is the only client that uses `catbird-mls` (`CatbirdMlsClient`) as a **native Rust path dependency** — no UniFFI (iOS/Android), no WASM (web), no Tauri command bridge (desktop). Calls go straight into `catbird_mls`.
+- The CLI calls `CatbirdMlsClient` directly through its Rust path dependency on `catbird-mls`.
 - Changes to the sibling Petrel checkout or its generated overlay affect the CLI immediately. Run the CLI workspace tests after changing either.
 - OpenMLS crypto / Labyrinth 1.1 Spaces backup / recovery policy / sync logic live in `catbird-mls`; this workspace owns CLI/TUI UX, storage coordination, auth, and config.
 
@@ -107,11 +108,12 @@ On **macOS**, `dirs::config_dir()` and `dirs::data_dir()` both resolve to `~/Lib
   ├─ config.toml                  # server URLs, UI prefs, default_account DID
   ├─ catmos.log                   # TUI log file (CLI logs to stderr instead)
   ├─ aliases.json
-  ├─ mls/                         # OpenMLS storage + per-DID content-root keys
+  ├─ native-chat/                 # native SDK storage and enrollment state
   └─ accounts/<sha256(did)[..16]>/catmos.db   # per-account SQLCipher DB
 ```
 
-- Per-account isolation: DB dir name is the first 16 hex chars of `sha256(did)`. The DB is SQLCipher-encrypted (`libsqlite3-sys` with `bundled-sqlcipher`); the key is derived/stored per DID and the OS keyring is used (`keyring` crate, apple-native / linux-native).
+- Named profiles nest under `profiles/<name>/` in the configuration and data directories. Select one with `--profile` or `CATMOS_PROFILE`. The CLI checks for legacy storage before opening a native profile. See the [device migration guide](README.md#move-an-existing-account-to-a-separate-native-device).
+- Per-account isolation: DB dir name is the first 16 hex chars of `sha256(did)`. The DB is SQLCipher-encrypted (`libsqlite3-sys` with `bundled-sqlcipher`); the CLI generates a random database key and keeps it in the OS keyring for the profile and DID.
 - **Logging:** default filter is `warn,catmos=info,catmos_core=info,catmos_core::chat=debug,catmos_tui=info,openmls=off,...`. Override with `RUST_LOG`. In **TUI mode** logs go to `catmos.log` (terminal is owned by ratatui); in **CLI mode** logs go to **stderr**. The `log` crate (openmls internals) is bridged into `tracing` via `tracing_log`.
 
 ## Known Issues / Gotchas
@@ -127,4 +129,4 @@ On **macOS**, `dirs::config_dir()` and `dirs::data_dir()` both resolve to `~/Lib
 - Standard Rust: run `cargo fmt` + `cargo clippy --all-targets` before committing.
 - Commit prefix convention (workspace-wide): scoped imperative, e.g. `catmos-cli: Fix convo create after CreateConvo regen`.
 - Update the source lexicons and regenerate the Petrel overlay before reconciling CLI consumers.
-- This is a jj-colocated git repo (`cd catmos-cli` before any VCS op); prefer `jj` for routine work, `git` for hooks/signing.
+- This is a jj-colocated git repo (`cd catmos-cli` before any VCS op); use `jj` for history changes and Git for read-only inspection.
