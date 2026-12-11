@@ -1,13 +1,21 @@
 # Catmos native CLI
 
-This is the native Catmos CLI for encrypted chat and Labyrinth backups. Build against the exact sibling revisions in `scripts/canonical-sibling-provenance.env` and run `scripts/check-canonical-sibling-provenance.sh` before building. The [legacy CLI](https://github.com/joshlacal/catmos-cli/tree/36c2617a6f0e805e2a4520d51418094f21cdfe24) remains available at its last revision for existing local chat history.
+This is the native Catmos CLI for encrypted chat and Labyrinth backups. You can run commands one at a time or open the interactive terminal interface. The [legacy CLI](https://github.com/joshlacal/catmos-cli/tree/36c2617a6f0e805e2a4520d51418094f21cdfe24) remains available for existing local chat history.
 
-```bash
-export CMAKE_POLICY_VERSION_MINIMUM=3.5  # needed with CMake 4.x for audiopus_sys
-cargo build --release -p catmos
+## Build the CLI
+
+Use the Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml). Place `catbird-mls`, `catbird-atproto`, `labyrinth`, `Petrel` and `PetrelCatbird` beside this checkout at the revisions in [the sibling manifest](scripts/canonical-sibling-provenance.env). From the CLI repository, check the dependencies and build the executable.
+
+```sh
+export CMAKE_POLICY_VERSION_MINIMUM=3.5  # for audiopus_sys with CMake 4.x
+scripts/check-canonical-sibling-provenance.sh
+cargo build --locked --release -p catmos
+./target/release/catmos --help
 ```
 
-See [SECURITY.md](SECURITY.md) for vulnerability reporting and coordinated disclosure. The project is dual-licensed under MIT or Apache-2.0.
+The examples below use `catmos` on your command path. You can also use `./target/release/catmos` directly. Run `catmos chat` to open the terminal interface after signing in and enrolling a device.
+
+See the [security policy](SECURITY.md) for vulnerability reporting. The project is dual-licensed under MIT or Apache-2.0.
 
 ## Move an existing account to a separate native device
 
@@ -24,7 +32,7 @@ To go back, run the legacy binary with the original profile name (omit `--profil
 
 The **Native CLI packages** workflow builds a release executable against the pinned sibling commits and locked dependency graph on Linux x86-64, macOS arm64 and Windows x86-64. Each successful job uploads a ZIP and its SHA-256 checksum. The archive includes the executable, this guide, both project license files, the security reporting policy and `build.json`. The manifest records the source revisions, Rust compiler, target, and SHA-256 checksums for the executable and documents. The job runs the extracted binary, opens a new uniquely named profile and verifies that a separate synthetic legacy profile remains intact.
 
-Download the artifact for the platform from a successful workflow run and verify the ZIP against its accompanying checksum before extracting it. These are CI qualification artifacts. The workflow has read-only repository access. Public distribution of a signed or notarized executable is a separate release step.
+Use the **Run workflow** action for the revision you want to qualify. Automatic runs are limited to the branch filters in the workflow. Download your platform’s artifact from a successful run and verify the ZIP against its accompanying checksum before extracting it. These are CI qualification artifacts. The workflow has read-only repository access. Public distribution of a signed or notarized executable is a separate release step.
 
 ### Runtime requirements
 
