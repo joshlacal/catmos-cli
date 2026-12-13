@@ -14,8 +14,10 @@ use catbird_mls::client::{
     PlatformTransport,
 };
 pub use catbird_mls::client::{
-    DeviceRevocationReport, LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedSession,
-    RegisteredDeviceInfo, UploadedConversationAttachment,
+    CreateInviteLinkInput, DeviceRevocationReport, InviteLinkInfo, InviteLinkModeDto,
+    LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedSession,
+    RedeemInviteLinkOutcomeDto, RedeemInviteLinkResult, RegisteredDeviceInfo,
+    UploadedConversationAttachment,
 };
 use catbird_mls::MLSError;
 use rand::Rng as _;
@@ -2174,6 +2176,20 @@ impl CliUnifiedMlsClient {
 
     pub fn replenish_key_packages(&self, count: u32) -> anyhow::Result<u32> {
         Ok(self.sdk.replenish_key_packages(count)?)
+    }
+
+    pub fn create_invite_link(
+        &self,
+        input: CreateInviteLinkInput,
+    ) -> anyhow::Result<InviteLinkInfo> {
+        Ok(self.sdk.create_invite_link(input)?)
+    }
+
+    pub fn redeem_invite_link(
+        &self,
+        raw_url_or_fragment: &str,
+    ) -> anyhow::Result<RedeemInviteLinkResult> {
+        Ok(self.sdk.redeem_invite_link(raw_url_or_fragment)?)
     }
 
     pub fn upload_conversation_attachment(

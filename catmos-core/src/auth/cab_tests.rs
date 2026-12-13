@@ -1,7 +1,7 @@
 //! Exercise the CLI's hosted-callback flow against Petrel's Swift authorization
 //! server and client assertion backend. Set PETREL_E2E_SERVER_BIN_DIR to run.
 use std::{
-    future::{Future, ready},
+    future::{ready, Future},
     net::IpAddr,
     path::Path,
     sync::Arc,
@@ -20,8 +20,8 @@ use petrel::{
 };
 use petrel_core::{Did, Handle};
 use petrel_e2e::{
-    CAB_CLIENT_ID, CAB_REDIRECT, CabClient, DEMO_DID, DEMO_HANDLE, DEMO_SCOPE, ExampleServer,
-    FakePlc, ServerBins, headless_approve,
+    headless_approve, CabClient, ExampleServer, FakePlc, ServerBins, CAB_CLIENT_ID, CAB_REDIRECT,
+    DEMO_DID, DEMO_HANDLE, DEMO_SCOPE,
 };
 use url::Url;
 
@@ -194,10 +194,8 @@ async fn prove_login(issuer: &Url, cab: &Url, rust_consent: bool) {
         DEMO_DID
     );
     restarted.logout(DEMO_DID).await.unwrap();
-    assert!(
-        open_profile(&dir, &plc, cab)
-            .restore_for_did(DEMO_DID)
-            .await
-            .is_err()
-    );
+    assert!(open_profile(&dir, &plc, cab)
+        .restore_for_did(DEMO_DID)
+        .await
+        .is_err());
 }

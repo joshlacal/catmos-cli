@@ -359,10 +359,17 @@ fn convert_event(event: SubscriptionMessage) -> Option<WsEvent> {
                 request_event_id: evt.reset_request_id.to_string(),
                 expected_new_mls_group_id: None,
             },
-            // Invite-link join requests are handled by an approving member;
-            // they carry no epoch or message signal for this client.
-            ProtocolEventPayload::JoinRequestEvent(_) => return None,
-            _ => WsEvent::EpochAdvanced {
+            ProtocolEventPayload::JoinRequestEvent(evt) => WsEvent::EpochAdvanced {
+                convo_id: evt.conversation_id.to_string(),
+                new_epoch: 0,
+            },
+            ProtocolEventPayload::ConversationClosedEvent(_)
+            | ProtocolEventPayload::WelcomeAvailableEvent(_)
+            | ProtocolEventPayload::WelcomeDispositionEvent(_)
+            | ProtocolEventPayload::LeafRecoveryEvent(_)
+            | ProtocolEventPayload::LeaveRequestEvent(_)
+            | ProtocolEventPayload::AccessEndedEvent(_)
+            | ProtocolEventPayload::WatermarkEvent(_) => WsEvent::EpochAdvanced {
                 convo_id: String::new(),
                 new_epoch: 0,
             },
@@ -527,7 +534,13 @@ mod tests {
                 }
             }),
         );
-        assert!(matches!(decode_event(&event), Ok(None)));
+        assert!(matches!(
+            decode_event(&event),
+            Ok(Some(WsEvent::EpochAdvanced { convo_id: id, new_epoch: 0 })) if id == convo_id
+        ));
+        assert!(catbird_mls::client::REQUIRED_LABYRINTH_OAUTH_SCOPES
+            .iter()
+            .any(|scope| scope.contains("collection=blue.catbird.labyrinth.inviteLinkSecret")));
     }
 
     #[tokio::test]

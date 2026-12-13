@@ -1,27 +1,27 @@
 //! Loopback Petrel authorization server, confidential assertion backend and DPoP PDS.
 use std::sync::Arc;
 
-use axum::{Json, Router, routing::get};
+use axum::{routing::get, Json, Router};
 use petrel::rt::BoxFuture;
 use petrel_e2e::{CAB_CLIENT_ID, CAB_REDIRECT, DEMO_DID, DEMO_HANDLE, DEMO_SCOPE};
 use petrel_server::{
-    OAuthServerError,
-    axum::{DpopResourceAuth, DpopVerifierState, cab_router, oauth_router},
+    axum::{cab_router, oauth_router, DpopResourceAuth, DpopVerifierState},
     cab::{
         CabKeyStore, CabServerConfig, CabServerCore, InMemoryCabDeviceStore, InMemoryCabReplayStore,
     },
     clients::{OAuthClientKind, OAuthResolvedClientMetadata, StaticOAuthClientResolver},
     jose::{OAuthJsonWebKeySet, OAuthJwsAlgorithm, OAuthSigningKey},
     oauth::{
-        OAuthAuthorizationServer, OAuthAuthorizationServerConfiguration,
         config::OAuthAccessTokenFormat,
         interface::{
             DefaultOAuthHtmlRenderer, OAuthAccountAuthenticateRequest, OAuthAccountAuthenticating,
             OAuthAuthenticatedAccount,
         },
+        OAuthAuthorizationServer, OAuthAuthorizationServerConfiguration,
     },
     store::{InMemoryOAuthStore, OAuthGrantBinding, OAuthServerStores},
     support::{SystemOAuthClock, SystemOAuthRandomSource},
+    OAuthServerError,
 };
 use serde_json::json;
 use url::Url;

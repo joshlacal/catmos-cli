@@ -912,6 +912,58 @@ impl ChatService {
         Ok(())
     }
 
+    pub async fn create_invite_link(
+        &self,
+        convo_id: &str,
+        mode: crate::unified_client::InviteLinkModeDto,
+        max_uses: Option<u32>,
+        expires_at: Option<String>,
+    ) -> Result<crate::unified_client::InviteLinkInfo> {
+        let unified = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&unified).await;
+        let canonical_id = self
+            .resolve_unified_conversation_id(&unified, convo_id)
+            .await?;
+        let input = crate::unified_client::CreateInviteLinkInput {
+            conversation_id: canonical_id,
+            mode,
+            allowed_dids: None,
+            max_uses,
+            expires_at,
+            replace_invite_link_id: None,
+            preview_title: None,
+            preview_description: None,
+            inviter_handle: None,
+        };
+        let sdk = Arc::clone(unified.sdk());
+        let info = tokio::task::spawn_blocking(move || sdk.create_invite_link(input))
+            .await
+            .map_err(|e| CatmosError::Other(format!("join unified create_invite_link: {e}")))?
+            .map_err(|e| CatmosError::Other(e.to_string()))?;
+        let _ = self.hydrate_unified_conversations(&unified).await;
+        Ok(info)
+    }
+
+    pub async fn redeem_invite_link(
+        &self,
+        raw_url_or_fragment: &str,
+    ) -> Result<crate::unified_client::RedeemInviteLinkResult> {
+        let unified = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&unified).await;
+        let target = raw_url_or_fragment.trim().to_string();
+        let sdk = Arc::clone(unified.sdk());
+        let outcome = tokio::task::spawn_blocking(move || {
+            let redeemed = sdk.redeem_invite_link(&target)?;
+            let _ = sdk.sync();
+            Ok::<_, catbird_mls::MLSError>(redeemed)
+        })
+        .await
+        .map_err(|e| CatmosError::Other(format!("join unified redeem_invite_link: {e}")))?
+        .map_err(|e| CatmosError::Other(e.to_string()))?;
+        let _ = self.hydrate_unified_conversations(&unified).await;
+        Ok(outcome)
+    }
+
     pub async fn remove_member(&self, convo_id: &str, member_did: &str) -> Result<()> {
         let unified = self.require_unified_client().await?;
         self.refresh_unified_bearer(&unified).await;

@@ -2,9 +2,9 @@ name: Native CLI packages
 
 on:
   pull_request:
-    branches: [codex/petrel-catmos-cli-provenance-recovered]
+    branches: [main]
   push:
-    branches: [codex/petrel-catmos-cli-provenance-recovered]
+    branches: [main]
   workflow_dispatch:
 
 permissions:

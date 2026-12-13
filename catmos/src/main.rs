@@ -107,7 +107,11 @@ enum LabyrinthCommands {
     /// Generate and bind a 40-character GF(32) recovery code
     RecoverySetup,
     /// Restore mailbox epoch using a 40-character GF(32) recovery code
-    RecoveryRestore,
+    RecoveryRestore {
+        /// Read the 40-character recovery code from standard input instead of /dev/tty
+        #[arg(long)]
+        stdin: bool,
+    },
     /// Generate a 6-digit hybrid PQ (CPace + ML-KEM-768) One-Time Code
     OtcInitiate,
     /// Complete 6-digit hybrid PQ (CPace + ML-KEM-768) One-Time Code pairing
@@ -219,6 +223,29 @@ enum ConvoCommands {
         admin: bool,
         #[arg(long)]
         moderator: bool,
+    },
+    /// Create a cryptographic group invite link (`https://catbird.blue/join#...`).
+    CreateInvite {
+        convo: String,
+        /// Admission mode (`open` or `approval-required`).
+        #[arg(long, default_value = "open")]
+        mode: String,
+        /// Optional maximum redemption count.
+        #[arg(long)]
+        max_uses: Option<u32>,
+        /// Optional ISO-8601 UTC expiration timestamp (`YYYY-MM-DDTHH:MM:SS.sssZ`).
+        #[arg(long)]
+        expires_at: Option<String>,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Redeem a cryptographic group invite link (`https://catbird.blue/join#...` or `#...` fragment).
+    RedeemInvite {
+        url: String,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -828,6 +855,53 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 };
                 println!("Promoted {did} to {role} in {convo}");
             }
+
+            ConvoCommands::CreateInvite {
+                convo,
+                mode,
+                max_uses,
+                expires_at,
+                json,
+            } => {
+                let parsed_mode = match mode.trim() {
+                    "open" => catmos_core::unified_client::InviteLinkModeDto::Open,
+                    "approval-required" | "approvalRequired" => {
+                        catmos_core::unified_client::InviteLinkModeDto::ApprovalRequired
+                    }
+                    other => anyhow::bail!(
+                        "Unsupported invite mode `{other}` (expected `open` or `approval-required`)"
+                    ),
+                };
+                let svc = init_service().await?;
+                svc.fetch_conversations().await?;
+                let convo_id = svc.resolve_convo(&convo).await?;
+                let info = svc
+                    .create_invite_link(&convo_id, parsed_mode, max_uses, expires_at)
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string(&info)?);
+                } else if let Some(ref url) = info.invite_url {
+                    println!("{url}");
+                } else {
+                    println!(
+                        "Created invite link {} for conversation {}",
+                        info.invite_link_id, info.conversation_id
+                    );
+                }
+            }
+
+            ConvoCommands::RedeemInvite { url, json } => {
+                let svc = init_service().await?;
+                let result = svc.redeem_invite_link(&url).await?;
+                if json {
+                    println!("{}", serde_json::to_string(&result)?);
+                } else {
+                    println!(
+                        "Redeemed invite link {} for conversation {} (outcome={:?})",
+                        result.invite_link_id, result.conversation_id, result.outcome
+                    );
+                }
+            }
         },
 
         // ── Devices ──────────────────────────────────────────────────────
@@ -1159,8 +1233,15 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     let code = client.setup_recovery_code()?;
                     println!("40-character GF(32) Labyrinth recovery code:\n{code}");
                 }
-                LabyrinthCommands::RecoveryRestore => {
-                    let code = rpassword::prompt_password("Labyrinth recovery code: ")?;
+                LabyrinthCommands::RecoveryRestore { stdin } => {
+                    let code = if stdin {
+                        use std::io::BufRead as _;
+                        let mut line = String::new();
+                        std::io::stdin().lock().read_line(&mut line)?;
+                        line.trim().to_string()
+                    } else {
+                        rpassword::prompt_password("Labyrinth recovery code: ")?
+                    };
                     let client = open_unified_for_did(&config, &did).await?;
                     let status = client.restore_recovery_code(&code)?;
                     println!("Restored Labyrinth mailbox to epoch {}", status.epoch_seq);
@@ -1289,4 +1370,76 @@ async fn main() -> anyhow::Result<()> {
         }
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_convo_create_invite_and_redeem_invite() {
+        let create = Cli::try_parse_from([
+            "catmos",
+            "--profile",
+            "alice",
+            "convo",
+            "create-invite",
+            "11111111-1111-4111-8111-111111111111",
+            "--mode",
+            "approval-required",
+            "--max-uses",
+            "5",
+            "--json",
+        ])
+        .expect("parse convo create-invite");
+        assert_eq!(create.profile.as_deref(), Some("alice"));
+        match create.command {
+            Some(Commands::Convo(ConvoCommands::CreateInvite {
+                convo,
+                mode,
+                max_uses,
+                expires_at,
+                json,
+            })) => {
+                assert_eq!(convo, "11111111-1111-4111-8111-111111111111");
+                assert_eq!(mode, "approval-required");
+                assert_eq!(max_uses, Some(5));
+                assert!(expires_at.is_none());
+                assert!(json);
+            }
+            _ => panic!("expected ConvoCommands::CreateInvite"),
+        }
+
+        let redeem = Cli::try_parse_from([
+            "catmos",
+            "convo",
+            "redeem-invite",
+            "https://catbird.blue/join#v1.testfragment",
+            "--json",
+        ])
+        .expect("parse convo redeem-invite");
+        match redeem.command {
+            Some(Commands::Convo(ConvoCommands::RedeemInvite { url, json })) => {
+                assert_eq!(url, "https://catbird.blue/join#v1.testfragment");
+                assert!(json);
+            }
+            _ => panic!("expected ConvoCommands::RedeemInvite"),
+        }
+
+        let restore = Cli::try_parse_from([
+            "catmos",
+            "--profile",
+            "restore-c2",
+            "labyrinth",
+            "recovery-restore",
+            "--stdin",
+        ])
+        .expect("parse labyrinth recovery-restore --stdin");
+        match restore.command {
+            Some(Commands::Labyrinth(LabyrinthCommands::RecoveryRestore { stdin })) => {
+                assert!(stdin);
+            }
+            _ => panic!("expected LabyrinthCommands::RecoveryRestore"),
+        }
+    }
 }
