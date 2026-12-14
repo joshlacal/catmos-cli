@@ -21,8 +21,9 @@ use http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use petrel::identity::{HickoryResolver, IdentityOptions, IdentityResolver};
 use petrel::net::{ReqwestTransport, SharedTransport};
 use petrel::oauth::{
-    ClientAuth, OAuthClient, OAuthConfig, OAuthIdentityAdapter, OAuthIdentityResolver,
-    OAuthStartOptions, OAuthTarget, PendingOAuthFlow,
+    ClientAuth, DeviceDelegationRequest, DeviceDelegationResponse, EphemeralDpopKey, OAuthClient,
+    OAuthConfig, OAuthError, OAuthIdentityAdapter, OAuthIdentityResolver, OAuthStartOptions,
+    OAuthTarget, PendingOAuthFlow, PreparedDeviceDelegationKey, RedeemDeviceDelegationOptions,
 };
 use petrel::service_auth::ServiceRef;
 use petrel::storage::{FileSecretStore, SessionStore};
@@ -51,6 +52,7 @@ pub struct CabAuth {
     transport: SharedTransport,
     client: Arc<OAuthClient>,
     store: SessionStore,
+    client_id: String,
     redirect_uri: Url,
     allow_loopback: bool,
 }
@@ -89,7 +91,7 @@ impl CabAuth {
             client_id: client_id.clone(),
         };
         let config = OAuthConfig::new(
-            client_id,
+            client_id.clone(),
             redirect_uri.clone(),
             &oauth_scope(&delivery_did),
             authentication,
@@ -106,16 +108,18 @@ impl CabAuth {
             Arc::new(OAuthIdentityAdapter::new(resolver)),
             store,
             config,
+            client_id,
             redirect_uri,
             false,
         )
     }
 
-    fn assemble(
+    pub(crate) fn assemble(
         transport: SharedTransport,
         identity: Arc<dyn OAuthIdentityResolver>,
         store: SessionStore,
         config: OAuthConfig,
+        client_id: String,
         redirect_uri: Url,
         allow_loopback: bool,
     ) -> Result<Self> {
@@ -124,9 +128,82 @@ impl CabAuth {
             client: Arc::new(client),
             transport,
             store,
+            client_id,
             redirect_uri,
             allow_loopback,
         })
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    pub fn oauth_client(&self) -> &Arc<OAuthClient> {
+        &self.client
+    }
+
+    pub async fn prepare_device_delegation_key(&self) -> Result<PreparedDeviceDelegationKey> {
+        Ok(self.client.prepare_device_delegation_key().await?)
+    }
+
+    pub async fn discard_device_delegation_key(
+        &self,
+        key: &PreparedDeviceDelegationKey,
+    ) -> Result<()> {
+        Ok(self.client.discard_device_delegation_key(key).await?)
+    }
+
+    pub async fn supports_device_delegation(&self, did: &str) -> Result<bool> {
+        let parsed = Did::parse(did)?;
+        Ok(self.client.supports_device_delegation(&parsed).await?)
+    }
+
+    /// Requests a single-use delegated authorization code from the account's AS when
+    /// `atproto_device_delegation_endpoint` is advertised; returns `Ok(None)` when the AS
+    /// does not support device delegation so callers fall back cleanly to standard OAuth.
+    pub async fn request_device_delegation(
+        &self,
+        did: &str,
+        request: DeviceDelegationRequest<'_>,
+    ) -> Result<Option<DeviceDelegationResponse>> {
+        let parsed = Did::parse(did)?;
+        match self
+            .client
+            .request_device_delegation(&parsed, request)
+            .await
+        {
+            Ok(resp) => Ok(Some(resp)),
+            Err(OAuthError::DeviceDelegationUnsupported) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub async fn redeem_device_delegation(
+        &self,
+        code: &str,
+        issuer: &str,
+        key: &PreparedDeviceDelegationKey,
+        options: RedeemDeviceDelegationOptions<'_>,
+    ) -> Result<CabAccount> {
+        let session = self
+            .client
+            .redeem_device_delegation(code, issuer, key, options)
+            .await?;
+        self.restore_for_did(session.did.as_str()).await
+    }
+
+    pub async fn redeem_device_delegation_with_ephemeral_key(
+        &self,
+        code: &str,
+        issuer: &str,
+        key: &EphemeralDpopKey,
+        options: RedeemDeviceDelegationOptions<'_>,
+    ) -> Result<CabAccount> {
+        let session = self
+            .client
+            .redeem_device_delegation_with_ephemeral_key(code, issuer, key, options)
+            .await?;
+        self.restore_for_did(session.did.as_str()).await
     }
 
     async fn begin_login(&self, identifier: &str, port: u16) -> Result<PendingOAuthFlow> {
@@ -411,6 +488,34 @@ fn open_store(profile_root: &Path) -> Result<SessionStore> {
 #[cfg(test)]
 mod registration_tests {
     use super::*;
+
+    #[test]
+    fn oauth_scope_uses_partridge_namespaces_with_full_mailbox_keys_crud_and_invite_secret() {
+        let scope = oauth_scope(&Did::parse(HOME_DS_DID).unwrap());
+        let legacy_prefix = concat!("blue.catbird.", "labyrinth.");
+        assert!(
+            !scope.contains(legacy_prefix),
+            "OAuth scope must not contain retired legacy NSIDs: {scope}"
+        );
+        assert!(
+            scope
+                .split_ascii_whitespace()
+                .any(|s| s == "repo:blue.catbird.partridge.mailboxKeys"),
+            "mailboxKeys repo scope must grant full CRUD (unparameterized): {scope}"
+        );
+        assert!(
+            scope.contains("collection=blue.catbird.partridge.inviteLinkSecret"),
+            "mailbox space scope must include blue.catbird.partridge.inviteLinkSecret: {scope}"
+        );
+        assert!(
+            scope.contains("space:blue.catbird.partridge.mailbox?"),
+            "missing partridge mailbox space scope: {scope}"
+        );
+        assert!(
+            scope.contains("space:blue.catbird.partridge.conversation?"),
+            "missing partridge conversation space scope: {scope}"
+        );
+    }
 
     #[test]
     #[ignore = "set CATMOS_CAB_CLIENT_METADATA to the registered OAuth client metadata JSON"]

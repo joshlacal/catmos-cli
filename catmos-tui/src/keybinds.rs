@@ -9,6 +9,9 @@ pub enum Action {
     NewConvo,
     JoinConvo,
     CommandPalette,
+    ApprovePendingDevice,
+    RevokeAlertDevice,
+    InspectPeerRepin,
     NextConvo,
     PrevConvo,
     SendMessage,
@@ -40,6 +43,9 @@ pub fn map_key(key: KeyEvent) -> Action {
         KeyCode::Char('n') if ctrl => Action::NewConvo,
         KeyCode::Char('j') if ctrl => Action::JoinConvo,
         KeyCode::Char('k') if ctrl => Action::CommandPalette,
+        KeyCode::Char('a') if ctrl => Action::ApprovePendingDevice,
+        KeyCode::Char('x') if ctrl => Action::RevokeAlertDevice,
+        KeyCode::Char('r') if ctrl => Action::InspectPeerRepin,
 
         // ── Tab navigation ──────────────────────────────────────────
         KeyCode::BackTab => Action::PrevConvo,

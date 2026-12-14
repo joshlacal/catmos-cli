@@ -5,6 +5,8 @@ pub mod chat;
 pub mod error;
 pub mod mls;
 mod native_keyring;
+pub mod qr;
+pub mod qr_login;
 pub mod recovery;
 pub mod storage;
 pub mod types;

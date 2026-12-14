@@ -3,6 +3,44 @@ use std::sync::Arc;
 
 use catmos_core::chat::service::ChatService;
 use catmos_core::types::{Conversation, Message};
+use catmos_core::unified_client::{
+    PeerRepinProposalInfo, PlatformChangeEvent, RegisteredDeviceInfo,
+};
+
+/// Severity of the persistent top-level security alert banner (`P0 S4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityBannerSeverity {
+    Critical,
+    Warning,
+}
+
+/// Persistent, non-dismissible top-level security alert summary rendered above the chat viewport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityBannerSummary {
+    pub severity: SecurityBannerSeverity,
+    pub headline: String,
+    pub action_hint: String,
+    pub first_approvable_device_id: Option<String>,
+    pub first_revocable_device_id: Option<String>,
+}
+
+/// Severity of an inline conversation security notice (`P0 S4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineNoticeSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+/// Non-blocking inline security notice rendered inside a conversation timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineSecurityNotice {
+    pub timestamp: String,
+    pub severity: InlineNoticeSeverity,
+    pub text: String,
+    pub action_hint: Option<String>,
+    pub repin_peer_did: Option<String>,
+}
 
 /// Which screen the TUI is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +90,27 @@ pub struct App {
 
     /// Human-readable operation state shown in the status bar.
     pub status: String,
+
+    /// Unified registered account devices (`mls-ds` + PDS CARv1 + firehose witness).
+    pub registered_devices: Vec<RegisteredDeviceInfo>,
+
+    /// True while this local device is `pending_approval`.
+    pub local_device_pending_approval: bool,
+
+    /// Live `UnrecognizedOwnDeviceDetected` alerts (`(device_id, status)`).
+    pub unrecognized_device_alerts: Vec<(String, String)>,
+
+    /// Live `UnexpectedOwnLeafAdded` alerts (`(conversation_id, device_id)`).
+    pub unexpected_own_leaves: Vec<(String, String)>,
+
+    /// Non-blocking inline notices per conversation (peer new device, peer key change, unexpected leaf).
+    pub inline_security_notices: HashMap<String, Vec<InlineSecurityNotice>>,
+
+    /// Peer DIDs whose `#atproto` key changed or failed witness verification (`PeerIdentityKeyChanged`).
+    pub peer_key_changed_dids: Vec<String>,
+
+    /// Non-blocking peer re-pin proposal currently being inspected in the TUI.
+    pub pending_repin_proposal: Option<PeerRepinProposalInfo>,
 }
 
 impl App {
@@ -74,7 +133,322 @@ impl App {
             should_quit: false,
             handle_cache: HashMap::new(),
             status: "ready".to_string(),
+            registered_devices: Vec::new(),
+            local_device_pending_approval: false,
+            unrecognized_device_alerts: Vec::new(),
+            unexpected_own_leaves: Vec::new(),
+            inline_security_notices: HashMap::new(),
+            peer_key_changed_dids: Vec::new(),
+            pending_repin_proposal: None,
         }
+    }
+
+    /// Refresh device inventory and reconcile live `UnrecognizedOwnDeviceDetected` alerts.
+    pub fn update_device_inventory(
+        &mut self,
+        devices: Vec<RegisteredDeviceInfo>,
+        local_pending: bool,
+    ) {
+        self.local_device_pending_approval = local_pending
+            || devices
+                .iter()
+                .any(|d| d.is_current_device && d.status == "pending_approval");
+        self.unrecognized_device_alerts.retain(|(dev_id, _)| {
+            devices.iter().any(|d| {
+                &d.device_id == dev_id
+                    && (d.unrecognized
+                        || matches!(
+                            d.status.as_str(),
+                            "pds_only" | "witness_only" | "pending_approval"
+                        ))
+            })
+        });
+        self.registered_devices = devices;
+    }
+
+    /// Process a `PlatformChangeEvent` from `CatbirdMlsClient` (`P0 S4`).
+    pub fn apply_platform_change_event(&mut self, event: PlatformChangeEvent) {
+        let now = chrono::Utc::now().format("%H:%M").to_string();
+        match event {
+            PlatformChangeEvent::UnrecognizedOwnDeviceDetected { device_id, status } => {
+                if let Some(existing) = self
+                    .unrecognized_device_alerts
+                    .iter_mut()
+                    .find(|(id, _)| id == &device_id)
+                {
+                    existing.1 = status;
+                } else {
+                    self.unrecognized_device_alerts.push((device_id, status));
+                }
+            }
+            PlatformChangeEvent::UnexpectedOwnLeafAdded {
+                conversation_id,
+                device_id,
+            } => {
+                if !self
+                    .unexpected_own_leaves
+                    .iter()
+                    .any(|(c, d)| c == &conversation_id && d == &device_id)
+                {
+                    self.unexpected_own_leaves
+                        .push((conversation_id.clone(), device_id.clone()));
+                }
+                let short_dev = short_id(&device_id);
+                let notice = InlineSecurityNotice {
+                    timestamp: now,
+                    severity: InlineNoticeSeverity::Critical,
+                    text: format!(
+                        "SECURITY ALERT: Unexpected own device leaf ({short_dev}) added to this group"
+                    ),
+                    action_hint: Some(format!("Revoke: `catmos device remove {device_id}`")),
+                    repin_peer_did: None,
+                };
+                self.push_inline_notice(&conversation_id, notice);
+            }
+            PlatformChangeEvent::PeerDeviceAdded {
+                conversation_id,
+                peer_did,
+                device_id,
+            } => {
+                let peer = self.display_name(&peer_did);
+                let short_dev = short_id(&device_id);
+                let notice = InlineSecurityNotice {
+                    timestamp: now,
+                    severity: InlineNoticeSeverity::Info,
+                    text: format!("{peer} added a new device ({short_dev}) — non-blocking"),
+                    action_hint: Some(format!(
+                        "Verify or run `catmos partridge peer-repin {peer_did}`"
+                    )),
+                    repin_peer_did: Some(peer_did),
+                };
+                self.push_inline_notice(&conversation_id, notice);
+            }
+            PlatformChangeEvent::PeerIdentityKeyChanged { peer_did } => {
+                if !self.peer_key_changed_dids.iter().any(|d| d == &peer_did) {
+                    self.peer_key_changed_dids.push(peer_did.clone());
+                }
+                let peer = self.display_name(&peer_did);
+                let target_convos: Vec<String> = self
+                    .conversations
+                    .iter()
+                    .filter(|c| c.members.iter().any(|m| m.user_did == peer_did))
+                    .map(|c| c.conversation_id.clone())
+                    .collect();
+                let notice = InlineSecurityNotice {
+                    timestamp: now,
+                    severity: InlineNoticeSeverity::Warning,
+                    text: format!(
+                        "{peer}'s safety key changed (or witness anomaly detected) — non-blocking"
+                    ),
+                    action_hint: Some(format!(
+                        "Press Ctrl+R or run `catmos partridge peer-repin {peer_did}`"
+                    )),
+                    repin_peer_did: Some(peer_did),
+                };
+                for cid in target_convos {
+                    self.push_inline_notice(&cid, notice.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_inline_notice(&mut self, conversation_id: &str, notice: InlineSecurityNotice) {
+        let list = self
+            .inline_security_notices
+            .entry(conversation_id.to_string())
+            .or_default();
+        if !list.iter().any(|existing| existing.text == notice.text) {
+            list.push(notice);
+        }
+    }
+
+    /// Compute the persistent, non-dismissible top-level security alert banner (`P0 S4`).
+    /// Returns `None` only when local device is active and all sibling devices are recognized.
+    pub fn security_banner(&self) -> Option<SecurityBannerSummary> {
+        // 1. Unexpected own leaf merged into a group.
+        if let Some((convo_id, dev_id)) = self.unexpected_own_leaves.first() {
+            return Some(SecurityBannerSummary {
+                severity: SecurityBannerSeverity::Critical,
+                headline: format!(
+                    "SECURITY ALERT: Unexpected own MLS leaf {} added in convo {}",
+                    short_id(dev_id),
+                    short_id(convo_id)
+                ),
+                action_hint: format!(
+                    "Non-dismissible until revoked · Press Ctrl+X or run `catmos device remove {dev_id}`"
+                ),
+                first_approvable_device_id: None,
+                first_revocable_device_id: Some(dev_id.clone()),
+            });
+        }
+
+        // 2. Unrecognized, `pds_only`, or `witness_only` sibling devices (inventory or live events).
+        let unrec_device = self
+            .registered_devices
+            .iter()
+            .find(|d| d.unrecognized || matches!(d.status.as_str(), "pds_only" | "witness_only"))
+            .map(|d| (d.device_id.clone(), d.status.clone()))
+            .or_else(|| {
+                self.unrecognized_device_alerts
+                    .iter()
+                    .find(|(_, status)| status != "pending_approval")
+                    .cloned()
+            });
+        if let Some((dev_id, status)) = unrec_device {
+            let detail = match status.as_str() {
+                "pds_only" => "PDS-only ghost device",
+                "witness_only" => "witness split-view ghost device",
+                _ => "unrecognized sibling device",
+            };
+            return Some(SecurityBannerSummary {
+                severity: SecurityBannerSeverity::Critical,
+                headline: format!(
+                    "SECURITY ALERT: {} {} ({status}) detected on your account!",
+                    detail,
+                    short_id(&dev_id)
+                ),
+                action_hint: format!(
+                    "Non-dismissible until resolved · Press Ctrl+X or run `catmos device remove {dev_id}`"
+                ),
+                first_approvable_device_id: None,
+                first_revocable_device_id: Some(dev_id),
+            });
+        }
+
+        // 3. Sibling device awaiting approval (`pending_approval`).
+        let pending_sibling = self
+            .registered_devices
+            .iter()
+            .find(|d| !d.is_current_device && d.status == "pending_approval")
+            .map(|d| d.device_id.clone())
+            .or_else(|| {
+                self.unrecognized_device_alerts
+                    .iter()
+                    .find(|(_, status)| status == "pending_approval")
+                    .map(|(id, _)| id.clone())
+            });
+        if let Some(dev_id) = pending_sibling {
+            return Some(SecurityBannerSummary {
+                severity: SecurityBannerSeverity::Critical,
+                headline: format!(
+                    "SECURITY ALERT: New sibling device {} is pending approval",
+                    short_id(&dev_id)
+                ),
+                action_hint: format!(
+                    "Ctrl+A approve (`catmos device approve {dev_id}`) · Ctrl+X revoke (`catmos device remove {dev_id}`)"
+                ),
+                first_approvable_device_id: Some(dev_id.clone()),
+                first_revocable_device_id: Some(dev_id),
+            });
+        }
+
+        // 4. Local device itself is `pending_approval`.
+        let local_dev_id = self
+            .registered_devices
+            .iter()
+            .find(|d| d.is_current_device)
+            .map(|d| d.device_id.as_str());
+        if self.local_device_pending_approval
+            || self
+                .registered_devices
+                .iter()
+                .any(|d| d.is_current_device && d.status == "pending_approval")
+        {
+            let target = local_dev_id.unwrap_or("<device-id>");
+            return Some(SecurityBannerSummary {
+                severity: SecurityBannerSeverity::Critical,
+                headline: "SECURITY ALERT: This device is PENDING APPROVAL (limited chat access)"
+                    .to_string(),
+                action_hint: format!(
+                    "Approve from an active sibling (`catmos device approve {target}`) or pair via `catmos partridge otc-start`"
+                ),
+                first_approvable_device_id: None,
+                first_revocable_device_id: None,
+            });
+        }
+
+        // 5. Delivery service unavailable (`ds_unavailable`, PDS-verified fallback).
+        if self
+            .registered_devices
+            .iter()
+            .any(|d| d.status == "ds_unavailable")
+        {
+            return Some(SecurityBannerSummary {
+                severity: SecurityBannerSeverity::Warning,
+                headline:
+                    "WARNING: Home delivery service unavailable (device inventory verified from PDS only)"
+                        .to_string(),
+                action_hint:
+                    "Verify devices with `catmos device list` once the delivery service is reachable"
+                        .to_string(),
+                first_approvable_device_id: None,
+                first_revocable_device_id: None,
+            });
+        }
+
+        None
+    }
+
+    pub fn has_security_banner(&self) -> bool {
+        self.security_banner().is_some()
+    }
+
+    /// Return all inline security notices applicable to the currently active conversation.
+    pub fn active_inline_security_notices(&self) -> Vec<InlineSecurityNotice> {
+        let mut out = Vec::new();
+        if let Some(convo) = self.active_conversation() {
+            if let Some(list) = self.inline_security_notices.get(&convo.conversation_id) {
+                out.extend(list.iter().cloned());
+            }
+            for peer_did in &self.peer_key_changed_dids {
+                let peer_in_convo = convo.members.is_empty()
+                    || convo.members.iter().any(|m| &m.user_did == peer_did);
+                if peer_in_convo
+                    && !out
+                        .iter()
+                        .any(|n| n.repin_peer_did.as_deref() == Some(peer_did.as_str()))
+                {
+                    let peer = self.display_name(peer_did);
+                    out.push(InlineSecurityNotice {
+                        timestamp: chrono::Utc::now().format("%H:%M").to_string(),
+                        severity: InlineNoticeSeverity::Warning,
+                        text: format!(
+                            "{peer}'s safety key changed (or witness anomaly detected) — non-blocking"
+                        ),
+                        action_hint: Some(format!(
+                            "Press Ctrl+R or run `catmos partridge peer-repin {peer_did}`"
+                        )),
+                        repin_peer_did: Some(peer_did.clone()),
+                    });
+                }
+            }
+        }
+        if let Some(ref proposal) = self.pending_repin_proposal {
+            out.push(InlineSecurityNotice {
+                timestamp: chrono::Utc::now().format("%H:%M").to_string(),
+                severity: InlineNoticeSeverity::Warning,
+                text: format!(
+                    "Re-pin proposal for {}: epoch {} safety number {}",
+                    self.display_name(&proposal.did),
+                    proposal.offered_seq,
+                    proposal.safety_number,
+                ),
+                action_hint: Some(format!(
+                    "Run `catmos partridge peer-repin {}` to confirm",
+                    proposal.did
+                )),
+                repin_peer_did: Some(proposal.did.clone()),
+            });
+        }
+        out
+    }
+
+    /// First peer DID needing re-pin review in the active conversation, if any.
+    pub fn active_repin_candidate_did(&self) -> Option<String> {
+        self.active_inline_security_notices()
+            .into_iter()
+            .find_map(|n| n.repin_peer_did)
     }
 
     /// The currently active conversation, if any.
@@ -180,4 +554,8 @@ impl App {
     pub fn set_status(&mut self, status: impl Into<String>) {
         self.status = status.into();
     }
+}
+
+fn short_id(id: &str) -> &str {
+    &id[..12.min(id.len())]
 }

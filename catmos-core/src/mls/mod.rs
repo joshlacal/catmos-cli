@@ -1,6 +1,6 @@
 //! Keyring-backed SQLCipher key helper and MLS constants for `catmos-cli`.
 //!
-//! All live MLS group state, epoch progression, recovery, and Labyrinth sync
+//! All live MLS group state, epoch progression, recovery, and Partridge sync
 //! execute inside `catbird_mls::client::CatbirdMlsClient` (`crate::unified_client`).
 
 use sha2::{Digest, Sha256};
@@ -14,7 +14,7 @@ pub const KEY_PACKAGE_TARGET: u64 = 25;
 pub const KEY_PACKAGE_LOW_THRESHOLD: u64 = 10;
 
 pub(crate) fn is_delivery_service_method(nsid: &str) -> bool {
-    nsid.starts_with("blue.catbird.chat.") || nsid.starts_with("blue.catbird.labyrinth.")
+    nsid.starts_with("blue.catbird.chat.") || nsid.starts_with("blue.catbird.partridge.")
 }
 
 pub(crate) async fn mint_delivery_service_token(
