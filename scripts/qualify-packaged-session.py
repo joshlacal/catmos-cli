@@ -22,6 +22,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 ACTOR = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
 HANDLE = "package-user.example"
 AUDIENCE = "did:web:package-delivery.example"
+# Matches catbird-mls INITIAL_ENROLLMENT_KEY_PACKAGE_REPLENISH_COUNT (plus 2 inline enrollDevice packages).
+INITIAL_REPLENISH_COUNT = 16
 SCOPES = ["atproto", "blob:*/*", "repo:blue.catbird.labyrinth.mailboxKeys",
           "repo:blue.catbird.chat.device?action=create", "repo:blue.catbird.chat.deviceRevocation?action=create",
           "space:blue.catbird.labyrinth.mailbox?collection=*&manage=create&manage=delete",
@@ -115,7 +117,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.answer(200, {"device": server.device})
             elif nsid.endswith(".replenishKeyPackages"):
                 packages = body["signedRequest"]["body"]["keyPackages"]
-                assert len(packages) == 4 and all(decode(p["keyPackageRef"]) for p in packages)
+                assert len(packages) == INITIAL_REPLENISH_COUNT and all(decode(p["keyPackageRef"]) for p in packages)
                 server.uploads += len(packages)
                 self.answer(200, {"acceptedCount": len(packages)})
             elif nsid.endswith(".publishDirectRequestKeys"):
@@ -190,10 +192,10 @@ def run_session(binary, gateway):
         stderr_reader.join(2)
     assert HANDLE in command("accounts")
     registered = command("device", "register")
-    assert gateway.device["deviceId"] in registered and gateway.uploads == 4
+    assert gateway.device["deviceId"] in registered and gateway.uploads == INITIAL_REPLENISH_COUNT
     assert set(gateway.records) == {"blue.catbird.chat.declaration", "blue.catbird.chat.device"}
-    assert "Key packages: 6/" in command("key-package", "status") and gateway.reads > 0
-    assert gateway.device["deviceId"] in command("device", "register") and gateway.uploads == 4
+    assert f"Key packages: {INITIAL_REPLENISH_COUNT + 2}/" in command("key-package", "status") and gateway.reads > 0
+    assert gateway.device["deviceId"] in command("device", "register") and gateway.uploads == INITIAL_REPLENISH_COUNT
     print("Packaged CLI opened a fresh profile, signed in through the local gateway, enrolled an active device, "
           "published both repository records, uploaded key packages, and signed its inventory request after restart.")
 
