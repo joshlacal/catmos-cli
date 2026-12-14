@@ -38,6 +38,7 @@ chrono = "0.4.45"
 hex = "0.4.3"
 ulid = { workspace = true }
 sha2 = "0.11.1"
+subtle = "2.6"
 reqwest = { version = "0.13.5", features = ["query", "json"] }
 rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
 axum = "0.8.9"

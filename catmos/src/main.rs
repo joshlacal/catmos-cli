@@ -1747,6 +1747,27 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     let transport = CliPlatformTransport::new();
                     let session =
                         QrLinkResponderSession::accept_qr_payload(&transport, &raw_payload)?;
+                    // Only resolve an explicit `--target-device-id` sibling before prompting.
+                    // Never implicitly auto-select `pending[0]` (S2/S4 ghost-device defense).
+                    let explicit_target = if let Some(ref target_id) = target_device_id {
+                        let devices = match client.list_devices() {
+                            Ok(list) => list,
+                            Err(err) => {
+                                session.abort(&transport);
+                                return Err(err);
+                            }
+                        };
+                        match devices.into_iter().find(|d| &d.device_id == target_id) {
+                            Some(dev) => Some(dev),
+                            None => {
+                                session.abort(&transport);
+                                anyhow::bail!("Target device {target_id} not found in device list");
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
                     println!("New device requesting link:");
                     println!(
                         "  Device label: {}",
@@ -1756,6 +1777,14 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         println!("  Client ID:    {cid}");
                     }
                     println!("  DPoP jkt:     {}", session.jkt_new());
+                    if let Some(ref target) = explicit_target {
+                        println!(
+                            "  Target device: {} ({}, status={})",
+                            target.device_id,
+                            target.device_name.as_deref().unwrap_or("<unnamed>"),
+                            target.status
+                        );
+                    }
 
                     if !yes {
                         eprint!("Approve linking this device to {did}? [y/N]: ");
@@ -1779,6 +1808,15 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                             line.trim().to_string()
                         }
                     };
+
+                    // Verify 2-digit check code in constant time BEFORE minting any AS delegated
+                    // auth code or signing any Partridge sibling approval (P2 draft §4.4).
+                    if !session.verify_check_code(&entered_code) {
+                        session.abort(&transport);
+                        anyhow::bail!(
+                            "2-digit check code mismatch — aborted linking and destroyed relay channel without minting delegation or approving any device."
+                        );
+                    }
 
                     // Probe `.well-known/oauth-authorization-server` via Petrel when using CAB OAuth.
                     let delegation = match &auth_method {
@@ -1805,43 +1843,21 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         _ => None,
                     };
 
-                    // Build optional PartridgeAppHandoff when a pending sibling device is targeted.
-                    let app_handoff = if let Some(ref target_id) = target_device_id {
-                        let devices = client.list_devices()?;
-                        let target = devices
-                            .iter()
-                            .find(|d| &d.device_id == target_id)
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "Target device {target_id} not found in device list"
-                                )
-                            })?;
-                        Some(build_partridge_app_handoff(
+                    // Build PartridgeAppHandoff ONLY when `--target-device-id` was explicitly
+                    // specified and confirmed above (never auto-approve an unconfirmed pending device).
+                    let app_handoff = if let Some(ref target) = explicit_target {
+                        match build_partridge_app_handoff(
                             &client,
                             &target.device_id,
                             &target.signature_public_key,
                             target.auth_generation,
                             None,
-                        )?)
-                    } else if let Ok(devices) = client.list_devices() {
-                        let pending: Vec<_> = devices
-                            .iter()
-                            .filter(|d| {
-                                !d.is_current_device
-                                    && d.status == "pending_approval"
-                                    && d.signature_public_key.len() == 32
-                            })
-                            .collect();
-                        if pending.len() == 1 {
-                            Some(build_partridge_app_handoff(
-                                &client,
-                                &pending[0].device_id,
-                                &pending[0].signature_public_key,
-                                pending[0].auth_generation,
-                                None,
-                            )?)
-                        } else {
-                            None
+                        ) {
+                            Ok(handoff) => Some(handoff),
+                            Err(err) => {
+                                session.abort(&transport);
+                                return Err(err);
+                            }
                         }
                     } else {
                         None

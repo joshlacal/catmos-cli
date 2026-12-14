@@ -252,6 +252,15 @@ impl QrLinkResponderSession {
         self.responder.check_code()
     }
 
+    /// Verify the user-entered 2-digit check code in constant time BEFORE minting any
+    /// delegated OAuth code on the AS or signing any Partridge sibling approval (P2 draft §4.4).
+    pub fn verify_check_code(&self, entered_check_code: &str) -> bool {
+        use subtle::ConstantTimeEq as _;
+        let entered = entered_check_code.trim().as_bytes();
+        let expected = self.responder.check_code().as_bytes();
+        entered.len() == expected.len() && bool::from(entered.ct_eq(expected))
+    }
+
     pub fn channel_url(&self) -> &str {
         &self.channel_url
     }
@@ -783,6 +792,14 @@ mod tests {
             .await
             .unwrap();
         let wrong_code = format!("{:02}", (good_code.parse::<u32>().unwrap() + 1) % 100);
+        // Pre-delegation constant-time check gate must accept the matching code (trimmed)
+        // and reject wrong/malformed codes before any AS call or SQLCipher write.
+        assert!(responder.verify_check_code(&good_code));
+        assert!(responder.verify_check_code(&format!("  {good_code}\n")));
+        assert!(!responder.verify_check_code(&wrong_code));
+        assert!(!responder.verify_check_code(""));
+        assert!(!responder.verify_check_code(&format!("{good_code}0")));
+
         let bundle = build_handoff_bundle("did:plc:z72i7hdynmk6r22z27h6tvur", None, None);
 
         let err = responder
