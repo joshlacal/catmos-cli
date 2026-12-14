@@ -1,9 +1,8 @@
-//! P2 CLI QR Login & Existing-Device Linking (`atproto-device-delegation-rendezvous-draft.md`).
+//! P2 CLI Hybrid-PQ QR Partridge Linking (`docs/specs/partridge-stateless-qr-rendezvous.md`).
 //!
 //! Orchestrates the 3-stage hybrid PQ (`ML-KEM-768 + X25519`) QR rendezvous handshake over an
-//! untrusted stateless relay (`POST /rendezvous`, `GET/PUT/DELETE /rendezvous/:id`) combined
-//! with optional `.well-known`-discoverable ATProto OAuth AS device delegation (`Petrel`) and
-//! Partridge sibling-leaf / epoch-root E2EE handoff.
+//! untrusted stateless relay (`POST /rendezvous`, `GET/PUT/DELETE /rendezvous/:id`) for
+//! Partridge sibling-leaf / epoch-root E2EE handoff alongside standard ATProto OAuth 2.1.
 
 use std::time::{Duration, Instant};
 
@@ -16,13 +15,21 @@ use catbird_mls::client::qr_rendezvous::{
     RendezvousHandoffBundle, RendezvousPollResult, RENDEZVOUS_PROTOCOL_VERSION,
 };
 use catbird_mls::client::PlatformTransport;
-use petrel::oauth::{
-    DeviceDelegationRequest, DeviceDelegationResponse, PreparedDeviceDelegationKey,
-    RedeemDeviceDelegationOptions, MAX_DEVICE_LABEL_BYTES,
-};
+use rand::TryRng as _;
 
-use crate::auth::cab::{CabAccount, CabAuth};
 use crate::unified_client::CliUnifiedMlsClient;
+
+/// Maximum UTF-8 byte length of a QR rendezvous device label (matches `catbird-mls`).
+pub const MAX_DEVICE_LABEL_BYTES: usize = 128;
+
+/// Generate a fresh 32-byte OS-CSPRNG unpadded base64url binding nonce for `jkt_new`.
+pub fn generate_binding_nonce() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|e| anyhow!("OS randomness unavailable: {e}"))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
 
 /// Sanitize a display device label to valid UTF-8 printable characters within 128 bytes.
 pub fn sanitize_device_label(raw: &str) -> String {
@@ -252,8 +259,8 @@ impl QrLinkResponderSession {
         self.responder.check_code()
     }
 
-    /// Verify the user-entered 2-digit check code in constant time BEFORE minting any
-    /// delegated OAuth code on the AS or signing any Partridge sibling approval (P2 draft §4.4).
+    /// Verify the user-entered 2-digit check code in constant time BEFORE signing any
+    /// Partridge sibling approval or releasing handoff secrets (P2 draft §4.4).
     pub fn verify_check_code(&self, entered_check_code: &str) -> bool {
         use subtle::ConstantTimeEq as _;
         let entered = entered_check_code.trim().as_bytes();
@@ -303,77 +310,19 @@ impl QrLinkResponderSession {
     }
 }
 
-/// Probe the user's PDS Authorization Server (`/.well-known/oauth-authorization-server`) via
-/// Petrel and request a single-use `jkt_new`-bound delegated authorization code when supported.
-/// Returns `Ok(None)` gracefully on standard non-delegating PDS Authorization Servers.
-pub async fn probe_and_request_delegation(
-    cab_auth: &CabAuth,
-    did: &str,
-    offer: &QrRendezvousOffer,
-) -> Result<Option<DeviceDelegationResponse>> {
-    if !cab_auth.supports_device_delegation(did).await? {
-        return Ok(None);
-    }
-    cab_auth
-        .request_device_delegation(
-            did,
-            DeviceDelegationRequest {
-                jkt: &offer.jkt_new,
-                scope: None,
-                client_id: offer.client_id.as_deref(),
-                device_label: offer.device_label.as_deref(),
-            },
-        )
-        .await
-}
-
-/// Redeem `bundle.delegated_auth_code` via Petrel when present, returning `Ok(Some(CabAccount))`.
-/// When `delegated_auth_code` is absent (non-delegating PDS Authorization Server), discards the
-/// unused prepared DPoP key and returns `Ok(None)` so the caller can fall back to standard OAuth.
-pub async fn redeem_handoff_session(
-    cab_auth: &CabAuth,
-    prepared: &PreparedDeviceDelegationKey,
-    bundle: &RendezvousHandoffBundle,
-) -> Result<Option<CabAccount>> {
-    let (Some(code), Some(issuer)) = (
-        bundle.delegated_auth_code.as_deref(),
-        bundle.issuer.as_deref(),
-    ) else {
-        let _ = cab_auth.discard_device_delegation_key(prepared).await;
-        return Ok(None);
-    };
-    let expected_did = petrel_core::Did::parse(&bundle.did)
-        .context("invalid account DID in rendezvous handoff bundle")?;
-    let account = cab_auth
-        .redeem_device_delegation(
-            code,
-            issuer,
-            prepared,
-            RedeemDeviceDelegationOptions {
-                token_endpoint: bundle.token_endpoint.as_deref(),
-                client_id: Some(cab_auth.client_id()),
-                expected_did: Some(&expected_did),
-            },
-        )
-        .await
-        .context("redeem delegated auth code at Authorization Server")?;
-    Ok(Some(account))
-}
-
-/// Construct a [`RendezvousHandoffBundle`] combining optional AS delegation response and
-/// optional [`PartridgeAppHandoff`].
+/// Construct a [`RendezvousHandoffBundle`] carrying an optional [`PartridgeAppHandoff`]
+/// (always with `delegated_auth_code: None`; OAuth runs via standard ATProto PAR/PKCE).
 pub fn build_handoff_bundle(
     did: &str,
-    delegation: Option<&DeviceDelegationResponse>,
     app_handoff: Option<PartridgeAppHandoff>,
 ) -> RendezvousHandoffBundle {
     RendezvousHandoffBundle {
         v: RENDEZVOUS_PROTOCOL_VERSION,
         did: did.to_owned(),
-        issuer: delegation.map(|d| d.issuer.clone()),
-        token_endpoint: delegation.map(|d| d.token_endpoint.clone()),
-        delegated_auth_code: delegation.map(|d| d.code.clone()),
-        scope: delegation.map(|d| d.scope.clone()),
+        issuer: None,
+        token_endpoint: None,
+        delegated_auth_code: None,
+        scope: None,
         app_handoff,
     }
 }
@@ -477,20 +426,9 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use bytes::Bytes;
     use catbird_mls::client::{PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse};
     use catbird_mls::MLSError;
-    use http::{header, Request, Response};
-    use petrel::net::{HttpTransport, SendOptions, SharedTransport, TransportError};
-    use petrel::oauth::{
-        Account, ClientAuth, EphemeralDpopKey, OAuthConfig, OAuthIdentity, OAuthIdentityError,
-        OAuthIdentityResolver, Session, SessionRecord, DEVICE_DELEGATION_GRANT_TYPE,
-    };
-    use petrel::rt::{BoxFuture, MaybeSend};
-    use petrel::storage::{MemorySecretStore, SessionStore};
-    use petrel_core::{AtIdentifier, Did};
-    use serde_json::{json, Value};
-    use url::Url;
+    use serde_json::json;
 
     use super::*;
 
@@ -669,14 +607,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn binding_nonce_is_fresh_32_byte_base64url() {
+        let a = generate_binding_nonce().unwrap();
+        let b = generate_binding_nonce().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 43);
+        assert_eq!(URL_SAFE_NO_PAD.decode(&a).unwrap().len(), 32);
+    }
+
     #[tokio::test]
     async fn p2_qr_handshake_roundtrip_verifies_check_code_deletes_relay_and_applies_handoff() {
         let relay = Arc::new(MockRelayTransport::new("https://relay.catmos.test"));
-        let ephemeral = EphemeralDpopKey::generate().unwrap();
+        let binding_nonce = generate_binding_nonce().unwrap();
         let mut offer = QrLoginOfferState::start(
             relay.as_ref(),
             "https://relay.catmos.test",
-            ephemeral.jkt(),
+            &binding_nonce,
             Some("https://catmos.catbird.blue/oauth/client-metadata.json"),
             Some("MacBook Pro CLI"),
         )
@@ -693,7 +640,7 @@ mod tests {
         let responder = QrLinkResponderSession::accept_qr_payload(relay.as_ref(), &offer.qr_json)
             .expect("responder accept QR payload");
         assert_eq!(responder.device_label(), Some("MacBook Pro CLI"));
-        assert_eq!(responder.jkt_new(), ephemeral.jkt());
+        assert_eq!(responder.jkt_new(), binding_nonce);
 
         // New device polls Stage-2 `kem_accept` and derives identical 2-digit check code.
         let (new_check_code, stage2_etag) = offer
@@ -725,11 +672,9 @@ mod tests {
             Some(&[0xAAu8; 32]),
         )
         .expect("build PartridgeAppHandoff");
-        let bundle = build_handoff_bundle(
-            "did:plc:z72i7hdynmk6r22z27h6tvur",
-            None,
-            Some(handoff.clone()),
-        );
+        let bundle =
+            build_handoff_bundle("did:plc:z72i7hdynmk6r22z27h6tvur", Some(handoff.clone()));
+        assert!(bundle.delegated_auth_code.is_none());
 
         responder
             .confirm_and_send_handoff(relay.as_ref(), &new_check_code, &bundle)
@@ -750,6 +695,7 @@ mod tests {
             "new device must DELETE relay channel after reading Stage-3 frame"
         );
         assert_eq!(recovered, bundle);
+        assert!(recovered.delegated_auth_code.is_none());
 
         // New device persists received siblingLeafApproval via `store_own_admission_proof`.
         let tmp_new = tempfile::tempdir().unwrap();
@@ -770,11 +716,11 @@ mod tests {
     #[tokio::test]
     async fn p2_qr_check_code_mismatch_aborts_and_deletes_relay_channel() {
         let relay = Arc::new(MockRelayTransport::new("https://relay.catmos.test"));
-        let ephemeral = EphemeralDpopKey::generate().unwrap();
+        let binding_nonce = generate_binding_nonce().unwrap();
         let mut offer = QrLoginOfferState::start(
             relay.as_ref(),
             "https://relay.catmos.test",
-            ephemeral.jkt(),
+            &binding_nonce,
             None,
             Some("Linux Laptop"),
         )
@@ -792,15 +738,15 @@ mod tests {
             .await
             .unwrap();
         let wrong_code = format!("{:02}", (good_code.parse::<u32>().unwrap() + 1) % 100);
-        // Pre-delegation constant-time check gate must accept the matching code (trimmed)
-        // and reject wrong/malformed codes before any AS call or SQLCipher write.
+        // Constant-time check gate must accept the matching code (trimmed)
+        // and reject wrong/malformed codes before any signing or SQLCipher write.
         assert!(responder.verify_check_code(&good_code));
         assert!(responder.verify_check_code(&format!("  {good_code}\n")));
         assert!(!responder.verify_check_code(&wrong_code));
         assert!(!responder.verify_check_code(""));
         assert!(!responder.verify_check_code(&format!("{good_code}0")));
 
-        let bundle = build_handoff_bundle("did:plc:z72i7hdynmk6r22z27h6tvur", None, None);
+        let bundle = build_handoff_bundle("did:plc:z72i7hdynmk6r22z27h6tvur", None);
 
         let err = responder
             .confirm_and_send_handoff(relay.as_ref(), &wrong_code, &bundle)
@@ -821,416 +767,5 @@ mod tests {
             .await
             .expect_err("new device must see cancelled/deleted channel");
         assert!(wait_err.to_string().contains("cancelled"));
-    }
-
-    // ── Petrel AS device-delegation probe + fallback integration test ─────────
-
-    const AS_ISSUER: &str = "https://as.delegation.test";
-    const AS_PDS: &str = "https://pds.delegation.test";
-    const AS_DID: &str = "did:plc:delegationtestaaaaaaaaaa";
-    const AS_CLIENT_ID: &str = "https://client.delegation.test/client-metadata.json";
-    const AS_REDIRECT: &str = "https://client.delegation.test/callback";
-
-    struct MockAsState {
-        supports_delegation: bool,
-        delegated_codes: HashMap<String, (String, String, String, bool)>,
-        delegator_tokens: HashMap<String, (String, String, String)>,
-    }
-
-    struct MockAsTransport {
-        state: Arc<Mutex<MockAsState>>,
-    }
-
-    fn parse_dpop_jkt_and_claims(jwt: &str) -> Option<(String, Value)> {
-        let mut parts = jwt.split('.');
-        let hdr_raw = URL_SAFE_NO_PAD.decode(parts.next()?).ok()?;
-        let body_raw = URL_SAFE_NO_PAD.decode(parts.next()?).ok()?;
-        let hdr: Value = serde_json::from_slice(&hdr_raw).ok()?;
-        let claims: Value = serde_json::from_slice(&body_raw).ok()?;
-        let jwk = hdr.get("jwk")?;
-        let canonical = format!(
-            r#"{{"crv":"{}","kty":"{}","x":"{}","y":"{}"}}"#,
-            jwk["crv"].as_str()?,
-            jwk["kty"].as_str()?,
-            jwk["x"].as_str()?,
-            jwk["y"].as_str()?,
-        );
-        use sha2::{Digest, Sha256};
-        let jkt = URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes()));
-        Some((jkt, claims))
-    }
-
-    fn as_json(status: u16, extra_headers: &[(&str, &str)], body: &Value) -> Response<Bytes> {
-        let mut builder = Response::builder()
-            .status(status)
-            .header(header::CONTENT_TYPE, "application/json");
-        for &(k, v) in extra_headers {
-            builder = builder.header(k, v);
-        }
-        builder
-            .body(Bytes::from(serde_json::to_vec(body).unwrap()))
-            .unwrap()
-    }
-
-    impl MockAsTransport {
-        fn handle_sync(&self, request: &Request<Bytes>) -> Response<Bytes> {
-            let uri = request.uri().to_string();
-            let mut st = self.state.lock().unwrap();
-            if uri == format!("{AS_PDS}/.well-known/oauth-protected-resource") {
-                return as_json(
-                    200,
-                    &[],
-                    &json!({ "resource": AS_PDS, "authorization_servers": [AS_ISSUER] }),
-                );
-            }
-            if uri == format!("{AS_ISSUER}/.well-known/oauth-authorization-server") {
-                let mut meta = json!({
-                    "issuer": AS_ISSUER,
-                    "authorization_endpoint": format!("{AS_ISSUER}/oauth/authorize"),
-                    "token_endpoint": format!("{AS_ISSUER}/oauth/token"),
-                    "pushed_authorization_request_endpoint": format!("{AS_ISSUER}/oauth/par"),
-                    "revocation_endpoint": format!("{AS_ISSUER}/oauth/revoke"),
-                    "response_types_supported": ["code"],
-                    "grant_types_supported": if st.supports_delegation {
-                        json!(["authorization_code", "refresh_token", DEVICE_DELEGATION_GRANT_TYPE])
-                    } else {
-                        json!(["authorization_code", "refresh_token"])
-                    },
-                    "code_challenge_methods_supported": ["S256"],
-                    "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
-                    "token_endpoint_auth_signing_alg_values_supported": ["ES256"],
-                    "scopes_supported": ["atproto", "transition:generic"],
-                    "dpop_signing_alg_values_supported": ["ES256"],
-                    "authorization_response_iss_parameter_supported": true,
-                    "require_pushed_authorization_requests": true,
-                    "client_id_metadata_document_supported": true,
-                    "protected_resources": [AS_PDS],
-                });
-                if st.supports_delegation {
-                    meta["atproto_device_delegation_endpoint"] =
-                        json!(format!("{AS_ISSUER}/oauth/device-delegation"));
-                }
-                return as_json(200, &[], &meta);
-            }
-            if uri == format!("{AS_ISSUER}/oauth/device-delegation") {
-                let auth = request
-                    .headers()
-                    .get(header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.strip_prefix("DPoP "))
-                    .unwrap_or("");
-                let dpop_hdr = request
-                    .headers()
-                    .get("DPoP")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let Some((jkt, claims)) = parse_dpop_jkt_and_claims(dpop_hdr) else {
-                    return as_json(401, &[], &json!({ "error": "invalid_dpop_proof" }));
-                };
-                if claims.get("nonce").and_then(Value::as_str) != Some("nonce-1") {
-                    return as_json(
-                        401,
-                        &[
-                            ("DPoP-Nonce", "nonce-1"),
-                            ("WWW-Authenticate", "DPoP error=\"use_dpop_nonce\""),
-                        ],
-                        &json!({ "error": "use_dpop_nonce" }),
-                    );
-                }
-                let Some((did, bound_jkt, granted_scope)) = st.delegator_tokens.get(auth).cloned()
-                else {
-                    return as_json(401, &[], &json!({ "error": "invalid_token" }));
-                };
-                assert_eq!(bound_jkt, jkt);
-                let body: Value = serde_json::from_slice(request.body()).unwrap();
-                let new_jkt = body["jkt"].as_str().unwrap().to_owned();
-                let scope = body["scope"].as_str().unwrap_or(&granted_scope).to_owned();
-                let code = "delegated-code-catmos-cli-1".to_owned();
-                st.delegated_codes
-                    .insert(code.clone(), (did, scope.clone(), new_jkt.clone(), false));
-                return as_json(
-                    201,
-                    &[("DPoP-Nonce", "nonce-1")],
-                    &json!({
-                        "code": code,
-                        "expires_in": 60,
-                        "scope": scope,
-                        "jkt": new_jkt,
-                        "issuer": AS_ISSUER,
-                        "token_endpoint": format!("{AS_ISSUER}/oauth/token"),
-                    }),
-                );
-            }
-            if uri == format!("{AS_ISSUER}/oauth/token") {
-                let dpop_hdr = request
-                    .headers()
-                    .get("DPoP")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let Some((jkt, claims)) = parse_dpop_jkt_and_claims(dpop_hdr) else {
-                    return as_json(401, &[], &json!({ "error": "invalid_dpop_proof" }));
-                };
-                if claims.get("nonce").and_then(Value::as_str) != Some("nonce-1") {
-                    return as_json(
-                        400,
-                        &[("DPoP-Nonce", "nonce-1")],
-                        &json!({ "error": "use_dpop_nonce" }),
-                    );
-                }
-                let form: HashMap<String, String> = url::form_urlencoded::parse(request.body())
-                    .into_owned()
-                    .collect();
-                assert_eq!(
-                    form.get("grant_type").map(String::as_str),
-                    Some(DEVICE_DELEGATION_GRANT_TYPE)
-                );
-                let code = form.get("code").cloned().unwrap_or_default();
-                let Some((did, scope, expected_jkt, consumed)) = st.delegated_codes.get_mut(&code)
-                else {
-                    return as_json(400, &[], &json!({ "error": "invalid_grant" }));
-                };
-                if *consumed || *expected_jkt != jkt {
-                    *consumed = true;
-                    return as_json(400, &[], &json!({ "error": "invalid_grant" }));
-                }
-                *consumed = true;
-                return as_json(
-                    200,
-                    &[("DPoP-Nonce", "nonce-1")],
-                    &json!({
-                        "access_token": "independent-new-device-access-token",
-                        "token_type": "DPoP",
-                        "expires_in": 3600,
-                        "refresh_token": "independent-new-device-refresh-token",
-                        "scope": scope.clone(),
-                        "sub": did.clone(),
-                    }),
-                );
-            }
-            as_json(404, &[], &json!({ "error": "not_found" }))
-        }
-    }
-
-    impl HttpTransport for MockAsTransport {
-        fn send(
-            &self,
-            request: Request<Bytes>,
-            _options: &SendOptions,
-        ) -> impl std::future::Future<Output = Result<Response<Bytes>, TransportError>> + MaybeSend
-        {
-            std::future::ready(Ok(self.handle_sync(&request)))
-        }
-    }
-
-    struct StaticIdentityResolver;
-
-    impl OAuthIdentityResolver for StaticIdentityResolver {
-        fn resolve_identity<'a>(
-            &'a self,
-            _id: &'a AtIdentifier,
-            _no_cache: bool,
-        ) -> BoxFuture<'a, Result<OAuthIdentity, OAuthIdentityError>> {
-            Box::pin(async move {
-                Ok(OAuthIdentity {
-                    did: Did::parse(AS_DID).unwrap(),
-                    handle: Some("alice.deleg.test".parse().unwrap()),
-                    pds: Url::parse(AS_PDS).unwrap(),
-                })
-            })
-        }
-    }
-
-    async fn build_test_cab_pair(supports_delegation: bool) -> (CabAuth, CabAuth) {
-        let state = Arc::new(Mutex::new(MockAsState {
-            supports_delegation,
-            delegated_codes: HashMap::new(),
-            delegator_tokens: HashMap::new(),
-        }));
-        let transport: SharedTransport = Arc::new(MockAsTransport {
-            state: Arc::clone(&state),
-        });
-        let identity: Arc<dyn OAuthIdentityResolver> = Arc::new(StaticIdentityResolver);
-
-        let make_cab = || {
-            let store = SessionStore::new(Arc::new(MemorySecretStore::new()), "test-cab").unwrap();
-            let redirect = Url::parse(AS_REDIRECT).unwrap();
-            let config = OAuthConfig::new(
-                AS_CLIENT_ID,
-                redirect.clone(),
-                "atproto transition:generic",
-                ClientAuth::Public,
-            )
-            .unwrap();
-            (
-                CabAuth::assemble(
-                    Arc::clone(&transport),
-                    Arc::clone(&identity),
-                    store.clone(),
-                    config,
-                    AS_CLIENT_ID.to_string(),
-                    redirect,
-                    true,
-                )
-                .unwrap(),
-                store,
-            )
-        };
-
-        let (existing_dev, existing_store) = make_cab();
-        let (new_dev, _) = make_cab();
-
-        // Seed an authenticated DPoP session on the existing device.
-        let key_a = EphemeralDpopKey::generate().unwrap();
-        let key_id_a = "delegator-key-a".to_owned();
-        existing_store
-            .save_dpop_key(&key_id_a, &key_a.to_bytes())
-            .await
-            .unwrap();
-        let did = Did::parse(AS_DID).unwrap();
-        let token_a = "existing-device-access-token".to_owned();
-        state.lock().unwrap().delegator_tokens.insert(
-            token_a.clone(),
-            (
-                AS_DID.to_owned(),
-                key_a.jkt().to_owned(),
-                "atproto transition:generic".to_owned(),
-            ),
-        );
-        let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
-        let session: Session = serde_json::from_value(json!({
-            "did": AS_DID,
-            "access_token": token_a,
-            "refresh_token": "existing-refresh-token",
-            "created_at": now_secs,
-            "expires_in": 3600,
-            "scope": "atproto transition:generic",
-        }))
-        .unwrap();
-        existing_store
-            .save_session(&SessionRecord {
-                account: Account {
-                    did,
-                    handle: Some("alice.deleg.test".parse().unwrap()),
-                    pds: AS_PDS.to_owned(),
-                    authorization_server: None,
-                    expected_issuer: Some(AS_ISSUER.to_owned()),
-                },
-                session,
-                dpop_key_id: key_id_a,
-                dpop_jkt: key_a.jkt().to_owned(),
-            })
-            .await
-            .unwrap();
-
-        (existing_dev, new_dev)
-    }
-
-    #[tokio::test]
-    async fn as_device_delegation_probe_delegates_and_redeems_independent_dpop_session() {
-        let (existing_dev, new_dev) = build_test_cab_pair(true).await;
-        let relay = Arc::new(MockRelayTransport::new("https://relay.catmos.test"));
-
-        let prepared = new_dev.prepare_device_delegation_key().await.unwrap();
-        let mut offer = QrLoginOfferState::start(
-            relay.as_ref(),
-            "https://relay.catmos.test",
-            &prepared.jkt,
-            Some(new_dev.client_id()),
-            Some("New MacBook"),
-        )
-        .unwrap();
-
-        let responder =
-            QrLinkResponderSession::accept_qr_payload(relay.as_ref(), &offer.qr_json).unwrap();
-        let (check_code, stage2_etag) = offer
-            .wait_for_kem_accept(
-                relay.as_ref(),
-                Duration::from_millis(5),
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap();
-
-        let delegation = probe_and_request_delegation(&existing_dev, AS_DID, responder.offer())
-            .await
-            .expect("probe & request delegation")
-            .expect("delegating AS must return delegated auth code");
-        assert_eq!(delegation.jkt, prepared.jkt);
-
-        let bundle = build_handoff_bundle(AS_DID, Some(&delegation), None);
-        responder
-            .confirm_and_send_handoff(relay.as_ref(), &check_code, &bundle)
-            .unwrap();
-
-        let received = offer
-            .wait_for_handoff(
-                relay.as_ref(),
-                &stage2_etag,
-                Duration::from_millis(5),
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap();
-        let redeemed = redeem_handoff_session(&new_dev, &prepared, &received)
-            .await
-            .expect("redeem delegated auth code for independent DPoP session")
-            .expect("delegated bundle must yield CabAccount");
-        assert_eq!(redeemed.did, AS_DID);
-        assert_eq!(redeemed.handle, "alice.deleg.test");
-    }
-
-    #[tokio::test]
-    async fn non_delegating_as_falls_back_gracefully_without_delegated_auth_code() {
-        let (existing_dev, new_dev) = build_test_cab_pair(false).await;
-        let relay = Arc::new(MockRelayTransport::new("https://relay.catmos.test"));
-
-        let prepared = new_dev.prepare_device_delegation_key().await.unwrap();
-        let mut offer = QrLoginOfferState::start(
-            relay.as_ref(),
-            "https://relay.catmos.test",
-            &prepared.jkt,
-            Some(new_dev.client_id()),
-            Some("Fallback CLI"),
-        )
-        .unwrap();
-
-        let responder =
-            QrLinkResponderSession::accept_qr_payload(relay.as_ref(), &offer.qr_json).unwrap();
-        let (check_code, stage2_etag) = offer
-            .wait_for_kem_accept(
-                relay.as_ref(),
-                Duration::from_millis(5),
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap();
-
-        // Standard PDS without `atproto_device_delegation_endpoint`: returns Ok(None).
-        let delegation = probe_and_request_delegation(&existing_dev, AS_DID, responder.offer())
-            .await
-            .expect("probe non-delegating AS must not error");
-        assert!(delegation.is_none());
-
-        let bundle = build_handoff_bundle(AS_DID, delegation.as_ref(), None);
-        responder
-            .confirm_and_send_handoff(relay.as_ref(), &check_code, &bundle)
-            .unwrap();
-
-        let received = offer
-            .wait_for_handoff(
-                relay.as_ref(),
-                &stage2_etag,
-                Duration::from_millis(5),
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap();
-        assert_eq!(received.did, AS_DID);
-        assert!(received.delegated_auth_code.is_none());
-        // `redeem_handoff_session` returns Ok(None) and cleans up the prepared key.
-        assert!(redeem_handoff_session(&new_dev, &prepared, &received)
-            .await
-            .expect("non-delegating fallback must return Ok(None)")
-            .is_none());
     }
 }

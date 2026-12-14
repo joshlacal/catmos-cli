@@ -21,9 +21,8 @@ use http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use petrel::identity::{HickoryResolver, IdentityOptions, IdentityResolver};
 use petrel::net::{ReqwestTransport, SharedTransport};
 use petrel::oauth::{
-    ClientAuth, DeviceDelegationRequest, DeviceDelegationResponse, EphemeralDpopKey, OAuthClient,
-    OAuthConfig, OAuthError, OAuthIdentityAdapter, OAuthIdentityResolver, OAuthStartOptions,
-    OAuthTarget, PendingOAuthFlow, PreparedDeviceDelegationKey, RedeemDeviceDelegationOptions,
+    ClientAuth, OAuthClient, OAuthConfig, OAuthIdentityAdapter, OAuthIdentityResolver,
+    OAuthStartOptions, OAuthTarget, PendingOAuthFlow,
 };
 use petrel::service_auth::ServiceRef;
 use petrel::storage::{FileSecretStore, SessionStore};
@@ -140,70 +139,6 @@ impl CabAuth {
 
     pub fn oauth_client(&self) -> &Arc<OAuthClient> {
         &self.client
-    }
-
-    pub async fn prepare_device_delegation_key(&self) -> Result<PreparedDeviceDelegationKey> {
-        Ok(self.client.prepare_device_delegation_key().await?)
-    }
-
-    pub async fn discard_device_delegation_key(
-        &self,
-        key: &PreparedDeviceDelegationKey,
-    ) -> Result<()> {
-        Ok(self.client.discard_device_delegation_key(key).await?)
-    }
-
-    pub async fn supports_device_delegation(&self, did: &str) -> Result<bool> {
-        let parsed = Did::parse(did)?;
-        Ok(self.client.supports_device_delegation(&parsed).await?)
-    }
-
-    /// Requests a single-use delegated authorization code from the account's AS when
-    /// `atproto_device_delegation_endpoint` is advertised; returns `Ok(None)` when the AS
-    /// does not support device delegation so callers fall back cleanly to standard OAuth.
-    pub async fn request_device_delegation(
-        &self,
-        did: &str,
-        request: DeviceDelegationRequest<'_>,
-    ) -> Result<Option<DeviceDelegationResponse>> {
-        let parsed = Did::parse(did)?;
-        match self
-            .client
-            .request_device_delegation(&parsed, request)
-            .await
-        {
-            Ok(resp) => Ok(Some(resp)),
-            Err(OAuthError::DeviceDelegationUnsupported) => Ok(None),
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    pub async fn redeem_device_delegation(
-        &self,
-        code: &str,
-        issuer: &str,
-        key: &PreparedDeviceDelegationKey,
-        options: RedeemDeviceDelegationOptions<'_>,
-    ) -> Result<CabAccount> {
-        let session = self
-            .client
-            .redeem_device_delegation(code, issuer, key, options)
-            .await?;
-        self.restore_for_did(session.did.as_str()).await
-    }
-
-    pub async fn redeem_device_delegation_with_ephemeral_key(
-        &self,
-        code: &str,
-        issuer: &str,
-        key: &EphemeralDpopKey,
-        options: RedeemDeviceDelegationOptions<'_>,
-    ) -> Result<CabAccount> {
-        let session = self
-            .client
-            .redeem_device_delegation_with_ephemeral_key(code, issuer, key, options)
-            .await?;
-        self.restore_for_did(session.did.as_str()).await
     }
 
     async fn begin_login(&self, identifier: &str, port: u16) -> Result<PendingOAuthFlow> {

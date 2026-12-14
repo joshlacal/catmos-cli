@@ -16,8 +16,8 @@ use catmos_core::mls::MLS_CIPHER_SUITE;
 use catmos_core::qr::{format_otc_pairing_uri, parse_otc_pairing_uri, render_terminal_qr};
 use catmos_core::qr_login::{
     apply_partridge_app_handoff, build_handoff_bundle, build_partridge_app_handoff,
-    default_device_label, probe_and_request_delegation, redeem_handoff_session,
-    sanitize_device_label, QrLinkResponderSession, QrLoginOfferState,
+    default_device_label, generate_binding_nonce, sanitize_device_label, QrLinkResponderSession,
+    QrLoginOfferState,
 };
 use catmos_core::storage::aliases::AliasStore;
 use catmos_core::storage::config::Config;
@@ -487,10 +487,10 @@ async fn open_unified_for_did(
     Ok(open_unified_with_grant(config, did).await?.0)
 }
 
-async fn open_unified_with_grant_and_auth(
+async fn open_unified_with_grant(
     config: &Config,
     did: &str,
-) -> anyhow::Result<(catmos_core::CliUnifiedMlsClient, Vec<String>, AuthMethod)> {
+) -> anyhow::Result<(catmos_core::CliUnifiedMlsClient, Vec<String>)> {
     let data_dir = Config::native_storage_root()?;
     let db = open_account_db(did).await?;
     let restored = restore_saved_auth(&db, did)
@@ -511,15 +511,7 @@ async fn open_unified_with_grant_and_auth(
         restored.auth.pds_endpoint().to_owned(),
     )?;
     client.set_session_auth(&restored.auth);
-    Ok((client, restored.granted_scopes, restored.auth))
-}
-
-async fn open_unified_with_grant(
-    config: &Config,
-    did: &str,
-) -> anyhow::Result<(catmos_core::CliUnifiedMlsClient, Vec<String>)> {
-    let (client, scopes, _) = open_unified_with_grant_and_auth(config, did).await?;
-    Ok((client, scopes))
+    Ok((client, restored.granted_scopes))
 }
 
 /// Retire a previous direct OAuth session before switching this account to another method.
@@ -558,21 +550,15 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     .unwrap_or_else(default_device_label);
 
                 let auth = CabAuth::open_profile()?;
-                let prepared = auth.prepare_device_delegation_key().await?;
+                let binding_nonce = generate_binding_nonce()?;
                 let transport = CliPlatformTransport::new();
-                let mut offer = match QrLoginOfferState::start(
+                let mut offer = QrLoginOfferState::start(
                     &transport,
                     &relay_url,
-                    &prepared.jkt,
+                    &binding_nonce,
                     Some(auth.client_id()),
                     Some(&label),
-                ) {
-                    Ok(offer) => offer,
-                    Err(err) => {
-                        let _ = auth.discard_device_delegation_key(&prepared).await;
-                        return Err(err);
-                    }
-                };
+                )?;
 
                 println!("Scan this QR code from an existing signed-in Catbird / Catmos device:\n");
                 println!("{}\n", offer.terminal_qr);
@@ -596,7 +582,6 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     Ok(pair) => pair,
                     Err(err) => {
                         offer.abort(&transport);
-                        let _ = auth.discard_device_delegation_key(&prepared).await;
                         return Err(err);
                     }
                 };
@@ -604,41 +589,24 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 println!("\nExisting device scanned the QR code!");
                 println!("  2-digit check code: {check_code}");
                 println!(
-                    "Confirm this exact 2-digit code on your existing device to approve sign-in..."
+                    "Confirm this exact 2-digit code on your existing device to approve device linking..."
                 );
 
-                let bundle = match offer
+                let bundle = offer
                     .wait_for_handoff(
                         &transport,
                         &stage2_etag,
                         Duration::from_secs(1),
                         wait_timeout,
                     )
-                    .await
-                {
-                    Ok(bundle) => bundle,
-                    Err(err) => {
-                        let _ = auth.discard_device_delegation_key(&prepared).await;
-                        return Err(err);
-                    }
-                };
+                    .await?;
 
-                let account = match redeem_handoff_session(&auth, &prepared, &bundle).await? {
-                    Some(account) => {
-                        println!(
-                            "Redeemed independent DPoP OAuth session via AS device delegation."
-                        );
-                        account
-                    }
-                    None => {
-                        let login_target = handle.as_deref().unwrap_or(&bundle.did);
-                        println!(
-                            "Your PDS Authorization Server does not advertise ATProto OAuth device delegation."
-                        );
-                        println!("Falling back to standard OAuth sign-in for {login_target}...");
-                        auth.login(login_target).await?
-                    }
-                };
+                let login_target = handle.as_deref().unwrap_or(&bundle.did);
+                println!(
+                    "QR handoff received for {}. Continuing with standard ATProto OAuth sign-in for {login_target}...",
+                    bundle.did
+                );
+                let account = auth.login(login_target).await?;
 
                 let db = open_account_db(&account.did).await?;
                 db.save_cab_account(&account.did, &account.handle).await?;
@@ -649,26 +617,33 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 println!("Logged in as {} ({})", account.handle, account.did);
 
                 if let Some(ref app_handoff) = bundle.app_handoff {
-                    match open_unified_with_grant(&config, &account.did).await {
-                        Ok((client, grants)) => {
-                            let applied = apply_partridge_app_handoff(&client, app_handoff)?;
-                            if applied.admission_proof_stored {
-                                println!(
-                                    "Stored sibling leaf admission proof for existing MLS groups."
+                    if !account.did.eq_ignore_ascii_case(&bundle.did) {
+                        eprintln!(
+                            "Warning: signed-in DID ({}) differs from QR handoff DID ({}); skipping Partridge handoff.",
+                            account.did, bundle.did
+                        );
+                    } else {
+                        match open_unified_with_grant(&config, &account.did).await {
+                            Ok((client, grants)) => {
+                                let applied = apply_partridge_app_handoff(&client, app_handoff)?;
+                                if applied.admission_proof_stored {
+                                    println!(
+                                        "Stored sibling leaf admission proof for existing MLS groups."
+                                    );
+                                }
+                                if let Ok((receipt, _)) = client.enable_and_enroll(&grants) {
+                                    println!(
+                                        "Enrolled device {} (pending_approval={})",
+                                        receipt.device_id,
+                                        client.is_device_pending_approval().unwrap_or(false)
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "Note: could not apply Partridge app handoff automatically ({err}). Run `catmos partridge enable`."
                                 );
                             }
-                            if let Ok((receipt, _)) = client.enable_and_enroll(&grants) {
-                                println!(
-                                    "Enrolled device {} (pending_approval={})",
-                                    receipt.device_id,
-                                    client.is_device_pending_approval().unwrap_or(false)
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "Note: could not apply Partridge app handoff automatically ({err}). Run `catmos partridge enable`."
-                            );
                         }
                     }
                 }
@@ -1742,8 +1717,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         return Ok(());
                     }
 
-                    let (client, _grants, auth_method) =
-                        open_unified_with_grant_and_auth(&config, &did).await?;
+                    let client = open_unified_for_did(&config, &did).await?;
                     let transport = CliPlatformTransport::new();
                     let session =
                         QrLinkResponderSession::accept_qr_payload(&transport, &raw_payload)?;
@@ -1776,7 +1750,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     if let Some(cid) = session.client_id() {
                         println!("  Client ID:    {cid}");
                     }
-                    println!("  DPoP jkt:     {}", session.jkt_new());
+                    println!("  Session bind: {}", session.jkt_new());
                     if let Some(ref target) = explicit_target {
                         println!(
                             "  Target device: {} ({}, status={})",
@@ -1809,39 +1783,14 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         }
                     };
 
-                    // Verify 2-digit check code in constant time BEFORE minting any AS delegated
-                    // auth code or signing any Partridge sibling approval (P2 draft §4.4).
+                    // Verify 2-digit check code in constant time BEFORE signing any Partridge
+                    // sibling approval or sending handoff secrets (P2 draft §4.4).
                     if !session.verify_check_code(&entered_code) {
                         session.abort(&transport);
                         anyhow::bail!(
-                            "2-digit check code mismatch — aborted linking and destroyed relay channel without minting delegation or approving any device."
+                            "2-digit check code mismatch — aborted linking and destroyed relay channel without approving any device."
                         );
                     }
-
-                    // Probe `.well-known/oauth-authorization-server` via Petrel when using CAB OAuth.
-                    let delegation = match &auth_method {
-                        AuthMethod::Cab { auth, .. } => {
-                            match probe_and_request_delegation(auth, &did, session.offer()).await {
-                                Ok(Some(resp)) => {
-                                    println!(
-                                        "Authorization Server minted a 60s single-use delegated auth code."
-                                    );
-                                    Some(resp)
-                                }
-                                Ok(None) => {
-                                    println!(
-                                        "Authorization Server does not advertise device delegation; new device will use standard OAuth + Partridge handoff."
-                                    );
-                                    None
-                                }
-                                Err(err) => {
-                                    session.abort(&transport);
-                                    return Err(err);
-                                }
-                            }
-                        }
-                        _ => None,
-                    };
 
                     // Build PartridgeAppHandoff ONLY when `--target-device-id` was explicitly
                     // specified and confirmed above (never auto-approve an unconfirmed pending device).
@@ -1863,7 +1812,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         None
                     };
 
-                    let bundle = build_handoff_bundle(&did, delegation.as_ref(), app_handoff);
+                    let bundle = build_handoff_bundle(&did, app_handoff);
                     session.confirm_and_send_handoff(&transport, &entered_code, &bundle)?;
                     println!("Sent encrypted handoff bundle to the new device.");
                 }
