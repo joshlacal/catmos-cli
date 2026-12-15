@@ -540,7 +540,7 @@ mod tests {
         ));
         assert!(catbird_mls::client::REQUIRED_LABYRINTH_OAUTH_SCOPES
             .iter()
-            .any(|scope| scope.contains("collection=blue.catbird.labyrinth.inviteLinkSecret")));
+            .any(|scope| scope.contains("collection=blue.catbird.partridge.inviteLinkSecret")));
     }
 
     #[tokio::test]

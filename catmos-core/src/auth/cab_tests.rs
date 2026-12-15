@@ -89,6 +89,7 @@ fn open_profile(dir: &Path, plc: &FakePlc, cab: &Url) -> CabAuth {
         Arc::new(OAuthIdentityAdapter::new(resolver).with_loopback_development()),
         SessionStore::new(Arc::new(secrets), "cli-cab-test").unwrap(),
         config,
+        CAB_CLIENT_ID.to_string(),
         redirect,
         true,
     )

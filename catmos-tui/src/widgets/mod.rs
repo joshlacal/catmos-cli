@@ -2,6 +2,7 @@ pub mod avatar;
 pub mod input;
 pub mod members;
 pub mod messages;
+pub mod security_banner;
 pub mod sidebar;
 pub mod status_bar;
 
@@ -14,24 +15,42 @@ use crate::app::App;
 pub fn render(frame: &mut Frame, app: &App) {
     let size = frame.area();
 
-    // Top-level vertical split: status bar | middle | input
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // status bar
-            Constraint::Min(1),    // message area (fills remaining)
-            Constraint::Length(3), // input bar
-        ])
-        .split(size);
+    if app.has_security_banner() {
+        // Top-level vertical split: status bar | persistent security alert banner | middle | input
+        let vertical = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1), // status bar
+                Constraint::Length(2), // persistent non-dismissible security alert banner (P0 S4)
+                Constraint::Min(1),    // message area (fills remaining)
+                Constraint::Length(3), // input bar
+            ])
+            .split(size);
 
-    // Status bar
-    status_bar::render(frame, app, vertical[0]);
+        status_bar::render(frame, app, vertical[0]);
+        security_banner::render(frame, app, vertical[1]);
+        render_middle(frame, app, vertical[2]);
+        input::render(frame, app, vertical[3]);
+    } else {
+        // Top-level vertical split: status bar | middle | input
+        let vertical = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1), // status bar
+                Constraint::Min(1),    // message area (fills remaining)
+                Constraint::Length(3), // input bar
+            ])
+            .split(size);
 
-    // Middle: optional sidebar | messages | optional members
-    render_middle(frame, app, vertical[1]);
+        // Status bar
+        status_bar::render(frame, app, vertical[0]);
 
-    // Input bar
-    input::render(frame, app, vertical[2]);
+        // Middle: optional sidebar | messages | optional members
+        render_middle(frame, app, vertical[1]);
+
+        // Input bar
+        input::render(frame, app, vertical[2]);
+    }
 }
 
 /// Render the middle section with optional sidebar and member panel.

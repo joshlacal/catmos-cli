@@ -1,12 +1,12 @@
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use catmos_core::types::MessageContent;
 
-use crate::app::App;
+use crate::app::{App, InlineNoticeSeverity};
 
 /// Color palette for sender names, indexed by hashing the DID.
 const SENDER_COLORS: &[Color] = &[
@@ -32,9 +32,10 @@ fn did_color(did: &str) -> Color {
     SENDER_COLORS[hash as usize % SENDER_COLORS.len()]
 }
 
-/// Render the message list.
+/// Render the message list and non-blocking inline P0 S4 security notices.
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
-    if app.messages.is_empty() {
+    let inline_notices = app.active_inline_security_notices();
+    if app.messages.is_empty() && inline_notices.is_empty() {
         let placeholder = Paragraph::new("  No messages yet. Send one with Enter.")
             .style(Style::default().fg(Color::DarkGray));
         frame.render_widget(placeholder, area);
@@ -112,6 +113,38 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
             "  ── You joined this conversation ──",
             Style::default().fg(Color::DarkGray),
         )));
+    }
+
+    // Append non-blocking inline security notices (peer new device, peer safety-key change,
+    // witness anomaly, or unexpected own leaf).
+    for notice in inline_notices {
+        let (badge, style) = match notice.severity {
+            InlineNoticeSeverity::Critical => (
+                "[SECURITY] ",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            InlineNoticeSeverity::Warning => (
+                "[SAFETY] ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            InlineNoticeSeverity::Info => ("[NOTICE] ", Style::default().fg(Color::LightYellow)),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{} ", notice.timestamp),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(badge, style),
+            Span::styled(notice.text, style),
+        ]));
+        if let Some(hint) = notice.action_hint {
+            lines.push(Line::from(vec![
+                Span::styled("      ↳ ", Style::default().fg(Color::DarkGray)),
+                Span::styled(hint, style),
+            ]));
+        }
     }
 
     // Apply scroll offset: show lines ending at (len - scroll_offset)

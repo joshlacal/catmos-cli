@@ -75,6 +75,8 @@ pub struct ChatService {
     pub(crate) groupinfo_404_tracker: Arc<Mutex<GroupInfo404Tracker>>,
     pub(crate) inventory_session: Arc<RwLock<Option<(String, String)>>>,
     pub(crate) quarantine_events: tokio::sync::broadcast::Sender<QuarantineEvent>,
+    pub(crate) platform_events:
+        tokio::sync::broadcast::Sender<crate::unified_client::PlatformChangeEvent>,
     pub(crate) unified_client: Arc<RwLock<Option<Arc<crate::CliUnifiedMlsClient>>>>,
     pub(crate) last_advanced_read_seq: Arc<Mutex<HashMap<String, u64>>>,
     pub(crate) read_state_override: Arc<Mutex<Option<Arc<ReadStateOverrideFn>>>>,
@@ -101,6 +103,7 @@ impl ChatService {
             groupinfo_404_tracker: Arc::new(Mutex::new(GroupInfo404Tracker::new())),
             inventory_session: Arc::new(RwLock::new(None)),
             quarantine_events: tokio::sync::broadcast::channel(32).0,
+            platform_events: tokio::sync::broadcast::channel(128).0,
             unified_client: Arc::new(RwLock::new(None)),
             last_advanced_read_seq: Arc::new(Mutex::new(HashMap::new())),
             read_state_override: Arc::new(Mutex::new(None)),
@@ -116,8 +119,27 @@ impl ChatService {
         self.quarantine_events.subscribe()
     }
 
+    pub fn subscribe_platform_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::unified_client::PlatformChangeEvent> {
+        self.platform_events.subscribe()
+    }
+
     pub async fn set_unified_client(&self, client: Arc<crate::CliUnifiedMlsClient>) {
         self.refresh_unified_bearer(&client).await;
+        let mut rx = client.subscribe_change_events();
+        let tx = self.platform_events.clone();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        let _ = tx.send(ev);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
         *self.unified_client.write().await = Some(client);
     }
 
@@ -128,7 +150,7 @@ impl ChatService {
     pub async fn require_unified_client(&self) -> Result<Arc<crate::CliUnifiedMlsClient>> {
         self.unified_client().await.ok_or_else(|| {
             CatmosError::Other(
-                "MLS/Spaces client is disabled by default (ctl #2). Run `catmos labyrinth enable` first."
+                "MLS/Spaces client is disabled by default (ctl #2). Run `catmos partridge enable` first."
                     .to_string(),
             )
         })
@@ -830,15 +852,57 @@ impl ChatService {
             })
     }
 
-    pub async fn list_devices(&self) -> Result<Vec<Device>> {
+    pub async fn list_registered_devices(
+        &self,
+    ) -> Result<Vec<crate::unified_client::RegisteredDeviceInfo>> {
         let unified = self.require_unified_client().await?;
         self.refresh_unified_bearer(&unified).await;
-        let self_did = self.did().to_string();
         let u = Arc::clone(&unified);
-        let infos = tokio::task::spawn_blocking(move || u.list_devices())
+        tokio::task::spawn_blocking(move || u.list_devices())
             .await
             .map_err(|e| CatmosError::Other(format!("join unified list_devices: {e}")))?
-            .map_err(|e| CatmosError::Other(e.to_string()))?;
+            .map_err(|e| CatmosError::Other(e.to_string()))
+    }
+
+    pub async fn is_device_pending_approval(&self) -> Result<bool> {
+        let unified = self.require_unified_client().await?;
+        let u = Arc::clone(&unified);
+        tokio::task::spawn_blocking(move || u.is_device_pending_approval())
+            .await
+            .map_err(|e| {
+                CatmosError::Other(format!("join unified is_device_pending_approval: {e}"))
+            })?
+            .map_err(|e| CatmosError::Other(e.to_string()))
+    }
+
+    pub async fn propose_peer_repin(
+        &self,
+        peer_did: &str,
+    ) -> Result<crate::unified_client::PeerRepinProposalInfo> {
+        let unified = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&unified).await;
+        let target = peer_did.to_string();
+        let u = Arc::clone(&unified);
+        tokio::task::spawn_blocking(move || u.propose_peer_repin(&target))
+            .await
+            .map_err(|e| CatmosError::Other(format!("join unified propose_peer_repin: {e}")))?
+            .map_err(|e| CatmosError::Other(e.to_string()))
+    }
+
+    pub async fn repin_peer(&self, peer_did: &str, confirmed_head: Vec<u8>) -> Result<()> {
+        let unified = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&unified).await;
+        let target = peer_did.to_string();
+        let u = Arc::clone(&unified);
+        tokio::task::spawn_blocking(move || u.repin_peer(&target, confirmed_head))
+            .await
+            .map_err(|e| CatmosError::Other(format!("join unified repin_peer: {e}")))?
+            .map_err(|e| CatmosError::Other(e.to_string()))
+    }
+
+    pub async fn list_devices(&self) -> Result<Vec<Device>> {
+        let self_did = self.did().to_string();
+        let infos = self.list_registered_devices().await?;
         Ok(infos
             .into_iter()
             .map(|d| {
@@ -848,11 +912,19 @@ impl ChatService {
                 } else {
                     ""
                 };
-                let device_name = format!("{base_name} [{}]{current_tag}", d.status);
+                let unrec_tag = if d.unrecognized {
+                    " [UNRECOGNIZED]"
+                } else {
+                    ""
+                };
+                let device_name = format!("{base_name} [{}]{current_tag}{unrec_tag}", d.status);
                 Device {
                     mls_did: format!("{self_did}#{}", d.device_id),
                     device_id: d.device_id,
                     device_name,
+                    status: d.status,
+                    is_current_device: d.is_current_device,
+                    unrecognized: d.unrecognized,
                 }
             })
             .collect())
@@ -1568,7 +1640,7 @@ mod tests {
         );
 
         let error = service
-            .get_service_token("blue.catbird.labyrinth.getRecoveryShareCapabilities")
+            .get_service_token("blue.catbird.partridge.getRecoveryShareCapabilities")
             .await
             .unwrap_err();
         assert!(matches!(error, CatmosError::AuthFailed(message) if message.contains("503")));

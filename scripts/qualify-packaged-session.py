@@ -24,10 +24,10 @@ HANDLE = "package-user.example"
 AUDIENCE = "did:web:package-delivery.example"
 # Matches catbird-mls INITIAL_ENROLLMENT_KEY_PACKAGE_REPLENISH_COUNT (plus 2 inline enrollDevice packages).
 INITIAL_REPLENISH_COUNT = 16
-SCOPES = ["atproto", "blob:*/*", "repo:blue.catbird.labyrinth.mailboxKeys",
+SCOPES = ["atproto", "blob:*/*", "repo:blue.catbird.partridge.mailboxKeys",
           "repo:blue.catbird.chat.device?action=create", "repo:blue.catbird.chat.deviceRevocation?action=create",
-          "space:blue.catbird.labyrinth.mailbox?collection=*&manage=create&manage=delete",
-          "space:blue.catbird.labyrinth.conversation?authority=*&collection=*"]
+          "space:blue.catbird.partridge.mailbox?collection=*&manage=create&manage=delete",
+          "space:blue.catbird.partridge.conversation?authority=*&collection=*"]
 
 
 def decode(value):

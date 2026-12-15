@@ -3,6 +3,9 @@ use tokio::sync::mpsc;
 use tracing::error;
 
 use catmos_core::types::Conversation;
+use catmos_core::unified_client::{
+    PeerRepinProposalInfo, PlatformChangeEvent, RegisteredDeviceInfo,
+};
 
 /// Events the TUI main loop can receive.
 #[derive(Debug)]
@@ -44,6 +47,15 @@ pub enum AppEvent {
     MessageSent { convo_id: String, seq: u64 },
     /// A message send failed.
     SendFailed(String),
+    /// Unified `CatbirdMlsClient` reactive state/security change (`P0 S4`).
+    PlatformChange(PlatformChangeEvent),
+    /// Refreshed account device inventory (`P0 S4` banner state).
+    DevicesUpdated {
+        devices: Vec<RegisteredDeviceInfo>,
+        local_pending: bool,
+    },
+    /// Non-blocking peer mailbox re-pin proposal fetched for review.
+    PeerRepinProposed(PeerRepinProposalInfo),
     /// An error to display in the status bar.
     Error(String),
 }

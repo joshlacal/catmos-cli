@@ -1,4 +1,7 @@
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use tokio::sync::RwLock;
@@ -10,10 +13,17 @@ use catmos_core::auth::oauth::OAuthAuth;
 use catmos_core::auth::{restore_saved_auth, AuthMethod};
 use catmos_core::chat::ChatService;
 use catmos_core::mls::MLS_CIPHER_SUITE;
+use catmos_core::qr::{format_otc_pairing_uri, parse_otc_pairing_uri, render_terminal_qr};
+use catmos_core::qr_login::{
+    apply_partridge_app_handoff, build_handoff_bundle, build_partridge_app_handoff,
+    default_device_label, generate_binding_nonce, sanitize_device_label, QrLinkResponderSession,
+    QrLoginOfferState,
+};
 use catmos_core::storage::aliases::AliasStore;
 use catmos_core::storage::config::Config;
 use catmos_core::storage::db::Database;
 use catmos_core::types::MessageContent;
+use catmos_core::unified_client::{CliPlatformTransport, OtcPairingPollOutcome};
 
 #[derive(Parser)]
 #[command(name = "catmos", about = "MLS group chat in your terminal")]
@@ -46,7 +56,7 @@ enum Commands {
     Messages {
         convo: String,
     },
-    /// Sign in through the Catmos OAuth client assertion backend
+    /// Sign in through the Catmos OAuth client assertion backend or P2 QR login
     Login {
         handle: Option<String>,
         #[arg(long)]
@@ -54,6 +64,18 @@ enum Commands {
         /// Sign in through the legacy Nest OAuth gateway
         #[arg(long, conflicts_with = "app_password")]
         nest: bool,
+        /// Sign in by scanning a compact terminal QR code from an existing signed-in device
+        #[arg(long, conflicts_with_all = ["app_password", "nest"])]
+        qr: bool,
+        /// Stateless rendezvous relay URL (defaults to CATMOS_RENDEZVOUS_RELAY_URL or mls_url)
+        #[arg(long, requires = "qr")]
+        relay: Option<String>,
+        /// Human-readable device label shown on the approving device (<= 128 UTF-8 bytes)
+        #[arg(long, requires = "qr")]
+        device_label: Option<String>,
+        /// Maximum seconds to wait for QR scan and confirmation
+        #[arg(long, default_value_t = 180)]
+        timeout_secs: u64,
     },
     Logout,
     Accounts,
@@ -93,16 +115,16 @@ enum Commands {
     /// Manage Bluesky blocks (syncs with MLS group membership).
     #[command(subcommand)]
     Block(BlockCommands),
-    /// Manage Labyrinth 1.1 Spaces history backup, 40-char recovery codes, and PQ OTC pairing.
+    /// Manage Partridge Spaces history backup, 40-char recovery codes, PQ OTC pairing, and QR linking.
     #[command(subcommand)]
-    Labyrinth(LabyrinthCommands),
+    Partridge(PartridgeCommands),
 }
 
 #[derive(clap::Subcommand)]
-enum LabyrinthCommands {
-    /// Opt into MLS + Labyrinth 1.1 over ATProto Spaces and enroll this device
+enum PartridgeCommands {
+    /// Opt into MLS + Partridge over ATProto Spaces and enroll this device
     Enable,
-    /// Show Labyrinth 1.1 backup status, active epoch, and enrolled devices
+    /// Show Partridge backup status, active epoch, and enrolled devices
     Status,
     /// Generate and bind a 40-character GF(32) recovery code
     RecoverySetup,
@@ -112,19 +134,73 @@ enum LabyrinthCommands {
         #[arg(long)]
         stdin: bool,
     },
-    /// Generate a 6-digit hybrid PQ (CPace + ML-KEM-768) One-Time Code
+    /// Generate a 6-digit hybrid PQ (CPace + ML-KEM-768) One-Time Code on an existing device
     OtcInitiate,
+    /// Start a live 2-device hybrid PQ OTC pairing session (auto-generates a 6-digit code unless --code is given)
+    OtcStart {
+        /// Optional explicit 6-digit code obtained from `catmos partridge otc-initiate`
+        #[arg(long)]
+        code: Option<String>,
+    },
+    /// List unanswered, unexpired pending OTC pairing sessions in OwnerMailbox
+    OtcList,
+    /// Poll OwnerMailbox for a responder reply to the active live OTC session
+    OtcPoll {
+        /// 6-digit OTC pairing code
+        code: String,
+        /// Keep polling every 2 seconds until approved, expired, or timed out
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait when `--wait` is set
+        #[arg(long, default_value_t = 300)]
+        timeout_secs: u64,
+    },
     /// Complete 6-digit hybrid PQ (CPace + ML-KEM-768) One-Time Code pairing
     OtcComplete { code: String },
-    /// Initiate a live 2-device hybrid PQ OTC pairing session
-    OtcStart { code: String },
     /// Respond to a live 2-device hybrid PQ OTC pairing session
     OtcRespond {
         session_id: String,
         #[arg(long)]
         code: Option<String>,
     },
-    /// Verify and reindex Labyrinth history for a conversation
+    /// Cancel any local pending OTC initiator state or responder offer
+    OtcCancel,
+    /// Inspect and explicitly confirm re-pinning a peer's mailbox epoch chain after a reset or key change
+    PeerRepin {
+        /// Peer account DID (`did:plc:...` or `did:web:...`)
+        peer_did: String,
+        /// Skip the interactive safety-number confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Configure or clear the read-only firehose witness endpoint (`GET /witness/v1/actor?did=...`)
+    SetWitness {
+        /// HTTPS witness base URL (omit or pass `--clear` to disable witness cross-checks)
+        endpoint: Option<String>,
+        /// Clear any configured witness endpoint
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Cross-check own or peer PDS device records against the configured firehose witness
+    CheckWitness {
+        /// Optional peer DID to check (defaults to the active account DID)
+        did: Option<String>,
+    },
+    /// Link a new device by pasting a P2 QR rendezvous JSON payload or a `catbird-pair://v1` 6-digit URI
+    Link {
+        /// Scanned/pasted QR JSON payload (`{"v":1,...}`) or `catbird-pair://v1?s=...&c=...` URI
+        payload: Option<String>,
+        /// Skip the interactive device approval prompt
+        #[arg(long)]
+        yes: bool,
+        /// Explicit 2-digit check code shown on the new device (for non-interactive use)
+        #[arg(long)]
+        check_code: Option<String>,
+        /// Optional target pending device UUIDv4 for signing a `#siblingLeafApproval` certificate
+        #[arg(long)]
+        target_device_id: Option<String>,
+    },
+    /// Verify and reindex Partridge history for a conversation
     Reindex { convo: String },
     /// Read or advance MAX-CRDT read state
     ReadState {
@@ -132,7 +208,7 @@ enum LabyrinthCommands {
         #[arg(long)]
         advance_to: Option<u64>,
     },
-    /// Revoke a peer Labyrinth device and rotate the mailbox epoch
+    /// Revoke a peer Partridge device and rotate the mailbox epoch
     RevokeDevice { device_id: String },
 }
 
@@ -421,7 +497,7 @@ async fn open_unified_with_grant(
         .await?
         .ok_or_else(|| anyhow::anyhow!("No saved session. Run `catmos login` first."))?;
     if matches!(restored.auth, AuthMethod::AppPassword { .. }) {
-        anyhow::bail!("Labyrinth requires OAuth. Run `catmos login` in this profile.");
+        anyhow::bail!("Partridge requires OAuth. Run `catmos login` in this profile.");
     }
     let home_ds_did = std::env::var("CATMOS_MLS_DS_DID")
         .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
@@ -455,7 +531,125 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             handle,
             app_password,
             nest,
+            qr,
+            relay,
+            device_label,
+            timeout_secs,
         } => {
+            if qr {
+                let config = Config::load()?;
+                let relay_url = relay
+                    .or_else(|| {
+                        std::env::var("CATMOS_RENDEZVOUS_RELAY_URL")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| config.server.mls_url.clone());
+                let label = device_label
+                    .map(|l| sanitize_device_label(&l))
+                    .unwrap_or_else(default_device_label);
+
+                let auth = CabAuth::open_profile()?;
+                let binding_nonce = generate_binding_nonce()?;
+                let transport = CliPlatformTransport::new();
+                let mut offer = QrLoginOfferState::start(
+                    &transport,
+                    &relay_url,
+                    &binding_nonce,
+                    Some(auth.client_id()),
+                    Some(&label),
+                )?;
+
+                println!("Scan this QR code from an existing signed-in Catbird / Catmos device:\n");
+                println!("{}\n", offer.terminal_qr);
+                println!(
+                    "Or paste this payload into `catmos partridge link` on an existing device:\n  {}\n",
+                    offer.qr_json
+                );
+                println!(
+                    "No camera / 6-digit fallback: run `catmos login <handle>`, then `catmos partridge otc-start`."
+                );
+                println!(
+                    "Waiting for existing device scan (expires in {}s)...",
+                    offer.channel.expires_in
+                );
+
+                let wait_timeout = Duration::from_secs(timeout_secs.max(10));
+                let (check_code, stage2_etag) = match offer
+                    .wait_for_kem_accept(&transport, Duration::from_secs(1), wait_timeout)
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        offer.abort(&transport);
+                        return Err(err);
+                    }
+                };
+
+                println!("\nExisting device scanned the QR code!");
+                println!("  2-digit check code: {check_code}");
+                println!(
+                    "Confirm this exact 2-digit code on your existing device to approve device linking..."
+                );
+
+                let bundle = offer
+                    .wait_for_handoff(
+                        &transport,
+                        &stage2_etag,
+                        Duration::from_secs(1),
+                        wait_timeout,
+                    )
+                    .await?;
+
+                let login_target = handle.as_deref().unwrap_or(&bundle.did);
+                println!(
+                    "QR handoff received for {}. Continuing with standard ATProto OAuth sign-in for {login_target}...",
+                    bundle.did
+                );
+                let account = auth.login(login_target).await?;
+
+                let db = open_account_db(&account.did).await?;
+                db.save_cab_account(&account.did, &account.handle).await?;
+                Config::save_account_metadata(&account.did, Some(&account.handle))?;
+                let mut config = Config::load()?;
+                config.default_account = Some(account.did.clone());
+                config.save()?;
+                println!("Logged in as {} ({})", account.handle, account.did);
+
+                if let Some(ref app_handoff) = bundle.app_handoff {
+                    if !account.did.eq_ignore_ascii_case(&bundle.did) {
+                        eprintln!(
+                            "Warning: signed-in DID ({}) differs from QR handoff DID ({}); skipping Partridge handoff.",
+                            account.did, bundle.did
+                        );
+                    } else {
+                        match open_unified_with_grant(&config, &account.did).await {
+                            Ok((client, grants)) => {
+                                let applied = apply_partridge_app_handoff(&client, app_handoff)?;
+                                if applied.admission_proof_stored {
+                                    println!(
+                                        "Stored sibling leaf admission proof for existing MLS groups."
+                                    );
+                                }
+                                if let Ok((receipt, _)) = client.enable_and_enroll(&grants) {
+                                    println!(
+                                        "Enrolled device {} (pending_approval={})",
+                                        receipt.device_id,
+                                        client.is_device_pending_approval().unwrap_or(false)
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "Note: could not apply Partridge app handoff automatically ({err}). Run `catmos partridge enable`."
+                                );
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
             let handle = match handle {
                 Some(h) => h,
                 None => {
@@ -908,15 +1102,69 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
         Commands::Device(sub) => match sub {
             DeviceCommands::List => {
                 let svc = init_service().await?;
-                let devices = svc.list_devices().await?;
+                let self_did = svc.did().to_string();
+                let devices = svc.list_registered_devices().await?;
+                let local_pending = svc.is_device_pending_approval().await.unwrap_or(false);
                 if devices.is_empty() {
                     println!("No devices registered.");
                 } else {
-                    for d in &devices {
-                        println!(
-                            "  {} (did={}, id={})",
-                            d.device_name, d.mls_did, d.device_id
+                    let mut alert_lines: Vec<String> = Vec::new();
+                    if local_pending {
+                        alert_lines.push(
+                            "This device is PENDING APPROVAL — approve from an active sibling (`catmos device approve <id>`) or pair with `catmos partridge otc-start`."
+                                .to_string(),
                         );
+                    }
+                    for d in &devices {
+                        let name = d.device_name.as_deref().unwrap_or(&d.device_id);
+                        let mut tags = vec![format!("[{}]", d.status)];
+                        if d.is_current_device {
+                            tags.push("[current]".to_string());
+                        }
+                        if d.unrecognized {
+                            tags.push("[UNRECOGNIZED]".to_string());
+                        }
+                        if d.status == "pds_only" {
+                            tags.push("[PDS_ONLY - ghost device]".to_string());
+                        } else if d.status == "witness_only" {
+                            tags.push("[WITNESS_ONLY - split-view anomaly]".to_string());
+                        } else if d.status == "ds_unavailable" {
+                            tags.push("[DS_UNAVAILABLE - PDS verified]".to_string());
+                        } else if d.status == "pending_approval" {
+                            tags.push("[PENDING_APPROVAL]".to_string());
+                        }
+                        println!(
+                            "  {} {} (did={}#{}, id={})",
+                            name,
+                            tags.join(" "),
+                            self_did,
+                            d.device_id,
+                            d.device_id
+                        );
+                        if !d.is_current_device && d.status == "pending_approval" {
+                            alert_lines.push(format!(
+                                "Pending sibling device {} — approve (`catmos device approve {}`) or revoke (`catmos device remove {}`).",
+                                d.device_id, d.device_id, d.device_id
+                            ));
+                        } else if d.unrecognized
+                            || matches!(d.status.as_str(), "pds_only" | "witness_only")
+                        {
+                            alert_lines.push(format!(
+                                "UNRECOGNIZED device {} (status={}) — revoke immediately: `catmos device remove {}`",
+                                d.device_id, d.status, d.device_id
+                            ));
+                        } else if d.status == "ds_unavailable" {
+                            alert_lines.push(
+                                "Home delivery service unavailable; device inventory verified from PDS CARv1 records."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    if !alert_lines.is_empty() {
+                        println!("\nSECURITY ALERTS:");
+                        for alert in alert_lines {
+                            println!("  ! {alert}");
+                        }
                     }
                 }
             }
@@ -1196,7 +1444,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             }
         },
 
-        Commands::Labyrinth(subcmd) => {
+        Commands::Partridge(subcmd) => {
             let config = Config::load()?;
             let did = config
                 .default_account
@@ -1206,20 +1454,27 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             let data_dir = Config::native_storage_root()?;
 
             match subcmd {
-                LabyrinthCommands::Enable => {
+                PartridgeCommands::Enable => {
                     let (client, grants) = open_unified_with_grant(&config, &did).await?;
                     let (receipt, _) = client.enable_and_enroll(&grants)?;
                     match client.prepare_approved_archive()? {
                         Some(status) => println!(
-                            "Labyrinth backup is ready for {} (device={}, mailbox={}, epoch={})",
-                            receipt.account_did, receipt.device_id, status.mailbox_space_uri, status.epoch_seq
+                            "Partridge backup is ready for {} (device={}, mailbox={}, epoch={})",
+                            receipt.account_did,
+                            receipt.device_id,
+                            status.mailbox_space_uri,
+                            status.epoch_seq
                         ),
-                        None => println!("Device enrolled. Unlock the existing backup with `catmos labyrinth recovery-restore`."),
+                        None => println!(
+                            "Device enrolled. Unlock the existing backup with `catmos partridge recovery-restore` or `catmos partridge otc-start`."
+                        ),
                     }
                 }
-                LabyrinthCommands::Status => {
+                PartridgeCommands::Status => {
                     if !catmos_core::CliUnifiedMlsClient::is_opted_in(&data_dir, &did) {
-                        println!("Labyrinth status: disabled (Chat/Spaces off by default; run `catmos labyrinth enable`).");
+                        println!(
+                            "Partridge status: disabled (Chat/Spaces off by default; run `catmos partridge enable`)."
+                        );
                     } else {
                         let client = open_unified_for_did(&config, &did).await?;
                         let mut status = serde_json::to_value(client.status()?)?;
@@ -1228,33 +1483,125 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         println!("{}", serde_json::to_string_pretty(&status)?);
                     }
                 }
-                LabyrinthCommands::RecoverySetup => {
+                PartridgeCommands::RecoverySetup => {
                     let client = open_unified_for_did(&config, &did).await?;
                     let code = client.setup_recovery_code()?;
-                    println!("40-character GF(32) Labyrinth recovery code:\n{code}");
+                    println!("40-character GF(32) Partridge recovery code:\n{code}");
                 }
-                LabyrinthCommands::RecoveryRestore { stdin } => {
+                PartridgeCommands::RecoveryRestore { stdin } => {
                     let code = if stdin {
                         use std::io::BufRead as _;
                         let mut line = String::new();
                         std::io::stdin().lock().read_line(&mut line)?;
                         line.trim().to_string()
                     } else {
-                        rpassword::prompt_password("Labyrinth recovery code: ")?
+                        rpassword::prompt_password("Partridge recovery code: ")?
                     };
                     let client = open_unified_for_did(&config, &did).await?;
                     let status = client.restore_recovery_code(&code)?;
-                    println!("Restored Labyrinth mailbox to epoch {}", status.epoch_seq);
+                    println!("Restored Partridge mailbox to epoch {}", status.epoch_seq);
                     if client.is_device_pending_approval()? {
-                        println!("Device {} is still pending chat approval. Rerun `catmos labyrinth enable` to check enrollment.", client.device_id());
+                        println!(
+                            "Device {} is still pending chat approval. Rerun `catmos partridge enable` to check enrollment.",
+                            client.device_id()
+                        );
                     }
                 }
-                LabyrinthCommands::OtcInitiate => {
+                PartridgeCommands::OtcInitiate => {
                     let client = open_unified_for_did(&config, &did).await?;
                     let offer = client.initiate_otc()?;
                     println!("6-digit hybrid PQ OTC code: {}", offer.formatted_code);
                 }
-                LabyrinthCommands::OtcComplete { code } => {
+                PartridgeCommands::OtcStart { code } => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    if let Some(explicit_code) = code {
+                        let session = client.start_otc(&explicit_code)?;
+                        let uri = format_otc_pairing_uri(&session.session_id_hex, &explicit_code);
+                        println!(
+                            "Started live 2-device OTC session: session_id={} expires_at_ms={}",
+                            session.session_id_hex, session.expires_at_ms
+                        );
+                        println!("Pairing URI: {uri}");
+                        println!(
+                            "State persisted in SQLCipher. Run `catmos partridge otc-poll <code >` or `catmos partridge otc-complete <code>` once approved."
+                        );
+                    } else {
+                        let pairing = client.start_otc_with_generated_code()?;
+                        let uri = format_otc_pairing_uri(
+                            &pairing.session_id_hex,
+                            &pairing.six_digit_code,
+                        );
+                        println!("Started live 2-device hybrid PQ OTC session:");
+                        println!("  6-digit code: {}", pairing.formatted_code);
+                        println!("  Session ID:   {}", pairing.session_id_hex);
+                        println!("  Pairing URI:  {uri}");
+                        println!("  Expires at:   {} ms", pairing.expires_at_ms);
+                        if let Ok(qr_art) = render_terminal_qr(&uri) {
+                            println!("\n{qr_art}\n");
+                        }
+                        println!(
+                            "Approve from an existing device with `catmos partridge link '{uri}'` or `catmos partridge otc-respond {} --code {}`.",
+                            pairing.session_id_hex, pairing.six_digit_code
+                        );
+                        println!(
+                            "Then finish here with `catmos partridge otc-poll {} --wait` or `catmos partridge otc-complete {}`.",
+                            pairing.six_digit_code, pairing.six_digit_code
+                        );
+                    }
+                }
+                PartridgeCommands::OtcList => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    let sessions = client.list_pending_otc_sessions()?;
+                    if sessions.is_empty() {
+                        println!("No pending remote OTC pairing sessions.");
+                    } else {
+                        for s in &sessions {
+                            println!(
+                                "  session_id={} created_at_ms={} expires_at_ms={} pubkey={}...",
+                                s.session_id_hex,
+                                s.created_at_ms,
+                                s.expires_at_ms,
+                                hex::encode(
+                                    &s.initiator_device_key_pubkey
+                                        [..8.min(s.initiator_device_key_pubkey.len())]
+                                )
+                            );
+                        }
+                    }
+                }
+                PartridgeCommands::OtcPoll {
+                    code,
+                    wait,
+                    timeout_secs,
+                } => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+                    loop {
+                        match client.poll_otc(&code)? {
+                            OtcPairingPollOutcome::WaitingForApproval => {
+                                if !wait || std::time::Instant::now() >= deadline {
+                                    println!("OTC pairing status: waiting for approval.");
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
+                            OtcPairingPollOutcome::Expired => {
+                                println!("OTC pairing session expired.");
+                                break;
+                            }
+                            OtcPairingPollOutcome::Completed { completion } => {
+                                println!(
+                                    "Completed hybrid PQ CPace + ML-KEM-768 pairing (ek={}B, ct={}B, epoch={})",
+                                    completion.initiator_mlkem768_ek_len,
+                                    completion.responder_mlkem768_ct_len,
+                                    completion.new_epoch_seq
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                PartridgeCommands::OtcComplete { code } => {
                     let client = open_unified_for_did(&config, &did).await?;
                     let done = client.complete_otc(&code)?;
                     println!(
@@ -1264,25 +1611,217 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         done.new_epoch_seq
                     );
                 }
-                LabyrinthCommands::OtcStart { code } => {
-                    let client = open_unified_for_did(&config, &did).await?;
-                    let session = client.start_otc(&code)?;
-                    println!(
-                        "Started live 2-device OTC session: session_id={} expires_at_ms={}",
-                        session.session_id_hex, session.expires_at_ms
-                    );
-                }
-                LabyrinthCommands::OtcRespond { session_id, code } => {
+                PartridgeCommands::OtcRespond { session_id, code } => {
                     let client = open_unified_for_did(&config, &did).await?;
                     client.respond_otc(&session_id, code.as_deref())?;
                     println!("Responded to live 2-device OTC session {session_id}");
                 }
-                LabyrinthCommands::Reindex { convo } => {
+                PartridgeCommands::OtcCancel => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    client.cancel_otc()?;
+                    println!("Cancelled local pending OTC pairing state.");
+                }
+                PartridgeCommands::PeerRepin { peer_did, yes } => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    let proposal = client.propose_peer_repin(&peer_did)?;
+                    println!("Peer mailbox re-pin proposal for {}:", proposal.did);
+                    println!("  Previous epoch:    {:?}", proposal.previous_seq);
+                    if let Some(ref old_sn) = proposal.old_safety_number {
+                        println!("  Old safety number: {old_sn}");
+                    }
+                    println!("  Offered epoch:     {}", proposal.offered_seq);
+                    println!("  Offered head:      {}", proposal.offered_head_hex);
+                    println!("  New safety number: {}", proposal.safety_number);
+                    if proposal.hold_remaining_ms > 0 {
+                        println!(
+                            "  72-hour hold remaining: {} ms (re-pin may be rejected until hold expires)",
+                            proposal.hold_remaining_ms
+                        );
+                    }
+                    if !yes {
+                        eprint!(
+                            "Confirm re-pinning {} to safety number `{}`? [y/N]: ",
+                            proposal.did, proposal.safety_number
+                        );
+                        let mut answer = String::new();
+                        std::io::stdin().read_line(&mut answer)?;
+                        let trimmed = answer.trim();
+                        if !trimmed.eq_ignore_ascii_case("y")
+                            && !trimmed.eq_ignore_ascii_case("yes")
+                            && trimmed != proposal.safety_number
+                        {
+                            println!("Cancelled peer re-pin.");
+                            return Ok(());
+                        }
+                    }
+                    let confirmed_head = hex::decode(&proposal.offered_head_hex)?;
+                    client.repin_peer(&peer_did, confirmed_head)?;
+                    println!(
+                        "Re-pinned peer {} to epoch {} (safety number {}).",
+                        proposal.did, proposal.offered_seq, proposal.safety_number
+                    );
+                }
+                PartridgeCommands::SetWitness { endpoint, clear } => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    if clear || endpoint.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                        client.set_witness_endpoint(None)?;
+                        println!("Cleared firehose witness endpoint.");
+                    } else {
+                        let url = endpoint.unwrap();
+                        client.set_witness_endpoint(Some(url.clone()))?;
+                        println!("Configured firehose witness endpoint: {url}");
+                    }
+                }
+                PartridgeCommands::CheckWitness { did: target_did } => {
+                    let client = open_unified_for_did(&config, &did).await?;
+                    let report = match target_did {
+                        Some(ref peer) => client.cross_check_witness_for_did(
+                            peer,
+                            &std::collections::BTreeMap::new(),
+                        )?,
+                        None => client.check_own_witness()?,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    if !report.witness_available {
+                        println!(
+                            "Witness unavailable or not configured. Set one with `catmos partridge set-witness https://...`."
+                        );
+                    } else if report.anomalies_detected {
+                        println!(
+                            "SECURITY WARNING: Firehose witness detected split-view or device-key anomalies!"
+                        );
+                    }
+                }
+                PartridgeCommands::Link {
+                    payload,
+                    yes,
+                    check_code,
+                    target_device_id,
+                } => {
+                    let raw_payload = match payload {
+                        Some(p) => p,
+                        None => {
+                            eprint!("Paste QR JSON payload or `catbird-pair://v1?...` URI: ");
+                            let mut line = String::new();
+                            std::io::stdin().read_line(&mut line)?;
+                            line.trim().to_string()
+                        }
+                    };
+                    if let Some((session_id, six_digit_code)) = parse_otc_pairing_uri(&raw_payload)?
+                    {
+                        let client = open_unified_for_did(&config, &did).await?;
+                        client.respond_otc(&session_id, Some(&six_digit_code))?;
+                        println!(
+                            "Approved 6-digit OTC pairing session {session_id} via catbird-pair URI."
+                        );
+                        return Ok(());
+                    }
+
+                    let client = open_unified_for_did(&config, &did).await?;
+                    let transport = CliPlatformTransport::new();
+                    let session =
+                        QrLinkResponderSession::accept_qr_payload(&transport, &raw_payload)?;
+                    // Only resolve an explicit `--target-device-id` sibling before prompting.
+                    // Never implicitly auto-select `pending[0]` (S2/S4 ghost-device defense).
+                    let explicit_target = if let Some(ref target_id) = target_device_id {
+                        let devices = match client.list_devices() {
+                            Ok(list) => list,
+                            Err(err) => {
+                                session.abort(&transport);
+                                return Err(err);
+                            }
+                        };
+                        match devices.into_iter().find(|d| &d.device_id == target_id) {
+                            Some(dev) => Some(dev),
+                            None => {
+                                session.abort(&transport);
+                                anyhow::bail!("Target device {target_id} not found in device list");
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    println!("New device requesting link:");
+                    println!(
+                        "  Device label: {}",
+                        session.device_label().unwrap_or("<unspecified>")
+                    );
+                    if let Some(cid) = session.client_id() {
+                        println!("  Client ID:    {cid}");
+                    }
+                    println!("  Session bind: {}", session.jkt_new());
+                    if let Some(ref target) = explicit_target {
+                        println!(
+                            "  Target device: {} ({}, status={})",
+                            target.device_id,
+                            target.device_name.as_deref().unwrap_or("<unnamed>"),
+                            target.status
+                        );
+                    }
+
+                    if !yes {
+                        eprint!("Approve linking this device to {did}? [y/N]: ");
+                        let mut answer = String::new();
+                        std::io::stdin().read_line(&mut answer)?;
+                        if !answer.trim().eq_ignore_ascii_case("y")
+                            && !answer.trim().eq_ignore_ascii_case("yes")
+                        {
+                            session.abort(&transport);
+                            println!("Cancelled device linking and destroyed relay channel.");
+                            return Ok(());
+                        }
+                    }
+
+                    let entered_code = match check_code {
+                        Some(c) => c,
+                        None => {
+                            eprint!("Enter the 2-digit check code shown on the new device: ");
+                            let mut line = String::new();
+                            std::io::stdin().read_line(&mut line)?;
+                            line.trim().to_string()
+                        }
+                    };
+
+                    // Verify 2-digit check code in constant time BEFORE signing any Partridge
+                    // sibling approval or sending handoff secrets (P2 draft §4.4).
+                    if !session.verify_check_code(&entered_code) {
+                        session.abort(&transport);
+                        anyhow::bail!(
+                            "2-digit check code mismatch — aborted linking and destroyed relay channel without approving any device."
+                        );
+                    }
+
+                    // Build PartridgeAppHandoff ONLY when `--target-device-id` was explicitly
+                    // specified and confirmed above (never auto-approve an unconfirmed pending device).
+                    let app_handoff = if let Some(ref target) = explicit_target {
+                        match build_partridge_app_handoff(
+                            &client,
+                            &target.device_id,
+                            &target.signature_public_key,
+                            target.auth_generation,
+                            None,
+                        ) {
+                            Ok(handoff) => Some(handoff),
+                            Err(err) => {
+                                session.abort(&transport);
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    let bundle = build_handoff_bundle(&did, app_handoff);
+                    session.confirm_and_send_handoff(&transport, &entered_code, &bundle)?;
+                    println!("Sent encrypted handoff bundle to the new device.");
+                }
+                PartridgeCommands::Reindex { convo } => {
                     let client = open_unified_for_did(&config, &did).await?;
                     let indexed = client.verify_and_reindex_history(&convo)?;
                     println!("Verified and reindexed {indexed} history message(s) for {convo}");
                 }
-                LabyrinthCommands::ReadState { convo, advance_to } => {
+                PartridgeCommands::ReadState { convo, advance_to } => {
                     let client = open_unified_for_did(&config, &did).await?;
                     match (convo, advance_to) {
                         (Some(cid), Some(seq)) => {
@@ -1302,7 +1841,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         }
                     }
                 }
-                LabyrinthCommands::RevokeDevice { device_id } => {
+                PartridgeCommands::RevokeDevice { device_id } => {
                     let client = open_unified_for_did(&config, &did).await?;
                     let report = client.revoke_device_unified(&device_id)?;
                     println!(
@@ -1310,7 +1849,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         report.groups_updated
                     );
                     if let Some(epoch) = report.new_epoch_seq {
-                        println!("Rotated the Labyrinth mailbox to epoch {epoch}.");
+                        println!("Rotated the Partridge mailbox to epoch {epoch}.");
                     }
                     if let Some(ref rekeyed) = report.rekeyed_recovery_code {
                         println!("Re-keyed 40-char recovery code:\n{rekeyed}");
@@ -1430,16 +1969,81 @@ mod tests {
             "catmos",
             "--profile",
             "restore-c2",
-            "labyrinth",
+            "partridge",
             "recovery-restore",
             "--stdin",
         ])
-        .expect("parse labyrinth recovery-restore --stdin");
+        .expect("parse partridge recovery-restore --stdin");
         match restore.command {
-            Some(Commands::Labyrinth(LabyrinthCommands::RecoveryRestore { stdin })) => {
+            Some(Commands::Partridge(PartridgeCommands::RecoveryRestore { stdin })) => {
                 assert!(stdin);
             }
-            _ => panic!("expected LabyrinthCommands::RecoveryRestore"),
+            _ => panic!("expected PartridgeCommands::RecoveryRestore"),
+        }
+
+        let qr_login = Cli::try_parse_from([
+            "catmos",
+            "login",
+            "--qr",
+            "--relay",
+            "https://chat.catbird.blue",
+            "--device-label",
+            "MacBook Pro",
+        ])
+        .expect("parse login --qr");
+        match qr_login.command {
+            Some(Commands::Login {
+                qr,
+                relay,
+                device_label,
+                ..
+            }) => {
+                assert!(qr);
+                assert_eq!(relay.as_deref(), Some("https://chat.catbird.blue"));
+                assert_eq!(device_label.as_deref(), Some("MacBook Pro"));
+            }
+            _ => panic!("expected Commands::Login --qr"),
+        }
+
+        let otc_auto = Cli::try_parse_from(["catmos", "partridge", "otc-start"])
+            .expect("parse partridge otc-start generated");
+        assert!(matches!(
+            otc_auto.command,
+            Some(Commands::Partridge(PartridgeCommands::OtcStart {
+                code: None
+            }))
+        ));
+
+        let otc_explicit =
+            Cli::try_parse_from(["catmos", "partridge", "otc-start", "--code", "123456"])
+                .expect("parse partridge otc-start --code");
+        assert!(matches!(
+            otc_explicit.command,
+            Some(Commands::Partridge(PartridgeCommands::OtcStart {
+                code: Some(ref c)
+            })) if c == "123456"
+        ));
+
+        for args in [
+            vec!["catmos", "partridge", "otc-list"],
+            vec!["catmos", "partridge", "otc-poll", "123456", "--wait"],
+            vec!["catmos", "partridge", "otc-cancel"],
+            vec!["catmos", "partridge", "peer-repin", "did:plc:bob"],
+            vec![
+                "catmos",
+                "partridge",
+                "set-witness",
+                "https://witness.catbird.blue",
+            ],
+            vec!["catmos", "partridge", "check-witness"],
+            vec![
+                "catmos",
+                "partridge",
+                "link",
+                "catbird-pair://v1?s=0123456789abcdef0123456789abcdef&c=123456",
+            ],
+        ] {
+            Cli::try_parse_from(args).expect("parse partridge subcommand");
         }
     }
 }

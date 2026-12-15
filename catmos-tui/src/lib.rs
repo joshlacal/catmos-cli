@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod app;
 pub mod event;
 pub mod keybinds;
@@ -107,9 +109,19 @@ pub async fn run() -> anyhow::Result<()> {
                 app.set_status(format!("list unavailable: {e}"));
             }
         }
+        // P0 S4: hydrate initial device inventory & local pending_approval state so
+        // persistent top-level security banners appear immediately at startup.
+        let local_pending = service.is_device_pending_approval().await.unwrap_or(false);
+        match service.list_registered_devices().await {
+            Ok(devices) => app.update_device_inventory(devices, local_pending),
+            Err(e) => {
+                warn!("Initial list_registered_devices failed: {e}");
+                app.local_device_pending_approval = local_pending;
+            }
+        }
     } else {
         app.set_status(
-            "Chat/Spaces disabled — run `catmos labyrinth enable` to enroll".to_string(),
+            "Chat/Spaces disabled — run `catmos partridge enable` to enroll".to_string(),
         );
     }
 
@@ -123,6 +135,25 @@ pub async fn run() -> anyhow::Result<()> {
 
     // ── 7. Event loop ──────────────────────────────────────────────────
     let (mut events, event_tx) = EventLoop::new(250);
+
+    // ── 7a0. Forward CatbirdMlsClient PlatformChangeEvent alerts (P0 S4) ─
+    {
+        let mut platform_rx = service.subscribe_platform_events();
+        let tx = event_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                match platform_rx.recv().await {
+                    Ok(ev) => {
+                        if tx.send(AppEvent::PlatformChange(ev)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
 
     // ── 7a. Start WebSocket subscription ──────────────────────────────
     // Call subscribe() on the current task, then hand only the receiver
@@ -271,6 +302,14 @@ pub async fn run() -> anyhow::Result<()> {
                         consecutive_failures = 0;
                         circuit_open_until = None;
                         let _ = tx.send(AppEvent::ConvoListUpdated(convos));
+                        if let Ok(devices) = svc.list_registered_devices().await {
+                            let local_pending =
+                                svc.is_device_pending_approval().await.unwrap_or(false);
+                            let _ = tx.send(AppEvent::DevicesUpdated {
+                                devices,
+                                local_pending,
+                            });
+                        }
                     }
                     Err(e) => {
                         consecutive_failures += 1;
@@ -501,6 +540,41 @@ pub(crate) async fn dispatch_app_event(
         AppEvent::SyncCompleted => {
             // No-op: background sync now sends ConvoListUpdated directly
         }
+        AppEvent::PlatformChange(platform_event) => {
+            let needs_device_refresh = matches!(
+                platform_event,
+                catmos_core::unified_client::PlatformChangeEvent::UnrecognizedOwnDeviceDetected { .. }
+                    | catmos_core::unified_client::PlatformChangeEvent::UnexpectedOwnLeafAdded { .. }
+            );
+            app.apply_platform_change_event(platform_event);
+            if needs_device_refresh {
+                let svc = Arc::clone(&app.service);
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(devices) = svc.list_registered_devices().await {
+                        let local_pending = svc.is_device_pending_approval().await.unwrap_or(false);
+                        let _ = tx.send(AppEvent::DevicesUpdated {
+                            devices,
+                            local_pending,
+                        });
+                    }
+                });
+            }
+        }
+        AppEvent::DevicesUpdated {
+            devices,
+            local_pending,
+        } => {
+            app.update_device_inventory(devices, local_pending);
+        }
+        AppEvent::PeerRepinProposed(proposal) => {
+            app.set_status(format!(
+                "peer re-pin proposed for {} (safety: {})",
+                app.display_name(&proposal.did),
+                proposal.safety_number
+            ));
+            app.pending_repin_proposal = Some(proposal);
+        }
         AppEvent::Error(e) => {
             error!("Event error: {e}");
             app.set_status(e);
@@ -525,6 +599,77 @@ async fn handle_chat_key(
             // Future: open join dialog
         }
         Action::CommandPalette => app.screen = Screen::CommandPalette,
+        Action::ApprovePendingDevice => {
+            if let Some(target_id) = app
+                .security_banner()
+                .and_then(|b| b.first_approvable_device_id)
+            {
+                app.set_status(format!("approving sibling device {target_id}..."));
+                let svc = Arc::clone(&app.service);
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    match svc.approve_device_unified(&target_id).await {
+                        Ok(()) => {
+                            if let Ok(devices) = svc.list_registered_devices().await {
+                                let local_pending =
+                                    svc.is_device_pending_approval().await.unwrap_or(false);
+                                let _ = tx.send(AppEvent::DevicesUpdated {
+                                    devices,
+                                    local_pending,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Error(format!("approve failed: {e}")));
+                        }
+                    }
+                });
+            }
+        }
+        Action::RevokeAlertDevice => {
+            if let Some(target_id) = app
+                .security_banner()
+                .and_then(|b| b.first_revocable_device_id)
+            {
+                app.set_status(format!("revoking unrecognized device {target_id}..."));
+                let svc = Arc::clone(&app.service);
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    match svc.revoke_device_unified(&target_id).await {
+                        Ok(_) => {
+                            if let Ok(devices) = svc.list_registered_devices().await {
+                                let local_pending =
+                                    svc.is_device_pending_approval().await.unwrap_or(false);
+                                let _ = tx.send(AppEvent::DevicesUpdated {
+                                    devices,
+                                    local_pending,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Error(format!("revoke failed: {e}")));
+                        }
+                    }
+                });
+            }
+        }
+        Action::InspectPeerRepin => {
+            if let Some(peer_did) = app.active_repin_candidate_did() {
+                app.set_status(format!("fetching re-pin proposal for {peer_did}..."));
+                let svc = Arc::clone(&app.service);
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    match svc.propose_peer_repin(&peer_did).await {
+                        Ok(proposal) => {
+                            let _ = tx.send(AppEvent::PeerRepinProposed(proposal));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Error(format!("peer re-pin failed: {e}")));
+                        }
+                    }
+                });
+            }
+        }
         Action::NextConvo => {
             app.next_conversation();
             reload_messages(app).await;
@@ -902,6 +1047,270 @@ mod tui_event_tests {
         reload_messages(&mut app).await;
         assert!(app.messages.is_empty());
         assert!(!screen_text(&app).contains("after cutoff"));
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn make_registered_device(
+        device_id: &str,
+        status: &str,
+        is_current_device: bool,
+        unrecognized: bool,
+    ) -> catmos_core::unified_client::RegisteredDeviceInfo {
+        catmos_core::unified_client::RegisteredDeviceInfo {
+            device_id: device_id.to_string(),
+            device_name: Some(format!("Device {device_id}")),
+            signature_public_key: vec![0x11; 32],
+            key_id: "kid-test".to_string(),
+            auth_generation: 1,
+            status: status.to_string(),
+            created_at: "2026-12-14T00:00:00Z".to_string(),
+            last_active_at: None,
+            dormant_at: None,
+            labyrinth_device_key_hex: None,
+            is_current_device,
+            unrecognized,
+        }
+    }
+
+    #[tokio::test]
+    async fn persistent_security_alert_banner_is_non_dismissible_for_s4_device_states() {
+        let suffix = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-s4-banner-{}-{suffix}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let db = Arc::new(
+            Database::open(
+                &root.join("tui-s4.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .unwrap(),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: did.to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+        let mut app = App::new(service, true, false);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Clean active inventory: no banner rendered.
+        dispatch_app_event(
+            &mut app,
+            AppEvent::DevicesUpdated {
+                devices: vec![make_registered_device("dev-self", "active", true, false)],
+                local_pending: false,
+            },
+            &tx,
+        )
+        .await;
+        assert!(!app.has_security_banner());
+
+        // 1. Local device pending_approval -> persistent banner.
+        dispatch_app_event(
+            &mut app,
+            AppEvent::DevicesUpdated {
+                devices: vec![make_registered_device(
+                    "dev-self",
+                    "pending_approval",
+                    true,
+                    false,
+                )],
+                local_pending: true,
+            },
+            &tx,
+        )
+        .await;
+        assert!(app.has_security_banner());
+        let rendered = screen_text(&app);
+        assert!(rendered.contains("PENDING APPROVAL"));
+        assert!(rendered.contains("catmos device approve dev-self"));
+
+        // Pressing Esc (Action::Cancel) MUST NOT dismiss the persistent security banner.
+        dispatch_app_event(
+            &mut app,
+            AppEvent::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            &tx,
+        )
+        .await;
+        assert!(
+            app.has_security_banner(),
+            "security alert banner must be non-dismissible"
+        );
+
+        // 2. Unrecognized `pds_only` ghost sibling -> high-urgency revoke banner.
+        dispatch_app_event(
+            &mut app,
+            AppEvent::DevicesUpdated {
+                devices: vec![
+                    make_registered_device("dev-self", "active", true, false),
+                    make_registered_device("dev-ghost-pds", "pds_only", false, true),
+                ],
+                local_pending: false,
+            },
+            &tx,
+        )
+        .await;
+        let rendered_ghost = screen_text(&app);
+        assert!(rendered_ghost.contains("PDS-only ghost device"));
+        assert!(rendered_ghost.contains("catmos device remove dev-ghost-pds"));
+
+        // 3. `ds_unavailable` warning banner when DS is down.
+        dispatch_app_event(
+            &mut app,
+            AppEvent::DevicesUpdated {
+                devices: vec![make_registered_device(
+                    "dev-self",
+                    "ds_unavailable",
+                    true,
+                    false,
+                )],
+                local_pending: false,
+            },
+            &tx,
+        )
+        .await;
+        let rendered_ds_down = screen_text(&app);
+        assert!(rendered_ds_down.contains("Home delivery service unavailable"));
+
+        // 4. Banner clears once the account inventory is clean again.
+        dispatch_app_event(
+            &mut app,
+            AppEvent::DevicesUpdated {
+                devices: vec![make_registered_device("dev-self", "active", true, false)],
+                local_pending: false,
+            },
+            &tx,
+        )
+        .await;
+        assert!(!app.has_security_banner());
+
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn platform_change_events_render_inline_peer_leaf_key_change_and_own_leaf_alerts() {
+        let suffix = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-s4-events-{}-{suffix}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let peer_did = "did:plc:alicepeer1111111111111111";
+        let db = Arc::new(
+            Database::open(
+                &root.join("tui-s4-ev.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .unwrap(),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: did.to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+        let mut app = App::new(service, true, false);
+        app.handle_cache
+            .insert(peer_did.to_string(), "alice.bsky.social".to_string());
+        let mut convo = sample_convo("convo-s4");
+        convo.members.push(catmos_core::types::Member {
+            did: peer_did.to_string(),
+            user_did: peer_did.to_string(),
+            device_id: Some("peer-dev-1".to_string()),
+            device_name: Some("Alice Phone".to_string()),
+            is_admin: false,
+            is_moderator: false,
+            joined_at: chrono::Utc::now(),
+        });
+        app.conversations = vec![convo];
+        app.select_conversation(0);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        use catmos_core::unified_client::PlatformChangeEvent;
+
+        // 1. PeerDeviceAdded renders non-blocking inline notice inside the conversation.
+        dispatch_app_event(
+            &mut app,
+            AppEvent::PlatformChange(PlatformChangeEvent::PeerDeviceAdded {
+                conversation_id: "convo-s4".to_string(),
+                peer_did: peer_did.to_string(),
+                device_id: "peer-dev-new-99".to_string(),
+            }),
+            &tx,
+        )
+        .await;
+        let screen1 = screen_text(&app);
+        assert!(screen1.contains("alice.bsky.social added a new device"));
+        assert!(screen1.contains("peer-dev-new"));
+
+        // 2. PeerIdentityKeyChanged renders inline safety-key change notice + repin prompt.
+        dispatch_app_event(
+            &mut app,
+            AppEvent::PlatformChange(PlatformChangeEvent::PeerIdentityKeyChanged {
+                peer_did: peer_did.to_string(),
+            }),
+            &tx,
+        )
+        .await;
+        let screen2 = screen_text(&app);
+        assert!(screen2.contains("safety key changed"));
+        assert!(screen2.contains("catmos partridge peer-repin"));
+
+        // 3. UnrecognizedOwnDeviceDetected raises persistent top-level banner.
+        dispatch_app_event(
+            &mut app,
+            AppEvent::PlatformChange(PlatformChangeEvent::UnrecognizedOwnDeviceDetected {
+                device_id: "rogue-dev-witness".to_string(),
+                status: "witness_only".to_string(),
+            }),
+            &tx,
+        )
+        .await;
+        assert!(app.has_security_banner());
+        let screen3 = screen_text(&app);
+        assert!(screen3.contains("witness split-view ghost device"));
+        assert!(screen3.contains("rogue-dev-wi"));
+
+        // 4. UnexpectedOwnLeafAdded surfaces BOTH top-level alert banner AND inline thread notice.
+        dispatch_app_event(
+            &mut app,
+            AppEvent::PlatformChange(PlatformChangeEvent::UnexpectedOwnLeafAdded {
+                conversation_id: "convo-s4".to_string(),
+                device_id: "rogue-leaf-42".to_string(),
+            }),
+            &tx,
+        )
+        .await;
+        let screen4 = screen_text(&app);
+        assert!(screen4.contains("Unexpected own MLS leaf"));
+        assert!(screen4.contains("Unexpected own device leaf (rogue-leaf-4)"));
+
         db.close().await;
         let _ = std::fs::remove_dir_all(&root);
     }

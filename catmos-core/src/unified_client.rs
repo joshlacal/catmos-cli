@@ -1,21 +1,23 @@
-//! Unified `CatbirdMlsClient` + Labyrinth 1.1 adapter for `catmos-cli` (`Spec §6.3`, `G2`, `D4`, `I8`, `I15`, `I16`, `ctl #2`).
+//! Unified `CatbirdMlsClient` + Partridge Spaces adapter for `catmos-cli` (`Spec §6.3`, `G2`, `D4`, `I8`, `I15`, `I16`, `ctl #2`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
+pub use catbird_mls::client::qr_rendezvous;
+pub use catbird_mls::client::witness::WitnessCrossCheckReport;
 use catbird_mls::client::{
     account_db_path, account_did_hash_hex, normalize_account_did, CatbirdMlsClient,
     CatbirdMlsClientConfig, EnrollmentReceipt, LabyrinthBackupStatus, LabyrinthRevocationOutcome,
-    OtcPairingCompletion, OtcPairingOffer, PlatformChangeEvent, PlatformChangeObserver,
-    PlatformHttpHeader, PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore,
-    PlatformTransport,
+    OtcPairingCompletion, OtcPairingOffer, PlatformChangeObserver, PlatformHttpHeader,
+    PlatformHttpRequest, PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
 };
 pub use catbird_mls::client::{
     CreateInviteLinkInput, DeviceRevocationReport, InviteLinkInfo, InviteLinkModeDto,
-    LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedSession,
+    LeaveConversationOutcome, MailboxReadStateRecord, OtcInitiatedPairing, OtcInitiatedSession,
+    OtcPairingPollOutcome, PeerRepinProposalInfo, PendingOtcSessionInfo, PlatformChangeEvent,
     RedeemInviteLinkOutcomeDto, RedeemInviteLinkResult, RegisteredDeviceInfo,
     UploadedConversationAttachment,
 };
@@ -1747,11 +1749,14 @@ impl PlatformTransport for CliPlatformTransport {
     }
 }
 
-struct CliChangeObserver;
+struct CliChangeObserver {
+    tx: tokio::sync::broadcast::Sender<PlatformChangeEvent>,
+}
 
 impl PlatformChangeObserver for CliChangeObserver {
     fn on_change(&self, event: PlatformChangeEvent) {
         tracing::debug!(?event, "catmos-cli unified MLS state change");
+        let _ = self.tx.send(event);
     }
 }
 
@@ -1763,6 +1768,7 @@ pub struct CliUnifiedMlsClient {
     keystore: Arc<CliPlatformKeyStore>,
     transport: Arc<CliPlatformTransport>,
     sdk: Arc<CatbirdMlsClient>,
+    change_events: tokio::sync::broadcast::Sender<PlatformChangeEvent>,
 }
 
 impl CliUnifiedMlsClient {
@@ -1932,7 +1938,10 @@ impl CliUnifiedMlsClient {
             home_ds_endpoint,
             pds_endpoint,
         };
-        let observer: Arc<dyn PlatformChangeObserver> = Arc::new(CliChangeObserver);
+        let (change_events, _) = tokio::sync::broadcast::channel(128);
+        let observer: Arc<dyn PlatformChangeObserver> = Arc::new(CliChangeObserver {
+            tx: change_events.clone(),
+        });
         let keystore_for_sdk = Arc::clone(&keystore);
         #[cfg(test)]
         let sdk = {
@@ -1959,6 +1968,7 @@ impl CliUnifiedMlsClient {
             keystore,
             transport,
             sdk,
+            change_events,
         })
     }
 
@@ -1985,6 +1995,14 @@ impl CliUnifiedMlsClient {
 
     pub fn sdk(&self) -> &Arc<CatbirdMlsClient> {
         &self.sdk
+    }
+
+    pub fn transport(&self) -> Arc<CliPlatformTransport> {
+        Arc::clone(&self.transport)
+    }
+
+    pub fn subscribe_change_events(&self) -> tokio::sync::broadcast::Receiver<PlatformChangeEvent> {
+        self.change_events.subscribe()
     }
 
     pub fn device_id(&self) -> &str {
@@ -2047,8 +2065,8 @@ impl CliUnifiedMlsClient {
             let device = self.device_id();
             anyhow::bail!(
                 "Device {device} is pending approval. From an active device, run `catmos device approve {device}`, \
-                 or unlock an existing backup with `catmos labyrinth recovery-restore`. \
-                 Then rerun `catmos labyrinth enable`."
+                 or unlock an existing backup with `catmos partridge recovery-restore` or `catmos partridge otc-start`. \
+                 Then rerun `catmos partridge enable`."
             );
         }
         Ok(self.sdk.prepare_labyrinth_archive()?)
@@ -2056,6 +2074,43 @@ impl CliUnifiedMlsClient {
 
     pub fn approve_device(&self, target_device_id: &str) -> anyhow::Result<()> {
         Ok(self.sdk.approve_device(target_device_id)?)
+    }
+
+    pub fn approve_device_with_key(
+        &self,
+        target_device_id: &str,
+        target_signature_public_key: &[u8],
+        target_auth_generation: i64,
+    ) -> anyhow::Result<()> {
+        Ok(self.sdk.approve_device_with_key(
+            target_device_id,
+            target_signature_public_key,
+            target_auth_generation,
+        )?)
+    }
+
+    pub fn sign_sibling_leaf_approval(
+        &self,
+        target_device_id: &str,
+        target_signature_public_key: &[u8],
+        target_auth_generation: i64,
+    ) -> anyhow::Result<String> {
+        Ok(self.sdk.sign_sibling_leaf_approval(
+            target_device_id,
+            target_signature_public_key,
+            target_auth_generation,
+        )?)
+    }
+
+    pub fn issued_sibling_leaf_approval(
+        &self,
+        target_device_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(self.sdk.issued_sibling_leaf_approval(target_device_id)?)
+    }
+
+    pub fn store_own_admission_proof(&self, proof_json: &str) -> anyhow::Result<()> {
+        Ok(self.sdk.store_own_admission_proof(proof_json)?)
     }
 
     pub fn revoke_device_unified(
@@ -2124,6 +2179,22 @@ impl CliUnifiedMlsClient {
         Ok(self.sdk.start_otc_pairing(six_digit_code)?)
     }
 
+    pub fn start_otc_with_generated_code(&self) -> anyhow::Result<OtcInitiatedPairing> {
+        Ok(self.sdk.start_otc_pairing_with_generated_code()?)
+    }
+
+    pub fn list_pending_otc_sessions(&self) -> anyhow::Result<Vec<PendingOtcSessionInfo>> {
+        Ok(self.sdk.list_pending_otc_sessions()?)
+    }
+
+    pub fn poll_otc(&self, six_digit_code: &str) -> anyhow::Result<OtcPairingPollOutcome> {
+        Ok(self.sdk.poll_otc_pairing(six_digit_code)?)
+    }
+
+    pub fn cancel_otc(&self) -> anyhow::Result<()> {
+        Ok(self.sdk.cancel_otc_pairing()?)
+    }
+
     pub fn respond_otc(
         &self,
         session_id_hex: &str,
@@ -2136,6 +2207,40 @@ impl CliUnifiedMlsClient {
 
     pub fn complete_otc(&self, six_digit_code: &str) -> anyhow::Result<OtcPairingCompletion> {
         Ok(self.sdk.complete_otc_pairing(six_digit_code)?)
+    }
+
+    pub fn propose_peer_repin(&self, peer_did: &str) -> anyhow::Result<PeerRepinProposalInfo> {
+        Ok(self.sdk.propose_peer_repin(peer_did)?)
+    }
+
+    pub fn repin_peer(&self, peer_did: &str, confirmed_head: Vec<u8>) -> anyhow::Result<()> {
+        Ok(self.sdk.repin_peer(peer_did, confirmed_head)?)
+    }
+
+    pub fn set_witness_endpoint(&self, endpoint: Option<String>) -> anyhow::Result<()> {
+        Ok(self.sdk.set_witness_endpoint(endpoint)?)
+    }
+
+    pub fn cross_check_witness_for_did(
+        &self,
+        did: &str,
+        pds_devices: &BTreeMap<String, Vec<u8>>,
+    ) -> anyhow::Result<WitnessCrossCheckReport> {
+        Ok(self.sdk.cross_check_witness_for_did(did, pds_devices)?)
+    }
+
+    pub fn check_own_witness(&self) -> anyhow::Result<WitnessCrossCheckReport> {
+        let devices = self.list_devices()?;
+        let pds_devices: BTreeMap<String, Vec<u8>> = devices
+            .into_iter()
+            .filter(|d| {
+                d.status != "revoked"
+                    && d.status != "witness_only"
+                    && d.signature_public_key.len() == 32
+            })
+            .map(|d| (d.device_id, d.signature_public_key))
+            .collect();
+        self.cross_check_witness_for_did(&self.normalized_did, &pds_devices)
     }
 
     pub fn verify_and_reindex_history(&self, conversation_id: &str) -> anyhow::Result<u32> {
@@ -2262,9 +2367,9 @@ mod tests {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn labyrinth_request_uses_method_scoped_service_auth() {
+    async fn partridge_request_uses_method_scoped_service_auth() {
         use axum::{extract::Query, http::HeaderMap, routing::get, Json, Router};
-        const METHOD: &str = "blue.catbird.labyrinth.getRecoveryShareCapabilities";
+        const METHOD: &str = "blue.catbird.partridge.getRecoveryShareCapabilities";
         const AUDIENCE: &str = "did:web:delivery.test";
         let pds = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let delivery = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2547,7 +2652,7 @@ mod tests {
         );
 
         let space_uri =
-            format!("at://{did}/blue.catbird.labyrinth.conversation/convo-attachment-test");
+            format!("at://{did}/blue.catbird.partridge.conversation/convo-attachment-test");
         let sample_ciphertext = b"encrypted-space-attachment-bytes".to_vec();
         let upload_resp = client
             .transport

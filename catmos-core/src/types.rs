@@ -92,6 +92,12 @@ pub struct Device {
     pub device_id: String,
     pub mls_did: String,
     pub device_name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub is_current_device: bool,
+    #[serde(default)]
+    pub unrecognized: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

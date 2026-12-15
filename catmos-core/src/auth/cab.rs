@@ -51,6 +51,7 @@ pub struct CabAuth {
     transport: SharedTransport,
     client: Arc<OAuthClient>,
     store: SessionStore,
+    client_id: String,
     redirect_uri: Url,
     allow_loopback: bool,
 }
@@ -89,7 +90,7 @@ impl CabAuth {
             client_id: client_id.clone(),
         };
         let config = OAuthConfig::new(
-            client_id,
+            client_id.clone(),
             redirect_uri.clone(),
             &oauth_scope(&delivery_did),
             authentication,
@@ -106,16 +107,18 @@ impl CabAuth {
             Arc::new(OAuthIdentityAdapter::new(resolver)),
             store,
             config,
+            client_id,
             redirect_uri,
             false,
         )
     }
 
-    fn assemble(
+    pub(crate) fn assemble(
         transport: SharedTransport,
         identity: Arc<dyn OAuthIdentityResolver>,
         store: SessionStore,
         config: OAuthConfig,
+        client_id: String,
         redirect_uri: Url,
         allow_loopback: bool,
     ) -> Result<Self> {
@@ -124,9 +127,18 @@ impl CabAuth {
             client: Arc::new(client),
             transport,
             store,
+            client_id,
             redirect_uri,
             allow_loopback,
         })
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    pub fn oauth_client(&self) -> &Arc<OAuthClient> {
+        &self.client
     }
 
     async fn begin_login(&self, identifier: &str, port: u16) -> Result<PendingOAuthFlow> {
@@ -411,6 +423,34 @@ fn open_store(profile_root: &Path) -> Result<SessionStore> {
 #[cfg(test)]
 mod registration_tests {
     use super::*;
+
+    #[test]
+    fn oauth_scope_uses_partridge_namespaces_with_full_mailbox_keys_crud_and_invite_secret() {
+        let scope = oauth_scope(&Did::parse(HOME_DS_DID).unwrap());
+        let legacy_prefix = concat!("blue.catbird.", "labyrinth.");
+        assert!(
+            !scope.contains(legacy_prefix),
+            "OAuth scope must not contain retired legacy NSIDs: {scope}"
+        );
+        assert!(
+            scope
+                .split_ascii_whitespace()
+                .any(|s| s == "repo:blue.catbird.partridge.mailboxKeys"),
+            "mailboxKeys repo scope must grant full CRUD (unparameterized): {scope}"
+        );
+        assert!(
+            scope.contains("collection=blue.catbird.partridge.inviteLinkSecret"),
+            "mailbox space scope must include blue.catbird.partridge.inviteLinkSecret: {scope}"
+        );
+        assert!(
+            scope.contains("space:blue.catbird.partridge.mailbox?"),
+            "missing partridge mailbox space scope: {scope}"
+        );
+        assert!(
+            scope.contains("space:blue.catbird.partridge.conversation?"),
+            "missing partridge conversation space scope: {scope}"
+        );
+    }
 
     #[test]
     #[ignore = "set CATMOS_CAB_CLIENT_METADATA to the registered OAuth client metadata JSON"]

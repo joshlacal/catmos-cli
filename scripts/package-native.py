@@ -72,7 +72,7 @@ def smoke(binary):
         raise FileExistsError(fresh)
     legacy = profiles / old
     legacy.mkdir(parents=True, exist_ok=False)
-    for command in (["login", "--help"], ["labyrinth", "recovery-restore", "--help"],
+    for command in (["login", "--help"], ["partridge", "recovery-restore", "--help"],
                     ["device", "approve", "--help"]):
         output(str(binary), *command)
     if "No accounts found." not in output(str(binary), "--profile", fresh, "accounts"):
