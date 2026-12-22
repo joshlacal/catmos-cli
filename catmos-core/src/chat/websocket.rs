@@ -1,3 +1,7 @@
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
 use futures_util::{SinkExt, StreamExt};
 use petrel_catbird::generated::blue::catbird::chat::defs::{
     ProtocolEventPayload, SubscriptionMessage,
@@ -5,6 +9,7 @@ use petrel_catbird::generated::blue::catbird::chat::defs::{
 use petrel_core::{FromValue, SubscriptionFrame, Value};
 use serde::Deserialize;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite;
 use tracing::{error, info, warn};
 
@@ -137,198 +142,165 @@ pub enum WsEvent {
     Reconnecting,
 }
 
-/// Earlier ticket issuers omitted the endpoint and used the configured service URL.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SubscriptionTicketResponse {
-    ticket: String,
-    endpoint: Option<String>,
-}
+/// Time allowed for the WebSocket handshake.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// The server pings every 30s, so this long without any frame means the
+/// connection is gone.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// A connection that lasted this long resets the reconnect backoff.
+const STABLE_CONNECTION: Duration = Duration::from_secs(60);
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 impl ChatService {
-    /// Build a WebSocket URL from a subscription ticket.
-    fn build_ws_url(
-        delivery_url: &str,
-        ticket: &str,
-        cursor: &str,
-        endpoint: Option<&str>,
-    ) -> Result<String> {
-        let fallback = format!(
-            "{}/xrpc/blue.catbird.chat.subscribeEvents",
-            delivery_url.trim_end_matches('/')
-        );
-        let mut url = url::Url::parse(endpoint.unwrap_or(&fallback))
-            .map_err(|_| CatmosError::WebSocket("invalid subscription endpoint".into()))?;
-        let ws_scheme = match url.scheme() {
-            "ws" | "http" => "ws",
-            "wss" | "https" => "wss",
-            _ => {
-                return Err(CatmosError::WebSocket(
-                    "unsupported subscription endpoint scheme".into(),
-                ))
-            }
-        };
-        url.set_scheme(ws_scheme)
-            .map_err(|_| CatmosError::WebSocket("invalid subscription endpoint scheme".into()))?;
-        for (key, value) in [("cursor", cursor), ("ticket", ticket)] {
-            if !url.query_pairs().any(|(name, _)| name == key) {
-                url.query_pairs_mut().append_pair(key, value);
-            }
-        }
-        Ok(url.into())
-    }
-
-    async fn subscription_url(
-        &self,
-        actor_device_id: &str,
-        inventory_session_id: &str,
-        event_cursor: &str,
-    ) -> Result<String> {
-        let ticket_resp: SubscriptionTicketResponse = self
-            .xrpc_procedure(
-                "blue.catbird.chat.getSubscriptionTicket",
-                &serde_json::json!({
-                    "actorDeviceId": actor_device_id,
-                    "eventCursor": event_cursor,
-                    "inventorySessionId": inventory_session_id,
-                }),
-            )
-            .await?;
-
-        let delivery_url = if matches!(self.auth, crate::auth::AuthMethod::Cab { .. }) {
-            std::env::var("CATMOS_MLS_DS_URL")
-                .unwrap_or_else(|_| self.config.server.mls_url.clone())
-        } else {
-            self.config.server.mls_url.clone()
-        };
-        Self::build_ws_url(
-            &delivery_url,
-            &ticket_resp.ticket,
-            event_cursor,
-            ticket_resp.endpoint.as_deref(),
-        )
-    }
-
     /// Subscribe to real-time events via WebSocket.
     ///
-    /// Returns an unbounded receiver that emits `WsEvent`s. The WebSocket
-    /// reader runs in a background task with automatic reconnect and
-    /// exponential backoff (max 30s) on disconnect/error.
+    /// Returns an unbounded receiver that emits `WsEvent`s, without waiting for
+    /// a connection. A background task connects and reconnects with exponential
+    /// backoff (max 30s), retrying a failed first attempt like any later one,
+    /// until the receiver is dropped. Fails only if chat is not enabled.
     pub async fn subscribe(&self) -> Result<mpsc::UnboundedReceiver<WsEvent>> {
-        let actor_device_id = self.actor_device_id().await?;
-        let (inventory_session_id, event_cursor) = {
-            let guard = self.inventory_session.read().await;
-            guard
-                .clone()
-                .unwrap_or_else(|| ("catmos-cli-session".to_string(), "0".to_string()))
-        };
-
-        let ws_url = self
-            .subscription_url(&actor_device_id, &inventory_session_id, &event_cursor)
-            .await?;
-
-        // 2. Connect
-        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
-            .await
-            .map_err(|e| CatmosError::WebSocket(format!("Connection failed: {e}")))?;
-
-        info!("WebSocket connected");
-
-        let (tx, rx) = mpsc::unbounded_channel();
-
+        self.require_unified_client().await?;
         let service = self.clone();
+        Ok(subscribe_with(move || {
+            let service = service.clone();
+            async move { service.mint_subscription_url().await }
+        }))
+    }
 
-        // 3. Spawn reader task with reconnect loop
-        tokio::spawn(async move {
+    /// Get a WebSocket URL carrying a fresh ticket from the shared chat SDK.
+    ///
+    /// Tickets are single use, so call this for every connection. Never log the
+    /// returned URL.
+    async fn mint_subscription_url(&self) -> Result<String> {
+        let unified = self.require_unified_client().await?;
+        self.refresh_unified_bearer(&unified).await;
+        let sdk = Arc::clone(unified.sdk());
+        let bundle = tokio::task::spawn_blocking(move || sdk.prepare_subscription_ticket())
+            .await
+            .map_err(|e| CatmosError::Other(format!("join prepare_subscription_ticket: {e}")))??;
+        let bundle: serde_json::Value = serde_json::from_str(&bundle)
+            .map_err(|e| CatmosError::WebSocket(format!("invalid subscription ticket: {e}")))?;
+        bundle["wsUrl"]
+            .as_str()
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| CatmosError::WebSocket("subscription ticket has no wsUrl".into()))
+    }
+}
+
+/// Run the subscription in a background task, calling `mint` for a new URL
+/// before every connection.
+fn subscribe_with<M, F>(mint: M) -> mpsc::UnboundedReceiver<WsEvent>
+where
+    M: Fn() -> F + Send + 'static,
+    F: Future<Output = Result<String>> + Send + 'static,
+{
+    let (tx, rx) = mpsc::unbounded_channel();
+
+    tokio::spawn(async move {
+        let events = tx.clone();
+        // `move` so the loop owns `mint`, which then needs only to be `Send`.
+        let reconnect_loop = async move {
             let mut attempt: u32 = 0;
-            let mut current_stream = Some(ws_stream);
-
             loop {
-                if let Some(stream) = current_stream.take() {
-                    // Reset attempt counter on successful connection
-                    attempt = 0;
-
-                    let (mut write, mut read) = stream.split();
-                    let mut disconnected = false;
-
-                    while let Some(msg_result) = read.next().await {
-                        match msg_result {
-                            Ok(tungstenite::Message::Binary(data)) => match decode_event(&data) {
-                                Ok(Some(event)) => {
-                                    if tx.send(event).is_err() {
-                                        return;
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(()) => {
-                                    warn!("Subscription error frame; reconnecting");
-                                    break;
-                                }
-                            },
-                            Ok(tungstenite::Message::Text(text)) => {
-                                warn!("Received unexpected text frame, ignoring: {text}");
-                            }
-                            Ok(tungstenite::Message::Ping(data)) => {
-                                if let Err(e) = write.send(tungstenite::Message::Pong(data)).await {
-                                    warn!("Failed to send pong: {e}");
-                                }
-                            }
-                            Ok(tungstenite::Message::Close(_)) => {
-                                info!("WebSocket closed by server");
-                                disconnected = true;
-                                break;
-                            }
-                            Err(e) => {
-                                error!("WebSocket error: {e}");
-                                disconnected = true;
-                                break;
-                            }
-                            _ => {}
+                match connect(mint()).await {
+                    Ok(stream) => {
+                        info!("WebSocket connected");
+                        let connected_at = Instant::now();
+                        read_events(stream, &events).await;
+                        if connected_at.elapsed() >= STABLE_CONNECTION {
+                            attempt = 0;
                         }
                     }
-
-                    if !disconnected {
-                        // Stream ended without explicit close/error — still reconnect
-                        info!("WebSocket stream ended");
-                    }
+                    Err(e) => warn!("WebSocket connection attempt failed: {e}"),
                 }
 
                 // ── Reconnect with exponential backoff ──────────────────
-                attempt += 1;
+                attempt = attempt.saturating_add(1);
                 let backoff_secs = std::cmp::min(2u64.saturating_pow(attempt), 30);
-                let _ = tx.send(WsEvent::Reconnecting);
+                let _ = events.send(WsEvent::Reconnecting);
                 info!("WebSocket reconnecting in {backoff_secs}s (attempt {attempt})");
-                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            }
+        };
+        tokio::select! {
+            () = tx.closed() => {}
+            () = reconnect_loop => {}
+        }
+    });
 
-                if tx.is_closed() {
+    rx
+}
+
+/// Mint a URL and open the WebSocket. Errors never include the URL, which
+/// carries the ticket.
+async fn connect(mint: impl Future<Output = Result<String>>) -> Result<WsStream> {
+    let url = mint.await?;
+    let (stream, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(url))
+        .await
+        .map_err(|_| CatmosError::WebSocket("Connection timed out".into()))?
+        .map_err(|e| match e {
+            // URL errors can quote the whole URL.
+            tungstenite::Error::Url(_) => {
+                CatmosError::WebSocket("Connection failed: unusable URL".into())
+            }
+            e => CatmosError::WebSocket(format!("Connection failed: {e}")),
+        })?;
+    Ok(stream)
+}
+
+/// Forward events from one connection until it ends.
+async fn read_events(stream: WsStream, tx: &mpsc::UnboundedSender<WsEvent>) {
+    let (mut write, mut read) = stream.split();
+
+    loop {
+        let msg_result = match tokio::time::timeout(IDLE_TIMEOUT, read.next()).await {
+            Ok(Some(msg_result)) => msg_result,
+            Ok(None) => {
+                info!("WebSocket stream ended");
+                return;
+            }
+            Err(_) => {
+                warn!(
+                    "No frame from the server in {}s; reconnecting",
+                    IDLE_TIMEOUT.as_secs()
+                );
+                return;
+            }
+        };
+        match msg_result {
+            Ok(tungstenite::Message::Binary(data)) => match decode_event(&data) {
+                Ok(Some(event)) => {
+                    if tx.send(event).is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    warn!("Subscription error frame; reconnecting");
                     return;
                 }
-                match service
-                    .subscription_url(&actor_device_id, &inventory_session_id, &event_cursor)
-                    .await
-                {
-                    Ok(ws_url) => {
-                        match tokio_tungstenite::connect_async(&ws_url).await {
-                            Ok((stream, _)) => {
-                                info!("WebSocket reconnected");
-                                current_stream = Some(stream);
-                                // Loop continues with the new stream
-                            }
-                            Err(e) => {
-                                error!("WebSocket reconnect failed: {e}");
-                                // Loop continues to retry with backoff
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        error!("Failed to get subscription ticket for reconnect: {e}");
-                        // Loop continues to retry with backoff
-                    }
+            },
+            Ok(tungstenite::Message::Text(text)) => {
+                warn!("Received unexpected text frame, ignoring: {text}");
+            }
+            Ok(tungstenite::Message::Ping(data)) => {
+                if let Err(e) = write.send(tungstenite::Message::Pong(data)).await {
+                    warn!("Failed to send pong: {e}");
                 }
             }
-        });
-
-        Ok(rx)
+            Ok(tungstenite::Message::Close(_)) => {
+                info!("WebSocket closed by server");
+                return;
+            }
+            Err(e) => {
+                error!("WebSocket error: {e}");
+                return;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -476,6 +448,11 @@ mod tests {
     //! Wire fixtures independently encode the header and payload like the server.
     use super::*;
     use serde::Serialize;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
 
     fn try_decode_unknown_event(data: &[u8]) -> Option<WsEvent> {
         decode_event(data).ok().flatten()
@@ -543,119 +520,136 @@ mod tests {
             .any(|scope| scope.contains("collection=blue.catbird.partridge.inviteLinkSecret")));
     }
 
-    #[tokio::test]
-    async fn reconnect_mints_another_service_token_and_decodes_the_next_socket() {
-        use crate::auth::{AuthMethod, TokenSession};
-        use crate::storage::{aliases::AliasStore, config::Config, db::Database};
-        use axum::{
-            http::HeaderMap,
-            routing::{get, post},
-            Json, Router,
-        };
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
-        use tokio::net::TcpListener;
+    /// Accept `count` sockets, send one typing event on socket `n` for
+    /// `room-n`, then close it.
+    async fn serve_typing_events(listener: tokio::net::TcpListener, count: usize) {
+        for n in 1..=count {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let bytes = frame(
+                "blue.catbird.chat.defs#typingEvent",
+                &serde_json::json!({
+                    "typingId": "typing", "conversationId": format!("room-{n}"),
+                    "actorDid":"did:plc:z72i7hdynmk6r22z27h6tvur", "actorDeviceId":"device",
+                    "isTyping":true, "expiresAt":"2026-11-27T15:00:00Z"
+                }),
+            );
+            socket
+                .send(tungstenite::Message::Binary(bytes.into()))
+                .await
+                .unwrap();
+            socket.close(None).await.unwrap();
+        }
+    }
 
-        let pds = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let pds_url = format!("http://{}", pds.local_addr().unwrap());
-        let ds = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ds_url = format!("http://{}", ds.local_addr().unwrap());
-        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fn is_typing_in(event: Option<WsEvent>, room: &str) -> bool {
+        matches!(event, Some(WsEvent::Typing { convo_id, .. }) if convo_id == room)
+    }
+
+    #[tokio::test]
+    async fn reconnect_mints_another_ticket_and_decodes_the_next_socket() {
+        let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("ws://{}", ws.local_addr().unwrap());
-        let tokens = Arc::new(AtomicUsize::new(0));
-        let minted = tokens.clone();
-        let pds_app = Router::new().route(
-            "/xrpc/com.atproto.server.getServiceAuth",
-            get(move |headers: HeaderMap| {
-                let n = minted.fetch_add(1, Ordering::SeqCst) + 1;
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer account");
-                    Json(serde_json::json!({"token":format!("service-{n}")}))
+        let sockets = tokio::spawn(serve_typing_events(ws, 2));
+        let mints = Arc::new(AtomicUsize::new(0));
+        let minted = mints.clone();
+        let mut events = subscribe_with(move || {
+            minted.fetch_add(1, Ordering::SeqCst);
+            let endpoint = endpoint.clone();
+            async move { Ok(endpoint) }
+        });
+        tokio::time::timeout(Duration::from_secs(12), async {
+            assert!(is_typing_in(events.recv().await, "room-1"));
+            assert!(matches!(events.recv().await, Some(WsEvent::Reconnecting)));
+            assert!(is_typing_in(events.recv().await, "room-2"));
+        })
+        .await
+        .unwrap();
+        assert_eq!(mints.load(Ordering::SeqCst), 2);
+        drop(events);
+        sockets.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_ticket_failure_is_retried() {
+        let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", ws.local_addr().unwrap());
+        let sockets = tokio::spawn(serve_typing_events(ws, 1));
+        let mints = Arc::new(AtomicUsize::new(0));
+        let minted = mints.clone();
+        let mut events = subscribe_with(move || {
+            let earlier = minted.fetch_add(1, Ordering::SeqCst);
+            let endpoint = endpoint.clone();
+            async move {
+                if earlier == 0 {
+                    return Err(CatmosError::WebSocket("no ticket yet".into()));
                 }
-            }),
-        );
-        let tickets = Arc::new(AtomicUsize::new(0));
-        let issued = tickets.clone();
-        let ds_app = Router::new().route(
-            "/xrpc/blue.catbird.chat.getSubscriptionTicket",
-            post(move |headers: HeaderMap| {
-                let n = issued.fetch_add(1, Ordering::SeqCst) + 1;
-                let endpoint = endpoint.clone();
-                async move {
-                    assert_eq!(
-                        headers["authorization"].to_str().unwrap(),
-                        format!("Bearer service-{n}")
-                    );
-                    Json(serde_json::json!({"ticket":format!("ticket-{n}"), "endpoint":endpoint}))
-                }
-            }),
-        );
-        let pds_server = tokio::spawn(async move { axum::serve(pds, pds_app).await.unwrap() });
-        let ds_server = tokio::spawn(async move { axum::serve(ds, ds_app).await.unwrap() });
-        let sockets = tokio::spawn(async move {
-            for n in 1..=2 {
-                let (tcp, _) = ws.accept().await.unwrap();
-                let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
-                let bytes = frame(
-                    "blue.catbird.chat.defs#typingEvent",
-                    &serde_json::json!({
-                        "typingId": "typing", "conversationId": format!("room-{n}"),
-                        "actorDid":"did:plc:z72i7hdynmk6r22z27h6tvur", "actorDeviceId":"device",
-                        "isTyping":true, "expiresAt":"2026-11-27T15:00:00Z"
-                    }),
-                );
-                socket
-                    .send(tungstenite::Message::Binary(bytes.into()))
-                    .await
-                    .unwrap();
-                socket.close(None).await.unwrap();
+                Ok(endpoint)
             }
         });
+        tokio::time::timeout(Duration::from_secs(12), async {
+            assert!(matches!(events.recv().await, Some(WsEvent::Reconnecting)));
+            assert!(is_typing_in(events.recv().await, "room-1"));
+        })
+        .await
+        .unwrap();
+        assert_eq!(mints.load(Ordering::SeqCst), 2);
+        drop(events);
+        sockets.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscription_ticket_uses_a_real_inventory_session() {
+        use crate::auth::AuthMethod;
+        use crate::storage::{aliases::AliasStore, config::Config, db::Database};
+
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let tmp = tempfile::tempdir().unwrap();
         let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
-        let auth = TokenSession::restore(
-            "alice.test".into(),
-            did.into(),
-            "account".into(),
-            "refresh".into(),
-            pds_url.clone(),
+        let db = Database::open(
+            &tmp.path().join("catmos.db"),
+            "test-sqlcipher-key-0123456789abcdef",
         )
         .await
         .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(&dir.path().join("chat.db"), "local-test-only")
-            .await
-            .unwrap();
-        db.store_session_value("mls_device_id", "device")
-            .await
-            .unwrap();
-        let mut config = Config::default();
-        config.server.mls_url = ds_url;
         let service = ChatService::new(
-            AuthMethod::AppPassword {
-                did: did.into(),
-                handle: "alice.test".into(),
-                pds_url,
+            AuthMethod::OAuth {
+                did: did.to_string(),
+                nest_url: "https://swan.place".to_string(),
+                session_cookie: "mock-session-bearer".to_string(),
             },
-            Some(auth),
+            None,
             Arc::new(db),
-            config,
+            Config::default(),
             Arc::new(tokio::sync::RwLock::new(AliasStore::default())),
         );
-        let mut events = service.subscribe().await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(12), async {
-            assert!(matches!(events.recv().await, Some(WsEvent::Typing { convo_id, .. }) if convo_id == "room-1"));
-            assert!(matches!(events.recv().await, Some(WsEvent::Reconnecting)));
-            assert!(matches!(events.recv().await, Some(WsEvent::Typing { convo_id, .. }) if convo_id == "room-2"));
-        }).await.unwrap();
-        assert_eq!(tokens.load(Ordering::SeqCst), 2);
-        assert_eq!(tickets.load(Ordering::SeqCst), 2);
-        drop(events);
-        sockets.await.unwrap();
+        assert!(
+            service.subscribe().await.is_err(),
+            "without chat enabled, subscribe must fail at once"
+        );
+
+        let unified = Arc::new(
+            crate::CliUnifiedMlsClient::open_live_for_testing(
+                tmp.path().join("unified"),
+                did,
+                true,
+            )
+            .unwrap(),
+        );
+        unified.enroll_with_fixture_grant().unwrap();
+        service.set_unified_client(unified).await;
+
+        let ws_url = url::Url::parse(&service.mint_subscription_url().await.unwrap()).unwrap();
+        assert_eq!(ws_url.scheme(), "wss");
+        let cursor = ws_url
+            .query_pairs()
+            .find(|(name, _)| name == "cursor")
+            .map(|(_, value)| value.into_owned());
+        assert_eq!(
+            cursor,
+            Some(crate::unified_client::mock_snapshot_event_cursor())
+        );
         service.db.close().await;
-        pds_server.abort();
-        ds_server.abort();
     }
 
     /// Lexicon-shaped payload (camelCase keys), matching what the server

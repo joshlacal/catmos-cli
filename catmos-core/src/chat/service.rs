@@ -73,7 +73,6 @@ pub struct ChatService {
     pub(crate) recovery_tracker: Arc<Mutex<RecoveryTracker>>,
     #[allow(dead_code)]
     pub(crate) groupinfo_404_tracker: Arc<Mutex<GroupInfo404Tracker>>,
-    pub(crate) inventory_session: Arc<RwLock<Option<(String, String)>>>,
     pub(crate) quarantine_events: tokio::sync::broadcast::Sender<QuarantineEvent>,
     pub(crate) platform_events:
         tokio::sync::broadcast::Sender<crate::unified_client::PlatformChangeEvent>,
@@ -101,7 +100,6 @@ impl ChatService {
             handle_cache: Arc::new(RwLock::new(HashMap::new())),
             recovery_tracker: Arc::new(Mutex::new(RecoveryTracker::new())),
             groupinfo_404_tracker: Arc::new(Mutex::new(GroupInfo404Tracker::new())),
-            inventory_session: Arc::new(RwLock::new(None)),
             quarantine_events: tokio::sync::broadcast::channel(32).0,
             platform_events: tokio::sync::broadcast::channel(128).0,
             unified_client: Arc::new(RwLock::new(None)),

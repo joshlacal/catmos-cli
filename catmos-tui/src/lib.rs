@@ -266,9 +266,14 @@ pub async fn run() -> anyhow::Result<()> {
                 }
             });
         }
+        // subscribe() fails only when there is no chat client. Connection
+        // failures are retried inside the subscription task.
         Err(e) => {
-            error!("Failed to start WebSocket subscription: {e}");
-            // Non-fatal: TUI still works without live updates
+            if mls_opted_in {
+                error!("Failed to start WebSocket subscription: {e}");
+            } else {
+                info!("Live updates are off: {e}");
+            }
         }
     }
 
