@@ -258,6 +258,16 @@ fn extract_xrpc_nsid(url_str: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+fn mock_inventory_session_id() -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x11_u8; 32])
+}
+
+#[cfg(test)]
+pub(crate) fn mock_snapshot_event_cursor() -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x22_u8; 32])
+}
+
+#[cfg(test)]
 struct MockDsState {
     spaces: std::collections::BTreeMap<SpaceRecordKey, serde_json::Value>,
     space_blobs: std::collections::BTreeMap<(String, String), Vec<u8>>,
@@ -1385,8 +1395,54 @@ impl CliPlatformTransport {
             return Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: serde_json::to_vec(&serde_json::json!({ "conversations": conversations }))
-                    .unwrap_or_default(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "conversations": conversations,
+                    "inventorySessionId": mock_inventory_session_id(),
+                    "snapshotEventCursor": mock_snapshot_event_cursor(),
+                    "snapshotExpiresAt": "2099-01-01T00:00:00Z",
+                }))
+                .unwrap_or_default(),
+            });
+        }
+
+        if path.ends_with("/xrpc/blue.catbird.chat.getLeafRecoveryInbox") {
+            return Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{\"requests\":[]}".to_vec(),
+            });
+        }
+
+        if path.ends_with("/xrpc/blue.catbird.chat.getSubscriptionTicket") {
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body.as_deref().unwrap_or(b"{}")).map_err(|e| {
+                    MLSError::InvalidState(format!("mock subscription ticket body: {e}"))
+                })?;
+            // The delivery service requires both values to be 32 bytes of unpadded base64url.
+            let is_token = |key: &str| {
+                body[key].as_str().is_some_and(|value| {
+                    value.len() == 43
+                        && base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(value)
+                            .is_ok_and(|bytes| bytes.len() == 32)
+                })
+            };
+            if !is_token("inventorySessionId") || !is_token("eventCursor") {
+                return Ok(PlatformHttpResponse {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: br#"{"error":"InvalidRequest","message":"invalid request"}"#.to_vec(),
+                });
+            }
+            return Ok(PlatformHttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "ticket": "mock-ticket",
+                    "endpoint": "wss://chat.catbird.test/xrpc/blue.catbird.chat.subscribeEvents",
+                    "expiresAt": "2099-01-01T00:00:00Z",
+                }))
+                .unwrap_or_default(),
             });
         }
 
