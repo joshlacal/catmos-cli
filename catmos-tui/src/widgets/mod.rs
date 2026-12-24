@@ -1,6 +1,7 @@
 pub mod avatar;
 pub mod input;
 pub mod members;
+pub mod mentions;
 pub mod messages;
 pub mod security_banner;
 pub mod sidebar;
@@ -31,6 +32,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         security_banner::render(frame, app, vertical[1]);
         render_middle(frame, app, vertical[2]);
         input::render(frame, app, vertical[3]);
+        mentions::render(frame, app, vertical[2], vertical[3]);
     } else {
         // Top-level vertical split: status bar | middle | input
         let vertical = Layout::default()
@@ -50,6 +52,9 @@ pub fn render(frame: &mut Frame, app: &App) {
 
         // Input bar
         input::render(frame, app, vertical[2]);
+
+        // Local @handle mention autocomplete popup overlay directly above input
+        mentions::render(frame, app, vertical[1], vertical[2]);
     }
 }
 

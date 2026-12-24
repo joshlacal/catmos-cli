@@ -7,6 +7,8 @@ use catmos_core::unified_client::{
     PeerRepinProposalInfo, PlatformChangeEvent, RegisteredDeviceInfo,
 };
 
+use crate::mentions::{apply_mention_replacement, MentionState};
+
 /// Severity of the persistent top-level security alert banner (`P0 S4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecurityBannerSeverity {
@@ -88,6 +90,12 @@ pub struct App {
     /// Cache of DID → handle for display.
     pub handle_cache: HashMap<String, String>,
 
+    /// Optional local cache of DID → display name for mention matching/display.
+    pub display_name_cache: HashMap<String, String>,
+
+    /// Local `@handle` mention type-ahead state for the input bar.
+    pub mentions: MentionState,
+
     /// Human-readable operation state shown in the status bar.
     pub status: String,
 
@@ -132,6 +140,8 @@ impl App {
             scroll_offset: 0,
             should_quit: false,
             handle_cache: HashMap::new(),
+            display_name_cache: HashMap::new(),
+            mentions: MentionState::default(),
             status: "ready".to_string(),
             registered_devices: Vec::new(),
             local_device_pending_approval: false,
@@ -462,6 +472,8 @@ impl App {
             self.active_convo = index;
             self.scroll_offset = 0;
             self.messages.clear();
+            self.mentions.dismissed_trigger_start = None;
+            self.refresh_mentions();
         }
     }
 
@@ -489,6 +501,7 @@ impl App {
     pub fn insert_char(&mut self, c: char) {
         self.input.insert(self.cursor_pos, c);
         self.cursor_pos += c.len_utf8();
+        self.refresh_mentions();
     }
 
     /// Delete the character before the cursor.
@@ -502,6 +515,7 @@ impl App {
                 .unwrap_or(0);
             self.input.remove(prev);
             self.cursor_pos = prev;
+            self.refresh_mentions();
         }
     }
 
@@ -509,6 +523,7 @@ impl App {
     pub fn delete_char_at(&mut self) {
         if self.cursor_pos < self.input.len() {
             self.input.remove(self.cursor_pos);
+            self.refresh_mentions();
         }
     }
 
@@ -520,6 +535,7 @@ impl App {
                 .next_back()
                 .map(|(i, _)| i)
                 .unwrap_or(0);
+            self.refresh_mentions();
         }
     }
 
@@ -531,7 +547,78 @@ impl App {
                 .nth(1)
                 .map(|(i, _)| self.cursor_pos + i)
                 .unwrap_or(self.input.len());
+            self.refresh_mentions();
         }
+    }
+
+    /// Move cursor to the start of the input bar.
+    pub fn cursor_home(&mut self) {
+        self.cursor_pos = 0;
+        self.refresh_mentions();
+    }
+
+    /// Move cursor to the end of the input bar.
+    pub fn cursor_end(&mut self) {
+        self.cursor_pos = self.input.len();
+        self.refresh_mentions();
+    }
+
+    /// Clear the input buffer, cursor position, and mention state.
+    pub fn clear_input(&mut self) {
+        self.input.clear();
+        self.cursor_pos = 0;
+        self.mentions.reset();
+    }
+
+    /// Returns true if the local `@handle` mention popup is currently open.
+    pub fn is_mention_popup_open(&self) -> bool {
+        self.mentions.is_open()
+    }
+
+    /// Recompute local `@handle` mention suggestions from the active
+    /// conversation's member roster (100% local, zero network calls).
+    pub fn refresh_mentions(&mut self) {
+        let members = self
+            .conversations
+            .get(self.active_convo)
+            .map(|c| c.members.as_slice())
+            .unwrap_or(&[]);
+        let own_did = self.service.did();
+        self.mentions.update(
+            &self.input,
+            self.cursor_pos,
+            members,
+            own_did,
+            &self.handle_cache,
+            &self.display_name_cache,
+        );
+    }
+
+    /// Move the mention selection up (wrapping around).
+    pub fn mention_select_prev(&mut self) {
+        self.mentions.select_prev();
+    }
+
+    /// Move the mention selection down (wrapping around).
+    pub fn mention_select_next(&mut self) {
+        self.mentions.select_next();
+    }
+
+    /// Dismiss the mention popup for the active `@` trigger without clearing input.
+    pub fn dismiss_mentions(&mut self) {
+        self.mentions.dismiss();
+    }
+
+    /// Accept the highlighted mention suggestion, replacing the active `@query`
+    /// with `@<handle> `, advancing the cursor, preserving trailing text, and
+    /// closing the popup.
+    pub fn accept_mention(&mut self) -> bool {
+        let Some(handle) = self.mentions.selected_candidate().map(|c| c.handle.clone()) else {
+            return false;
+        };
+        let replaced = apply_mention_replacement(&mut self.input, &mut self.cursor_pos, &handle);
+        self.mentions.reset();
+        replaced
     }
 
     /// Get display name for a DID: handle if cached, otherwise short DID.
@@ -547,6 +634,7 @@ impl App {
     /// Take the current input, clearing it and resetting cursor.
     pub fn take_input(&mut self) -> String {
         self.cursor_pos = 0;
+        self.mentions.reset();
         std::mem::take(&mut self.input)
     }
 
