@@ -3,6 +3,7 @@
 pub mod app;
 pub mod event;
 pub mod keybinds;
+pub mod mentions;
 pub mod widgets;
 
 use std::io;
@@ -26,7 +27,7 @@ use catmos_core::storage::db::Database;
 
 use app::{App, Screen};
 use event::{AppEvent, EventLoop};
-use keybinds::{map_key, Action};
+use keybinds::{map_key, map_key_with_mentions, Action};
 
 /// Run the interactive TUI.
 pub async fn run() -> anyhow::Result<()> {
@@ -462,6 +463,7 @@ pub(crate) async fn dispatch_app_event(
             if app.active_conversation().is_some() {
                 reload_messages(app).await;
             }
+            app.refresh_mentions();
         }
         AppEvent::GroupReset {
             convo_id,
@@ -593,7 +595,7 @@ async fn handle_chat_key(
     key: crossterm::event::KeyEvent,
     event_tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
 ) {
-    let action = map_key(key);
+    let action = map_key_with_mentions(key, app.is_mention_popup_open());
 
     match action {
         Action::Quit => app.should_quit = true,
@@ -717,8 +719,7 @@ async fn handle_chat_key(
         Action::Cancel => {
             // Clear input or reset scroll
             if !app.input.is_empty() {
-                app.input.clear();
-                app.cursor_pos = 0;
+                app.clear_input();
             } else {
                 app.scroll_offset = 0;
             }
@@ -728,8 +729,14 @@ async fn handle_chat_key(
         Action::Delete => app.delete_char_at(),
         Action::CursorLeft => app.cursor_left(),
         Action::CursorRight => app.cursor_right(),
-        Action::CursorHome => app.cursor_pos = 0,
-        Action::CursorEnd => app.cursor_pos = app.input.len(),
+        Action::CursorHome => app.cursor_home(),
+        Action::CursorEnd => app.cursor_end(),
+        Action::MentionPrev => app.mention_select_prev(),
+        Action::MentionNext => app.mention_select_next(),
+        Action::MentionAccept => {
+            app.accept_mention();
+        }
+        Action::MentionDismiss => app.dismiss_mentions(),
         Action::None => {}
     }
 }
@@ -1075,6 +1082,8 @@ mod tui_event_tests {
             labyrinth_device_key_hex: None,
             is_current_device,
             unrecognized,
+            predates_this_device: false,
+            admitted_this_device: false,
         }
     }
 
@@ -1315,6 +1324,242 @@ mod tui_event_tests {
         let screen4 = screen_text(&app);
         assert!(screen4.contains("Unexpected own MLS leaf"));
         assert!(screen4.contains("Unexpected own device leaf (rogue-leaf-4)"));
+
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn key_event(
+        code: crossterm::event::KeyCode,
+        modifiers: crossterm::event::KeyModifiers,
+    ) -> AppEvent {
+        AppEvent::Key(crossterm::event::KeyEvent::new(code, modifiers))
+    }
+
+    async fn type_str(
+        app: &mut App,
+        text: &str,
+        tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
+    ) {
+        for ch in text.chars() {
+            dispatch_app_event(
+                app,
+                key_event(
+                    crossterm::event::KeyCode::Char(ch),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                tx,
+            )
+            .await;
+        }
+    }
+
+    fn member_with_did(user_did: &str) -> catmos_core::types::Member {
+        catmos_core::types::Member {
+            did: user_did.to_string(),
+            user_did: user_did.to_string(),
+            device_id: Some("dev-1".to_string()),
+            device_name: None,
+            is_admin: false,
+            is_moderator: false,
+            joined_at: chrono::Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn mention_keybind_dispatch_and_popup_rendering_end_to_end() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let suffix = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-mentions-{}-{suffix}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let own_did = "did:plc:self00000000000000000000";
+        let alice_did = "did:plc:alice1111111111111111111";
+        let bob_did = "did:plc:bob222222222222222222222";
+        let carol_did = "did:plc:carol3333333333333333333";
+        let dave_did = "did:plc:dave44444444444444444444";
+        let erin_did = "did:plc:erin55555555555555555555";
+        let frank_did = "did:plc:frank6666666666666666666";
+        let outsider_did = "did:plc:outsider9999999999999999";
+
+        let db = Arc::new(
+            Database::open(
+                &root.join("tui-mentions.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .unwrap(),
+        );
+        // Point nest_url at an unreachable port: any accidental network call would fail/hang.
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: own_did.to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+        let mut app = App::new(service, true, false);
+        app.set_status("idle");
+
+        for (did, handle) in [
+            (own_did, "self.bsky.social"),
+            (alice_did, "alice.bsky.social"),
+            (bob_did, "bob.bsky.social"),
+            (carol_did, "carol.bsky.social"),
+            (dave_did, "dave.bsky.social"),
+            (erin_did, "erin.bsky.social"),
+            (frank_did, "frank.bsky.social"),
+            (outsider_did, "outsider.bsky.social"),
+        ] {
+            app.handle_cache.insert(did.to_string(), handle.to_string());
+        }
+        app.display_name_cache
+            .insert(bob_did.to_string(), "Bobby Tables".to_string());
+
+        let mut convo1 = sample_convo("convo-1");
+        convo1.members = vec![
+            member_with_did(own_did),
+            member_with_did(alice_did),
+            member_with_did(bob_did),
+            member_with_did(carol_did),
+            member_with_did(dave_did),
+            member_with_did(erin_did),
+            member_with_did(frank_did),
+        ];
+        let mut convo2 = sample_convo("convo-2");
+        convo2.members = vec![member_with_did(own_did), member_with_did(outsider_did)];
+        app.conversations = vec![convo1, convo2];
+        app.select_conversation(0);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // 1. Mid-email input MUST NOT open the popup.
+        type_str(&mut app, "email a@b.com ", &tx).await;
+        assert!(!app.is_mention_popup_open());
+
+        // 2. Bare `@` opens popup with all 6 other local members (excluding self & convo2 outsider).
+        type_str(&mut app, "@", &tx).await;
+        assert!(app.is_mention_popup_open());
+        assert_eq!(app.mentions.suggestions.len(), 6);
+        assert!(app
+            .mentions
+            .suggestions
+            .iter()
+            .all(|c| c.did != own_did && c.did != outsider_did));
+
+        // Popup renders flush directly above input, capped at 5 visible rows (shows 1/6 counter, hides 6th until scrolled).
+        let middle_area = ratatui::layout::Rect::new(0, 1, 140, 34);
+        let input_area = ratatui::layout::Rect::new(0, 35, 140, 3);
+        let rect = widgets::mentions::popup_rect(&app, middle_area, input_area)
+            .expect("popup rect while open");
+        assert_eq!(rect.y + rect.height, input_area.y);
+        assert_eq!(
+            rect.height as usize,
+            widgets::mentions::MAX_VISIBLE_SUGGESTIONS + 2
+        );
+        let rendered_open = screen_text(&app);
+        assert!(rendered_open.contains("Mentions (1/6)"));
+        assert!(rendered_open.contains("@alice.bsky.social"));
+        assert!(rendered_open.contains("@erin.bsky.social"));
+        assert!(!rendered_open.contains("@frank.bsky.social"));
+
+        // 3. Down / Up / Ctrl+N / Ctrl+P cycle selection while popup is open; Ctrl+N does NOT open NewConvo.
+        dispatch_app_event(&mut app, key_event(KeyCode::Down, KeyModifiers::NONE), &tx).await;
+        assert_eq!(app.mentions.selected, 1); // bob
+        dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            &tx,
+        )
+        .await;
+        assert_eq!(app.screen, Screen::Chat);
+        assert_eq!(app.mentions.selected, 2); // carol
+        dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &tx,
+        )
+        .await;
+        assert_eq!(app.mentions.selected, 1); // bob
+        dispatch_app_event(&mut app, key_event(KeyCode::Up, KeyModifiers::NONE), &tx).await;
+        assert_eq!(app.mentions.selected, 0); // alice
+                                              // Wrap around up -> last item (frank, index 5) scrolls popup window to show frank!
+        dispatch_app_event(&mut app, key_event(KeyCode::Up, KeyModifiers::NONE), &tx).await;
+        assert_eq!(app.mentions.selected, 5);
+        let rendered_scrolled = screen_text(&app);
+        assert!(rendered_scrolled.contains("Mentions (6/6)"));
+        assert!(rendered_scrolled.contains("@frank.bsky.social"));
+
+        // 4. Enter while open MUST accept mention and NOT send message.
+        dispatch_app_event(&mut app, key_event(KeyCode::Enter, KeyModifiers::NONE), &tx).await;
+        assert!(!app.is_mention_popup_open());
+        assert_eq!(app.input, "email a@b.com @frank.bsky.social ");
+        assert_eq!(app.cursor_pos, app.input.len());
+        assert_eq!(
+            app.status, "idle",
+            "Enter must not send while popup is open"
+        );
+
+        // 5. Tab while open accepts mention and preserves trailing text, without switching conversations.
+        app.clear_input();
+        type_str(&mut app, "hi @bo, check this", &tx).await;
+        // Move cursor back to right after "@bo" (before ", check this")
+        let target_pos = app.input.find(',').unwrap();
+        while app.cursor_pos > target_pos {
+            dispatch_app_event(&mut app, key_event(KeyCode::Left, KeyModifiers::NONE), &tx).await;
+        }
+        assert!(app.is_mention_popup_open());
+        assert_eq!(
+            app.mentions.selected_candidate().map(|c| c.handle.as_str()),
+            Some("bob.bsky.social")
+        );
+        dispatch_app_event(&mut app, key_event(KeyCode::Tab, KeyModifiers::NONE), &tx).await;
+        assert!(!app.is_mention_popup_open());
+        assert_eq!(
+            app.active_convo, 0,
+            "Tab must accept mention instead of switching convo"
+        );
+        assert_eq!(app.input, "hi @bob.bsky.social , check this");
+        assert_eq!(&app.input[..app.cursor_pos], "hi @bob.bsky.social ");
+        assert_eq!(&app.input[app.cursor_pos..], ", check this");
+
+        // 6. Esc while open dismisses popup WITHOUT clearing input; second Esc (closed) clears input.
+        app.clear_input();
+        type_str(&mut app, "ping @al", &tx).await;
+        assert!(app.is_mention_popup_open());
+        dispatch_app_event(&mut app, key_event(KeyCode::Esc, KeyModifiers::NONE), &tx).await;
+        assert!(!app.is_mention_popup_open());
+        assert_eq!(app.input, "ping @al");
+        // Continuing to type inside the same dismissed `@` token stays dismissed.
+        type_str(&mut app, "i", &tx).await;
+        assert!(!app.is_mention_popup_open());
+        assert_eq!(app.input, "ping @ali");
+        // Pressing Esc again while popup is closed performs normal Action::Cancel (clears input).
+        dispatch_app_event(&mut app, key_event(KeyCode::Esc, KeyModifiers::NONE), &tx).await;
+        assert!(app.input.is_empty());
+
+        // 7. Closed popup keybinds: Tab switches convo; Enter sends message.
+        dispatch_app_event(&mut app, key_event(KeyCode::Tab, KeyModifiers::NONE), &tx).await;
+        assert_eq!(app.active_convo, 1);
+        // In convo-2, bare `@` only shows convo-2's local member (outsider), never convo-1's.
+        type_str(&mut app, "@", &tx).await;
+        assert_eq!(app.mentions.suggestions.len(), 1);
+        assert_eq!(app.mentions.suggestions[0].handle, "outsider.bsky.social");
+        dispatch_app_event(&mut app, key_event(KeyCode::Esc, KeyModifiers::NONE), &tx).await;
+        assert!(!app.is_mention_popup_open());
+        // Enter while closed sends the message and clears input.
+        dispatch_app_event(&mut app, key_event(KeyCode::Enter, KeyModifiers::NONE), &tx).await;
+        assert!(app.input.is_empty());
+        assert_eq!(app.status, "sending · encrypting message");
 
         db.close().await;
         let _ = std::fs::remove_dir_all(&root);
