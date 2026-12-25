@@ -27,6 +27,23 @@ fn quarantine_reason_from_tag(tag: &str) -> QuarantineReason {
     }
 }
 
+/// Local front-door metadata pointer associating an Atmosphere Group DID with an
+/// encrypted Catmos MLS conversation ID.
+///
+/// E2EE boundary: this record is strictly a UI/CLI pointer. MLS room membership stays
+/// server-blind and cryptographic (`catbird-mls` Welcome / external-commit + invite
+/// verification) and is NEVER synchronized from plaintext `org.atgrp.members`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GroupRoomLink {
+    pub group_did: String,
+    pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub linked_at: String,
+}
+
 /// SQLCipher-encrypted database for per-account storage.
 pub struct Database {
     pool: SqlitePool,
@@ -177,6 +194,17 @@ impl Database {
                 "CREATE TABLE IF NOT EXISTS session (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            )",
+            ),
+            (
+                "group_room_links",
+                "CREATE TABLE IF NOT EXISTS group_room_links (
+                group_did       TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                host_url        TEXT,
+                label           TEXT,
+                linked_at       TEXT NOT NULL,
+                PRIMARY KEY (group_did, conversation_id)
             )",
             ),
         ];
@@ -400,6 +428,82 @@ impl Database {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    // ── Atmosphere Group → MLS room front-door metadata links ────────────
+    //
+    // Strictly local front-door pointers connecting an Atmosphere Group DID
+    // to an encrypted Catmos MLS conversation ID. Never alters MLS group
+    // membership, epochs, or `members` rows.
+
+    pub async fn link_group_room(
+        &self,
+        group_did: &str,
+        conversation_id: &str,
+        host_url: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<()> {
+        let linked_at = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO group_room_links (group_did, conversation_id, host_url, label, linked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(group_did, conversation_id) DO UPDATE SET
+               host_url = COALESCE(excluded.host_url, group_room_links.host_url),
+               label = COALESCE(excluded.label, group_room_links.label),
+               linked_at = excluded.linked_at",
+        )
+        .bind(group_did)
+        .bind(conversation_id)
+        .bind(host_url)
+        .bind(label)
+        .bind(linked_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn unlink_group_room(&self, group_did: &str, conversation_id: &str) -> Result<bool> {
+        let result = sqlx::query(
+            "DELETE FROM group_room_links WHERE group_did = ?1 AND conversation_id = ?2",
+        )
+        .bind(group_did)
+        .bind(conversation_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn list_group_rooms(&self, group_did: Option<&str>) -> Result<Vec<GroupRoomLink>> {
+        let rows = if let Some(did) = group_did {
+            sqlx::query(
+                "SELECT group_did, conversation_id, host_url, label, linked_at
+                 FROM group_room_links
+                 WHERE group_did = ?1
+                 ORDER BY linked_at DESC, conversation_id ASC",
+            )
+            .bind(did)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT group_did, conversation_id, host_url, label, linked_at
+                 FROM group_room_links
+                 ORDER BY group_did ASC, linked_at DESC, conversation_id ASC",
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+
+        Ok(rows
+            .into_iter()
+            .map(|r| GroupRoomLink {
+                group_did: r.get("group_did"),
+                conversation_id: r.get("conversation_id"),
+                host_url: r.get("host_url"),
+                label: r.get("label"),
+                linked_at: r.get("linked_at"),
+            })
+            .collect())
     }
 
     // ── Conversations ────────────────────────────────────────────────────

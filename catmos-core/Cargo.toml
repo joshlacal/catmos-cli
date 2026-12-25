@@ -16,6 +16,7 @@ petrel = { workspace = true, features = ["file-store"] }
 http = "1"
 petrel-api = { workspace = true }
 petrel-core = { workspace = true }
+petrel-groups = { workspace = true }
 petrel-catbird = { workspace = true }
 labyrinth-protocol = { workspace = true }
 p256 = { workspace = true }

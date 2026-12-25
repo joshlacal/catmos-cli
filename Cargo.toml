@@ -9,6 +9,7 @@ catbird-mls = { path = "../catbird-mls", package = "catbird_mls" }
 petrel = { path = "../Petrel/rust/petrel" }
 petrel-api = { path = "../Petrel/rust/petrel-api", features = ["com_atproto"] }
 petrel-core = { path = "../Petrel/rust/petrel-core" }
+petrel-groups = { path = "../Petrel/rust/petrel-groups" }
 petrel-catbird = { path = "../PetrelCatbird/rust/petrel-catbird" }
 atproto-spaces = { path = "../catbird-atproto/atproto-spaces", default-features = false }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }

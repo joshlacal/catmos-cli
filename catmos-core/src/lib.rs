@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod chat;
 pub mod error;
+pub mod groups;
 pub mod mls;
 mod native_keyring;
 pub mod qr;
