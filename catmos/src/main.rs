@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod groups_cmd;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -118,6 +120,9 @@ enum Commands {
     /// Manage Partridge Spaces history backup, 40-char recovery codes, PQ OTC pairing, and QR linking.
     #[command(subcommand)]
     Partridge(PartridgeCommands),
+    /// Manage Atmosphere Groups (`org.atgrp.*`) community front-doors and local MLS room links.
+    #[command(subcommand)]
+    Group(groups_cmd::GroupCommands),
 }
 
 #[derive(clap::Subcommand)]
@@ -1858,6 +1863,10 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             }
         }
 
+        Commands::Group(sub) => {
+            groups_cmd::handle_group_command(sub).await?;
+        }
+
         Commands::Chat => {
             unreachable!("handled in main");
         }
@@ -2044,6 +2053,74 @@ mod tests {
             ],
         ] {
             Cli::try_parse_from(args).expect("parse partridge subcommand");
+        }
+    }
+
+    #[test]
+    fn cli_parses_atmosphere_group_subcommands() {
+        for args in [
+            vec![
+                "catmos",
+                "group",
+                "list",
+                "--limit",
+                "25",
+                "--cursor",
+                "page-2",
+                "--host",
+                "https://groups.tidder.online",
+                "--json",
+            ],
+            vec![
+                "catmos",
+                "group",
+                "inspect",
+                "did:plc:teamgroup001",
+                "--json",
+            ],
+            vec![
+                "catmos",
+                "group",
+                "create",
+                "--handle",
+                "eng",
+                "--name",
+                "Engineering",
+                "--join-policy",
+                "invite",
+                "--private",
+                "--json",
+            ],
+            vec![
+                "catmos",
+                "group",
+                "join",
+                "eng.groups.tidder.online",
+                "--code",
+                "INVITE-123",
+            ],
+            vec![
+                "catmos",
+                "group",
+                "link-room",
+                "did:plc:teamgroup001",
+                "convo-123",
+                "--label",
+                "General",
+                "--json",
+            ],
+            vec![
+                "catmos",
+                "group",
+                "unlink-room",
+                "did:plc:teamgroup001",
+                "convo-123",
+            ],
+            vec!["catmos", "group", "rooms", "did:plc:teamgroup001", "--json"],
+            vec!["catmos", "group", "rooms"],
+        ] {
+            let parsed = Cli::try_parse_from(args).expect("parse group subcommand");
+            assert!(matches!(parsed.command, Some(Commands::Group(_))));
         }
     }
 }

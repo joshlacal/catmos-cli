@@ -49,6 +49,7 @@ pub struct CabAccount {
 
 pub struct CabAuth {
     transport: SharedTransport,
+    identity: Arc<dyn OAuthIdentityResolver>,
     client: Arc<OAuthClient>,
     store: SessionStore,
     client_id: String,
@@ -122,10 +123,16 @@ impl CabAuth {
         redirect_uri: Url,
         allow_loopback: bool,
     ) -> Result<Self> {
-        let client = OAuthClient::new(Arc::clone(&transport), identity, store.clone(), config)?;
+        let client = OAuthClient::new(
+            Arc::clone(&transport),
+            Arc::clone(&identity),
+            store.clone(),
+            config,
+        )?;
         Ok(Self {
             client: Arc::new(client),
             transport,
+            identity,
             store,
             client_id,
             redirect_uri,
@@ -139,6 +146,14 @@ impl CabAuth {
 
     pub fn oauth_client(&self) -> &Arc<OAuthClient> {
         &self.client
+    }
+
+    pub fn identity_resolver(&self) -> Arc<dyn OAuthIdentityResolver> {
+        Arc::clone(&self.identity)
+    }
+
+    pub fn allow_loopback(&self) -> bool {
+        self.allow_loopback
     }
 
     async fn begin_login(&self, identifier: &str, port: u16) -> Result<PendingOAuthFlow> {
