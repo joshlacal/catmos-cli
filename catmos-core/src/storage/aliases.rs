@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::error::{CatmosError, Result};
-use crate::storage::config::Config;
+use crate::storage::config::ProfileContext;
 use crate::types::Conversation;
 
 /// Maps user-defined aliases to conversation (group) IDs.
@@ -13,9 +13,10 @@ pub struct AliasStore {
 }
 
 impl AliasStore {
-    /// Load aliases from disk. Returns empty store if file doesn't exist.
-    pub fn load() -> Result<Self> {
-        let path = Self::path()?;
+    /// Load aliases from disk for an explicit profile context.
+    /// Returns empty store if file doesn't exist.
+    pub fn load_for(ctx: &ProfileContext) -> Result<Self> {
+        let path = Self::path_for(ctx)?;
         if path.exists() {
             let contents = std::fs::read_to_string(&path)?;
             serde_json::from_str(&contents).map_err(|e| CatmosError::Config(e.to_string()))
@@ -24,18 +25,41 @@ impl AliasStore {
         }
     }
 
-    /// Persist aliases to disk.
-    pub fn save(&self) -> Result<()> {
-        let path = Self::path()?;
+    /// Load aliases from disk. Returns empty store if file doesn't exist.
+    pub fn load() -> Result<Self> {
+        Self::load_for(&ProfileContext::current()?)
+    }
+
+    /// Persist aliases to disk for an explicit profile context.
+    pub fn save_for(&self, ctx: &ProfileContext) -> Result<()> {
+        let path = Self::path_for(ctx)?;
         let contents = serde_json::to_string_pretty(self)?;
         std::fs::write(&path, contents)?;
         Ok(())
+    }
+
+    /// Persist aliases to disk.
+    pub fn save(&self) -> Result<()> {
+        self.save_for(&ProfileContext::current()?)
+    }
+
+    /// Set an alias for a conversation in an explicit profile context.
+    pub fn set_for(&mut self, ctx: &ProfileContext, alias: String, convo_id: String) -> Result<()> {
+        self.aliases.insert(alias, convo_id);
+        self.save_for(ctx)
     }
 
     /// Set an alias for a conversation.
     pub fn set(&mut self, alias: String, convo_id: String) -> Result<()> {
         self.aliases.insert(alias, convo_id);
         self.save()
+    }
+
+    /// Remove an alias in an explicit profile context.
+    pub fn remove_for(&mut self, ctx: &ProfileContext, alias: &str) -> Result<Option<String>> {
+        let removed = self.aliases.remove(alias);
+        self.save_for(ctx)?;
+        Ok(removed)
     }
 
     /// Remove an alias.
@@ -88,7 +112,7 @@ impl AliasStore {
         None
     }
 
-    fn path() -> Result<PathBuf> {
-        Ok(Config::config_dir()?.join("aliases.json"))
+    fn path_for(ctx: &ProfileContext) -> Result<PathBuf> {
+        Ok(ctx.config_dir()?.join("aliases.json"))
     }
 }

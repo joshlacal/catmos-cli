@@ -6,6 +6,7 @@ pub mod session;
 use crate::auth::app_password::AppPasswordAuth;
 use crate::auth::oauth::OAuthAuth;
 use crate::error::{CatmosError, Result};
+use crate::storage::config::ProfileContext;
 use crate::storage::db::Database;
 
 pub use session::TokenSession;
@@ -49,7 +50,11 @@ pub struct RestoredAuth {
     pub granted_scopes: Vec<String>,
 }
 
-pub async fn restore_saved_auth(db: &Database, expected_did: &str) -> Result<Option<RestoredAuth>> {
+pub async fn restore_saved_auth_for(
+    ctx: &ProfileContext,
+    db: &Database,
+    expected_did: &str,
+) -> Result<Option<RestoredAuth>> {
     if db.get_session_value("auth_method").await?.as_deref() == Some("cab") {
         if db.get_session_value("did").await?.as_deref() != Some(expected_did) {
             return Err(CatmosError::AuthFailed(
@@ -57,7 +62,7 @@ pub async fn restore_saved_auth(db: &Database, expected_did: &str) -> Result<Opt
             ));
         }
         let auth =
-            cab::CabAuth::open_profile().map_err(|err| CatmosError::AuthFailed(err.to_string()))?;
+            cab::CabAuth::open_for(ctx).map_err(|err| CatmosError::AuthFailed(err.to_string()))?;
         let account = auth
             .restore_for_did(expected_did)
             .await
@@ -112,6 +117,10 @@ pub async fn restore_saved_auth(db: &Database, expected_did: &str) -> Result<Opt
     }
 
     Ok(None)
+}
+
+pub async fn restore_saved_auth(db: &Database, expected_did: &str) -> Result<Option<RestoredAuth>> {
+    restore_saved_auth_for(&ProfileContext::current()?, db, expected_did).await
 }
 
 #[cfg(test)]

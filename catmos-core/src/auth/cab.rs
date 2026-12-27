@@ -32,7 +32,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use url::Url;
 
-use crate::storage::config::Config;
+use crate::storage::config::ProfileContext;
 
 const CLIENT_ID: &str = "https://catmos.catbird.blue/oauth/client-metadata.json";
 const CAB_URL: &str = "https://api.catbird.blue/cab/catmos";
@@ -76,13 +76,26 @@ fn oauth_scope(delivery_did: &Did) -> String {
 
 impl CabAuth {
     pub fn open_profile() -> Result<Self> {
-        Self::open(
-            &Config::data_dir()?,
+        Self::open_for(&ProfileContext::current()?)
+    }
+
+    pub fn open_for(ctx: &ProfileContext) -> Result<Self> {
+        Self::open_with_context(
+            &ctx.data_dir()?,
             &setting("CATMOS_MLS_DS_DID", HOME_DS_DID),
+            ctx,
         )
     }
 
     pub fn open(profile_root: &Path, home_ds_did: &str) -> Result<Self> {
+        Self::open_with_context(profile_root, home_ds_did, &ProfileContext::current()?)
+    }
+
+    fn open_with_context(
+        profile_root: &Path,
+        home_ds_did: &str,
+        ctx: &ProfileContext,
+    ) -> Result<Self> {
         let delivery_did = Did::parse(home_ds_did).context("invalid delivery service DID")?;
         let client_id = setting("CATMOS_OAUTH_CLIENT_ID", CLIENT_ID);
         let redirect_uri = Url::parse(&setting("CATMOS_OAUTH_REDIRECT_URI", REDIRECT_URI))?;
@@ -96,7 +109,7 @@ impl CabAuth {
             &oauth_scope(&delivery_did),
             authentication,
         )?;
-        let store = open_store(profile_root)?;
+        let store = open_store_for(profile_root, ctx)?;
         let transport: SharedTransport = Arc::new(ReqwestTransport::new()?);
         let resolver = IdentityResolver::new(
             Arc::clone(&transport),
@@ -400,7 +413,7 @@ async fn callback(State(state): State<Arc<Callback>>, RawQuery(query): RawQuery)
         .into_response()
 }
 
-fn open_store(profile_root: &Path) -> Result<SessionStore> {
+fn open_store_for(profile_root: &Path, ctx: &ProfileContext) -> Result<SessionStore> {
     std::fs::create_dir_all(profile_root)?;
     let root = profile_root.canonicalize()?;
     // First-time sign-ins in separate CLI processes must agree on one key.
@@ -412,7 +425,7 @@ fn open_store(profile_root: &Path) -> Result<SessionStore> {
         .open(root.join("cab-store.lock"))?;
     initialization.lock()?;
     let directory = root.join("cab-oauth");
-    let keyring = crate::native_keyring::entry("catmos-cli-cab", "session-store-key")
+    let keyring = crate::native_keyring::entry_for(ctx, "catmos-cli-cab", "session-store-key")
         .map_err(|e| anyhow!("Could not open the CAB keyring entry: {e}"))?;
     let key: [u8; 32] = match keyring.get_password() {
         Ok(encoded) => hex::decode(encoded)?

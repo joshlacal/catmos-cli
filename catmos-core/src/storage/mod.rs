@@ -4,5 +4,5 @@ pub mod db;
 pub mod keys;
 
 pub use aliases::AliasStore;
-pub use config::Config;
+pub use config::{Config, ProfileContext};
 pub use db::Database;
