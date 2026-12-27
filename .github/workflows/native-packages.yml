@@ -35,6 +35,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: Check out and verify locked siblings
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: python scripts/package-native.py checkout
       - name: Install NASM for vendored OpenSSL
         if: runner.os == 'Windows'

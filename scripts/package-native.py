@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import urllib.request
 import uuid
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
@@ -17,6 +18,17 @@ PACKAGE_DOCS = ("README.md", "LICENSE-APACHE", "LICENSE-MIT", "SECURITY.md")
 PINS = ROOT / "scripts/canonical-sibling-provenance.env"
 REPOS = {"catbird-mls": "CATBIRD_MLS", "catbird-atproto": "CATBIRD_ATPROTO",
          "Petrel": "PETREL", "PetrelCatbird": "PETREL_CATBIRD", "labyrinth": "LABYRINTH"}
+WEB_PROVENANCE_URL = (
+    "https://raw.githubusercontent.com/joshlacal/catbird-mls-web/main/"
+    "tests/fixtures/chat-artifact-provenance.json"
+)
+WEB_PROVENANCE_FIELDS = (
+    ("catbird-mls", "coreRevision"),
+    ("catbird-atproto", "catbirdAtprotoRevision"),
+    ("labyrinth", "labyrinthRevision"),
+    ("Petrel", "petrelRevision"),
+    ("PetrelCatbird", "petrelCatbirdRevision"),
+)
 
 
 def output(*args, cwd=ROOT):
@@ -131,11 +143,102 @@ def package():
     print(checksum, end="")
 
 
+def load_pin_revisions():
+    pins = dict(line.split("=", 1) for line in PINS.read_text().splitlines()
+                if line.strip() and not line.startswith("#"))
+    return {name: pins[key + "_COMMIT"] for name, key in REPOS.items()}
+
+
+def _github_get_json(url):
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "catmos-cli-drift-check"}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _commit_lag(repo, local_rev, upstream_rev):
+    if local_rev == upstream_rev:
+        return "0 (in sync)"
+    try:
+        data = _github_get_json(
+            f"https://api.github.com/repos/joshlacal/{repo}/compare/{local_rev}...{upstream_rev}"
+        )
+        ahead = data.get("ahead_by")
+        behind = data.get("behind_by")
+        if isinstance(ahead, int) and isinstance(behind, int):
+            if ahead == 0 and behind > 0:
+                return f"0 behind ({behind} ahead)"
+            if behind == 0:
+                return f"{ahead} behind"
+            return f"{ahead} behind, {behind} ahead"
+    except Exception:
+        pass
+    return "drift (unknown lag)"
+
+
+def report_cross_repo_drift(revisions=None):
+    """Best-effort comparison of local pins against catbird-mls-web provenance.
+
+    Always fails open so transient GitHub/network outages never block PRs.
+    """
+    if revisions is None:
+        revisions = load_pin_revisions()
+    lines = [
+        "",
+        "### Cross-repo drift vs catbird-mls-web (main)",
+        "",
+    ]
+    try:
+        override = os.environ.get("CATBIRD_MLS_WEB_PROVENANCE_FILE")
+        if override:
+            provenance = json.loads(Path(override).read_text(encoding="utf-8"))
+        else:
+            url = os.environ.get("CATBIRD_MLS_WEB_PROVENANCE_URL", WEB_PROVENANCE_URL)
+            provenance = _github_get_json(url)
+        wasm_pkg = provenance.get("wasmPackage", {})
+        if not isinstance(wasm_pkg, dict) or not wasm_pkg:
+            raise ValueError("missing wasmPackage in provenance fixture")
+        lines.append(
+            "| Repository | catmos-cli canonical-sibling-provenance.env "
+            "| catbird-mls-web provenance | Lag vs catbird-mls-web |"
+        )
+        lines.append("|---|---|---|---|")
+        for repo, field in WEB_PROVENANCE_FIELDS:
+            local_rev = revisions.get(repo, "")
+            web_rev = wasm_pkg.get(field, "")
+            if local_rev and web_rev:
+                lag = _commit_lag(repo, local_rev, web_rev)
+            else:
+                lag = "unavailable"
+            lines.append(f"| {repo} | `{local_rev[:12]}` | `{web_rev[:12]}` | {lag} |")
+    except Exception as exc:
+        lines.append(
+            f"_Skipped: unable to fetch `catbird-mls-web/tests/fixtures/chat-artifact-provenance.json` ({exc})._"
+        )
+
+    markdown = "\n".join(lines) + "\n"
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        try:
+            with open(summary_path, "a", encoding="utf-8") as handle:
+                handle.write(markdown)
+        except OSError as exc:
+            print(f"warning: failed to write GITHUB_STEP_SUMMARY: {exc}", file=sys.stderr)
+    else:
+        print(markdown, file=sys.stderr, end="")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", choices=["checkout", "package"])
+    parser.add_argument("step", choices=["checkout", "package", "drift"])
     args = parser.parse_args()
     if args.step == "checkout":
-        pinned_sources(checkout=True)
+        revs = pinned_sources(checkout=True)
+        report_cross_repo_drift(revs)
+    elif args.step == "drift":
+        report_cross_repo_drift()
     else:
         package()
