@@ -13,22 +13,29 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         .map(|c| &c.members[..])
         .unwrap_or(&[]);
 
-    let items: Vec<ListItem> = members
-        .iter()
-        .map(|member| {
-            let display = app.display_name(&member.user_did);
+    let items: Vec<ListItem> = if members.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "  No members",
+            Style::default().fg(Color::DarkGray),
+        )))]
+    } else {
+        members
+            .iter()
+            .map(|member| {
+                let display = app.display_name(&member.user_did);
 
-            let mut spans = vec![Span::styled(display, Style::default().fg(Color::White))];
+                let mut spans = vec![Span::styled(display, Style::default().fg(Color::White))];
 
-            if member.is_admin {
-                spans.push(Span::styled(" [admin]", Style::default().fg(Color::Yellow)));
-            } else if member.is_moderator {
-                spans.push(Span::styled(" [mod]", Style::default().fg(Color::Cyan)));
-            }
+                if member.is_admin {
+                    spans.push(Span::styled(" [admin]", Style::default().fg(Color::Yellow)));
+                } else if member.is_moderator {
+                    spans.push(Span::styled(" [mod]", Style::default().fg(Color::Cyan)));
+                }
 
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
+                ListItem::new(Line::from(spans))
+            })
+            .collect()
+    };
 
     let block = Block::default()
         .borders(Borders::LEFT)

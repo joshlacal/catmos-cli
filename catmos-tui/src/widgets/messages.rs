@@ -36,8 +36,12 @@ fn did_color(did: &str) -> Color {
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
     let inline_notices = app.active_inline_security_notices();
     if app.messages.is_empty() && inline_notices.is_empty() {
-        let placeholder = Paragraph::new("  No messages yet. Send one with Enter.")
-            .style(Style::default().fg(Color::DarkGray));
+        let empty_copy = if app.active_conversation().is_none() {
+            "  No conversation selected. Press ^N for group commands or ^K for shortcuts."
+        } else {
+            "  No messages yet. Send one with Enter."
+        };
+        let placeholder = Paragraph::new(empty_copy).style(Style::default().fg(Color::DarkGray));
         frame.render_widget(placeholder, area);
         return;
     }

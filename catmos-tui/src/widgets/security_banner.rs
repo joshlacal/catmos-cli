@@ -8,7 +8,7 @@ use crate::app::{App, SecurityBannerSeverity};
 
 /// Render the persistent, non-dismissible top-level P0 S4 security alert banner.
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
-    let Some(banner) = app.security_banner() else {
+    let Some(banner) = app.security_banner_for_width(area.width) else {
         return;
     };
     let (head_style, hint_style) = match banner.severity {

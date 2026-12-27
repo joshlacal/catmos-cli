@@ -25,7 +25,7 @@ use catmos_core::storage::aliases::AliasStore;
 use catmos_core::storage::config::Config;
 use catmos_core::storage::db::Database;
 
-use app::{App, Screen};
+use app::{short_prefix, App, Screen};
 use event::{AppEvent, EventLoop};
 use keybinds::{map_key, map_key_with_mentions, Action};
 
@@ -101,7 +101,7 @@ pub async fn run() -> anyhow::Result<()> {
         info!("Fetching conversations...");
         match service.fetch_conversations().await {
             Ok(convos) => {
-                app.conversations = convos;
+                app.replace_conversations(convos);
                 app.set_status(format!("ready · {} conversations", app.conversations.len()));
                 app.handle_cache = service.handle_cache().await;
             }
@@ -177,7 +177,7 @@ pub async fn run() -> anyhow::Result<()> {
                         } => {
                             info!(
                                 "WS epoch advanced: convo={} epoch={new_epoch}",
-                                &convo_id[..12.min(convo_id.len())]
+                                short_prefix(&convo_id, 12)
                             );
                             if ws_tx
                                 .send(AppEvent::EpochAdvanced {
@@ -205,7 +205,7 @@ pub async fn run() -> anyhow::Result<()> {
                             // The convert_event already compared tags and logged.
                             info!(
                                 "WS treeChanged: convo={} epoch={epoch}",
-                                &convo_id[..12.min(convo_id.len())]
+                                short_prefix(&convo_id, 12)
                             );
                             let _ = ws_tx.send(AppEvent::TreeDiverged { convo_id });
                         }
@@ -217,8 +217,8 @@ pub async fn run() -> anyhow::Result<()> {
                         } => {
                             info!(
                                 "WS group reset: convo={} new_group={} gen={reset_generation}",
-                                &convo_id[..12.min(convo_id.len())],
-                                &new_group_id[..12.min(new_group_id.len())]
+                                short_prefix(&convo_id, 12),
+                                short_prefix(&new_group_id, 12)
                             );
                             if ws_tx
                                 .send(AppEvent::GroupReset {
@@ -242,8 +242,8 @@ pub async fn run() -> anyhow::Result<()> {
                             info!(
                                 phase_2_5_path = "request_only",
                                 "WS reset requested: convo={} crypto_session={} gen={generation} trigger={trigger}",
-                                &convo_id[..12.min(convo_id.len())],
-                                &crypto_session_id[..12.min(crypto_session_id.len())]
+                                short_prefix(&convo_id, 12),
+                                short_prefix(&crypto_session_id, 12)
                             );
                             if ws_tx
                                 .send(AppEvent::ResetRequested {
@@ -396,18 +396,20 @@ pub(crate) async fn dispatch_app_event(
 
             match app.screen {
                 Screen::Chat => handle_chat_key(app, key, event_tx).await,
-                Screen::CommandPalette => {
-                    // Command palette is a future enhancement
-                    if map_key(key) == Action::Cancel {
+                Screen::CommandPalette => match map_key(key) {
+                    Action::Quit => app.should_quit = true,
+                    Action::Cancel | Action::SendMessage | Action::CommandPalette => {
                         app.screen = Screen::Chat;
                     }
-                }
-                Screen::NewConvo => {
-                    // New convo screen is a future enhancement
-                    if map_key(key) == Action::Cancel {
+                    _ => {}
+                },
+                Screen::NewConvo => match map_key(key) {
+                    Action::Quit => app.should_quit = true,
+                    Action::Cancel | Action::SendMessage | Action::NewConvo | Action::JoinConvo => {
                         app.screen = Screen::Chat;
                     }
-                }
+                    _ => {}
+                },
             }
         }
         AppEvent::Tick => {}
@@ -425,7 +427,7 @@ pub(crate) async fn dispatch_app_event(
         } => {
             info!(
                 "Epoch advanced for {} to {new_epoch}",
-                &convo_id[..12.min(convo_id.len())]
+                short_prefix(&convo_id, 12)
             );
             let matches_active = convo_id.is_empty()
                 || app
@@ -443,38 +445,22 @@ pub(crate) async fn dispatch_app_event(
             });
         }
         AppEvent::ConvoListUpdated(convos) => {
-            let prev_selected_id = app.active_conversation().map(|c| c.conversation_id.clone());
             app.set_status(format!("list refreshed · {} conversations", convos.len()));
-            app.conversations = convos;
-            if let Some(selected_id) = prev_selected_id {
-                if let Some(idx) = app
-                    .conversations
-                    .iter()
-                    .position(|c| c.conversation_id == selected_id)
-                {
-                    app.active_convo = idx;
-                } else if !app.conversations.is_empty() {
-                    app.active_convo = app.active_convo.min(app.conversations.len() - 1);
-                } else {
-                    app.active_convo = 0;
-                    app.messages.clear();
-                }
-            }
+            app.replace_conversations(convos);
             if app.active_conversation().is_some() {
                 reload_messages(app).await;
             }
-            app.refresh_mentions();
         }
         AppEvent::GroupReset {
             convo_id,
             new_group_id,
             reset_generation,
         } => {
-            let label = &convo_id[..12.min(convo_id.len())];
+            let label = short_prefix(&convo_id, 12);
             info!(
                 "Group reset for {} to {} (gen {}) — persisting RESET_PENDING",
                 label,
-                &new_group_id[..12.min(new_group_id.len())],
+                short_prefix(&new_group_id, 12),
                 reset_generation
             );
             let svc = Arc::clone(&app.service);
@@ -494,7 +480,7 @@ pub(crate) async fn dispatch_app_event(
             request_event_id,
             expected_new_mls_group_id,
         } => {
-            let label = &convo_id[..12.min(convo_id.len())];
+            let label = short_prefix(&convo_id, 12);
             info!(
                 phase_2_5_path = "request_only",
                 "Reset requested for {} (gen {}, trigger {}) — persisting RESET_PENDING",
@@ -522,7 +508,7 @@ pub(crate) async fn dispatch_app_event(
             app.set_status("recovery requested · waiting for server transition");
         }
         AppEvent::TreeDiverged { convo_id } => {
-            let label = &convo_id[..12.min(convo_id.len())];
+            let label = short_prefix(&convo_id, 12);
             warn!("Tree diverged for {label} — flagging NEEDS_REJOIN (deferred recovery)");
             let svc = Arc::clone(&app.service);
             let cid = convo_id.clone();
@@ -599,12 +585,10 @@ async fn handle_chat_key(
 
     match action {
         Action::Quit => app.should_quit = true,
+        Action::RestoreUnassignedDraft => app.restore_unassigned(),
         Action::ToggleSidebar => app.sidebar_visible = !app.sidebar_visible,
         Action::ToggleMembers => app.member_panel_visible = !app.member_panel_visible,
-        Action::NewConvo => app.screen = Screen::NewConvo,
-        Action::JoinConvo => {
-            // Future: open join dialog
-        }
+        Action::NewConvo | Action::JoinConvo => app.screen = Screen::NewConvo,
         Action::CommandPalette => app.screen = Screen::CommandPalette,
         Action::ApprovePendingDevice => {
             if let Some(target_id) = app
@@ -686,28 +670,34 @@ async fn handle_chat_key(
             reload_messages(app).await;
         }
         Action::SendMessage => {
-            let text = app.take_input();
-            if !text.is_empty() {
-                if let Some(convo) = app.active_conversation() {
-                    let convo_id = convo.conversation_id.clone();
-                    app.set_status("sending · encrypting message");
-                    let svc = Arc::clone(&app.service);
-                    let tx = event_tx.clone();
-                    tokio::spawn(async move {
-                        match svc.send_message(&convo_id, &text).await {
-                            Ok(msg) => {
-                                let _ = tx.send(AppEvent::MessageSent {
-                                    convo_id: msg.convo_id,
-                                    seq: msg.seq,
-                                });
-                            }
-                            Err(e) => {
-                                let _ = tx.send(AppEvent::SendFailed(format!("{e}")));
-                            }
-                        }
-                    });
+            if app.input.trim().is_empty() {
+                if !app.input.is_empty() {
+                    app.clear_input();
                 }
+                return;
             }
+            let Some(convo) = app.active_conversation() else {
+                app.set_status("no active conversation — press ^N for create/join commands");
+                return;
+            };
+            let convo_id = convo.conversation_id.clone();
+            let text = app.take_input();
+            app.set_status("sending · encrypting message");
+            let svc = Arc::clone(&app.service);
+            let tx = event_tx.clone();
+            tokio::spawn(async move {
+                match svc.send_message(&convo_id, &text).await {
+                    Ok(msg) => {
+                        let _ = tx.send(AppEvent::MessageSent {
+                            convo_id: msg.convo_id,
+                            seq: msg.seq,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::SendFailed(format!("{e}")));
+                    }
+                }
+            });
         }
         Action::ScrollUp => {
             let max = app.messages.len().saturating_sub(1);
@@ -1069,22 +1059,23 @@ mod tui_event_tests {
         is_current_device: bool,
         unrecognized: bool,
     ) -> catmos_core::unified_client::RegisteredDeviceInfo {
-        catmos_core::unified_client::RegisteredDeviceInfo {
-            device_id: device_id.to_string(),
-            device_name: Some(format!("Device {device_id}")),
-            signature_public_key: vec![0x11; 32],
-            key_id: "kid-test".to_string(),
-            auth_generation: 1,
-            status: status.to_string(),
-            created_at: "2026-12-14T00:00:00Z".to_string(),
-            last_active_at: None,
-            dormant_at: None,
-            labyrinth_device_key_hex: None,
-            is_current_device,
-            unrecognized,
-            predates_this_device: false,
-            admitted_this_device: false,
-        }
+        // Deserialize via serde_json so this fixture builds cleanly against both the pinned
+        // sibling catbird-mls commit and newer #[serde(default)] RegisteredDeviceInfo fields.
+        serde_json::from_value(serde_json::json!({
+            "device_id": device_id,
+            "device_name": format!("Device {device_id}"),
+            "signature_public_key": vec![0x11u8; 32],
+            "key_id": "kid-test",
+            "auth_generation": 1,
+            "status": status,
+            "created_at": "2026-12-14T00:00:00Z",
+            "last_active_at": null,
+            "dormant_at": null,
+            "labyrinth_device_key_hex": null,
+            "is_current_device": is_current_device,
+            "unrecognized": unrecognized,
+        }))
+        .expect("valid RegisteredDeviceInfo test fixture")
     }
 
     #[tokio::test]
@@ -1152,6 +1143,25 @@ mod tui_event_tests {
         assert!(rendered.contains("PENDING APPROVAL"));
         assert!(rendered.contains("catmos device approve dev-self"));
 
+        for screen in [Screen::CommandPalette, Screen::NewConvo] {
+            app.screen = screen;
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(48, 14)).unwrap();
+            terminal.draw(|frame| widgets::render(frame, &app)).unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(text.contains("PENDING APPROVAL"));
+            assert!(text.contains("catmos device approve dev-self"));
+            assert!(text.contains("Esc or Enter to close"));
+        }
+        let compact = app.security_banner_for_width(29).unwrap();
+        assert!(!compact.action_hint.contains("device approve"));
+        assert!(compact.action_hint.contains("device list"));
+        app.screen = Screen::Chat;
         // Pressing Esc (Action::Cancel) MUST NOT dismiss the persistent security banner.
         dispatch_app_event(
             &mut app,
@@ -1563,5 +1573,223 @@ mod tui_event_tests {
 
         db.close().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn modals_draft_preservation_horizontal_scroll_and_status_severity_ux() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let suffix = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-ux-polish-{}-{suffix}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let db = Arc::new(
+            Database::open(
+                &root.join("tui-ux.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .unwrap(),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: "did:plc:self00000000000000000000".to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+        let mut app = App::new(service, true, true);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // 1. Empty state without active conversation preserves typed draft on Enter and reports error status.
+        assert!(screen_text(&app).contains("No conversations"));
+        assert!(screen_text(&app).contains("No conversation selected"));
+        type_str(&mut app, "important unsent draft", &tx).await;
+        dispatch_app_event(&mut app, key_event(KeyCode::Enter, KeyModifiers::NONE), &tx).await;
+        assert_eq!(app.input, "important unsent draft");
+        assert!(app.status.starts_with("no active conversation"));
+        assert_eq!(
+            widgets::status_bar::status_color(&app.status),
+            ratatui::style::Color::LightRed
+        );
+
+        // 2. Ctrl+K opens Keyboard Shortcuts modal; Enter/Ctrl+K closes; Ctrl+N opens Group modal; Ctrl+Q quits from modal.
+        let mut preview_convo = sample_convo("convo-team");
+        preview_convo.name = Some("Catbird Core".to_string());
+        preview_convo.unread_count = 3;
+        let mut second_convo = sample_convo("convo-ops");
+        second_convo.name = Some("MLS Ops".to_string());
+        second_convo.unread_count = 5;
+        app.replace_conversations(vec![preview_convo.clone(), second_convo.clone()]);
+        assert!(
+            app.input.is_empty(),
+            "a newly discovered room must not inherit unaddressed text"
+        );
+        assert!(app.can_restore_unassigned());
+        dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &tx,
+        )
+        .await;
+        assert_eq!(app.input, "important unsent draft");
+        assert!(!app.can_restore_unassigned());
+
+        // A tab switch, a refresh that reorders the list, a missing room and
+        // a replacement group must never move a private draft to another room.
+        app.cursor_left();
+        let pos = app.cursor_pos;
+        app.next_conversation();
+        assert!(app.input.is_empty());
+        type_str(&mut app, "other room", &tx).await;
+        app.replace_conversations(vec![second_convo.clone(), preview_convo.clone()]);
+        assert_eq!(app.input, "other room");
+        app.next_conversation();
+        assert_eq!(app.input, "important unsent draft");
+        assert_eq!(app.cursor_pos, pos);
+        app.replace_conversations(vec![second_convo.clone()]);
+        assert_eq!(app.input, "other room");
+        let mut reset = preview_convo.clone();
+        reset.group_id = "new-generation".into();
+        app.replace_conversations(vec![reset]);
+        assert!(app.input.is_empty());
+        app.replace_conversations(vec![preview_convo, second_convo]);
+        assert_eq!(app.input, "important unsent draft");
+        app.set_status("ready · 2 conversations");
+
+        dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            &tx,
+        )
+        .await;
+        assert_eq!(app.screen, Screen::CommandPalette);
+        assert!(screen_text(&app).contains("Keyboard Shortcuts (Ctrl+K)"));
+        if let Ok(html_path) = std::env::var("CATMOS_TUI_SCREENSHOT_HTML") {
+            let mut snap = Terminal::new(ratatui::backend::TestBackend::new(112, 26)).unwrap();
+            snap.draw(|frame| widgets::render(frame, &app)).unwrap();
+            write_buffer_html(snap.backend().buffer(), std::path::Path::new(&html_path));
+        }
+        dispatch_app_event(&mut app, key_event(KeyCode::Enter, KeyModifiers::NONE), &tx).await;
+        assert_eq!(app.screen, Screen::Chat);
+
+        dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            &tx,
+        )
+        .await;
+        assert_eq!(app.screen, Screen::NewConvo);
+        assert!(screen_text(&app).contains("Create / Join Group (Ctrl+N)"));
+        dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            &tx,
+        )
+        .await;
+        assert!(
+            app.should_quit,
+            "Ctrl+Q must quit cleanly even from modal screen"
+        );
+        app.should_quit = false;
+        app.screen = Screen::Chat;
+
+        // 3. Narrow terminal horizontal scrolling keeps cursor inside input box and renders unread badge.
+        let mut convo = sample_convo("convo-narrow");
+        convo.name = Some("班会".repeat(20));
+        convo.unread_count = 7;
+        app.conversations = vec![convo];
+        app.select_conversation(0);
+        app.clear_input();
+        type_str(
+            &mut app,
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-TAIL",
+            &tx,
+        )
+        .await;
+        let mut narrow = Terminal::new(ratatui::backend::TestBackend::new(48, 18)).unwrap();
+        narrow.draw(|frame| widgets::render(frame, &app)).unwrap();
+        let narrow_buf: String = narrow
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(narrow_buf.contains("(7)"), "sidebar must show unread count");
+        assert!(
+            narrow_buf.contains("-TAIL"),
+            "long input must horizontally scroll to keep tail visible"
+        );
+        // Rightmost cell of status bar must carry DarkGray background despite multi-byte '·' separators.
+        let right_cell = &narrow.backend().buffer()[(47, 0)];
+        assert_eq!(right_cell.bg, ratatui::style::Color::DarkGray);
+
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_buffer_html(buf: &ratatui::buffer::Buffer, out: &std::path::Path) {
+        use ratatui::style::{Color, Modifier};
+        fn css_color(c: Color, default_hex: &str) -> &str {
+            match c {
+                Color::Black => "#14161b",
+                Color::Red | Color::LightRed => "#ff6b6b",
+                Color::Green | Color::LightGreen => "#51cf66",
+                Color::Yellow | Color::LightYellow => "#ffd43b",
+                Color::Blue | Color::LightBlue => "#5192ff",
+                Color::Magenta | Color::LightMagenta => "#cc5de8",
+                Color::Cyan | Color::LightCyan => "#4dabf7",
+                Color::Gray => "#adb5bd",
+                Color::DarkGray => "#2b2f38",
+                Color::White => "#f8f9fa",
+                _ => default_hex,
+            }
+        }
+        let mut html = String::from(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><style>\
+             body{margin:0;padding:24px;background:#0d0f14;display:inline-block;}\
+             pre{margin:0;padding:14px 16px;border-radius:12px;background:#14161b;\
+             border:1px solid #2b2f38;box-shadow:0 16px 40px rgba(0,0,0,.55);\
+             font:14px/1.32 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;color:#f8f9fa;}\
+             </style></head><body><pre>",
+        );
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let cell = &buf[(x, y)];
+                let fg = if cell.fg == Color::DarkGray {
+                    "#747b88"
+                } else {
+                    css_color(cell.fg, "#f8f9fa")
+                };
+                let bg = css_color(cell.bg, "transparent");
+                let weight = if cell.modifier.contains(Modifier::BOLD) {
+                    ";font-weight:700"
+                } else {
+                    ""
+                };
+                let sym = cell
+                    .symbol()
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                html.push_str(&format!(
+                    "<span style=\"color:{fg};background:{bg}{weight}\">{sym}</span>"
+                ));
+            }
+            if y + 1 < buf.area.height {
+                html.push('\n');
+            }
+        }
+        html.push_str("</pre></body></html>");
+        std::fs::write(out, html).expect("write synthetic terminal preview");
     }
 }
