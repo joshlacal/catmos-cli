@@ -28,7 +28,7 @@ use catmos_core::types::MessageContent;
 use catmos_core::unified_client::{CliPlatformTransport, OtcPairingPollOutcome};
 
 #[derive(Parser)]
-#[command(name = "catmos", about = "MLS group chat in your terminal")]
+#[command(name = "catmos", version, about = "MLS group chat in your terminal")]
 struct Cli {
     /// Isolate account files and keyring entries in a separate local device profile
     #[arg(long, global = true)]
@@ -51,13 +51,9 @@ enum Commands {
     /// List conversations
     Convos,
     /// List members of a conversation
-    Members {
-        convo: String,
-    },
+    Members { convo: String },
     /// Print recent messages
-    Messages {
-        convo: String,
-    },
+    Messages { convo: String },
     /// Sign in through the Catmos OAuth client assertion backend or P2 QR login
     Login {
         handle: Option<String>,
@@ -79,25 +75,31 @@ enum Commands {
         #[arg(long, default_value_t = 180)]
         timeout_secs: u64,
     },
+    /// Sign out of the active account and clear its local auth session
     Logout,
+    /// List locally saved accounts and indicate the active profile account
     Accounts,
-    Switch {
-        handle: String,
-    },
+    /// Switch the active default account by handle or DID
+    Switch { handle: String },
+    /// Create, join, inspect, and manage encrypted MLS conversations
     #[command(subcommand)]
     Convo(ConvoCommands),
+    /// Add an emoji reaction to a message
     React {
         convo: String,
         message_id: String,
         emoji: String,
     },
+    /// Remove an emoji reaction from a message
     Unreact {
         convo: String,
         message_id: String,
         emoji: String,
     },
+    /// Inspect or replenish published MLS key packages
     #[command(subcommand)]
     KeyPackage(KeyPackageCommands),
+    /// List, register, approve, revoke, or retire account MLS devices
     #[command(subcommand)]
     Device(DeviceCommands),
     /// Reset the MLS group for a conversation (admin only)
@@ -108,10 +110,13 @@ enum Commands {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// Inspect local MLS epoch, group state, or ratchet tree hash
     #[command(subcommand)]
     Debug(DebugCommands),
+    /// Upload, download, or check quota usage for encrypted attachment blobs
     #[command(subcommand)]
     Blob(BlobCommands),
+    /// Manage local friendly aliases for conversation IDs
     #[command(subcommand)]
     Alias(AliasCommands),
     /// Manage Bluesky blocks (syncs with MLS group membership).
@@ -238,6 +243,7 @@ enum BlockCommands {
 
 #[derive(clap::Subcommand)]
 enum ConvoCommands {
+    /// Create a new encrypted MLS group conversation
     Create {
         name: String,
         #[arg(long, value_delimiter = ',')]
@@ -245,9 +251,9 @@ enum ConvoCommands {
         #[arg(long)]
         description: Option<String>,
     },
-    Join {
-        convo_id: String,
-    },
+    /// Join a conversation via a server-delivered MLS Welcome
+    Join { convo_id: String },
+    /// Accept a pending conversation invitation
     Accept {
         convo: String,
         #[arg(long)]
@@ -263,25 +269,19 @@ enum ConvoCommands {
         #[arg(long)]
         group_context_hash: Option<String>,
     },
-    Decline {
-        convo: String,
-    },
-    Fulfill {
-        convo: Option<String>,
-    },
-    JoinWelcome {
-        convo: String,
-    },
+    /// Decline a pending conversation invitation
+    Decline { convo: String },
+    /// Process pending member leave requests across conversations
+    Fulfill { convo: Option<String> },
+    /// Sync and join using an available MLS Welcome message
+    JoinWelcome { convo: String },
     /// Sync and process any pending Welcome for a conversation.
-    RequestRecovery {
-        convo: String,
-    },
-    Leave {
-        convo: String,
-    },
-    Info {
-        convo: String,
-    },
+    RequestRecovery { convo: String },
+    /// Leave a conversation
+    Leave { convo: String },
+    /// Show detailed conversation metadata, epoch, and unread count
+    Info { convo: String },
+    /// Update encrypted group name or description
     Update {
         convo: String,
         #[arg(long)]
@@ -289,14 +289,11 @@ enum ConvoCommands {
         #[arg(long)]
         description: Option<String>,
     },
-    AddMember {
-        convo: String,
-        did: String,
-    },
-    RemoveMember {
-        convo: String,
-        did: String,
-    },
+    /// Invite an account DID to an existing conversation
+    AddMember { convo: String, did: String },
+    /// Remove an account DID from a conversation
+    RemoveMember { convo: String, did: String },
+    /// Update a member's admin or moderator role
     Promote {
         convo: String,
         did: String,
@@ -332,44 +329,56 @@ enum ConvoCommands {
 
 #[derive(clap::Subcommand)]
 enum KeyPackageCommands {
+    /// Show available vs target published key-package count
     Status,
+    /// Upload fresh signed MLS key packages to reach target inventory
     Replenish,
 }
 
 #[derive(clap::Subcommand)]
 enum DeviceCommands {
+    /// List registered devices and flag pending or unrecognized siblings
     List,
+    /// Register and enroll this local device for encrypted chat
     Register {
         #[arg(long)]
         name: Option<String>,
     },
-    Approve {
-        device_id: String,
-    },
-    Remove {
-        device_id: String,
-    },
+    /// Approve a sibling device awaiting admission
+    Approve { device_id: String },
+    /// Revoke a device and rotate Partridge mailbox keys
+    Remove { device_id: String },
+    /// Retire the current local device cleanly
     Retire,
 }
 
 #[derive(clap::Subcommand)]
 enum DebugCommands {
+    /// Print the local MLS epoch for a conversation
     Epoch { convo: String },
+    /// Dump the local MLS group state as formatted JSON
     GroupState { convo: String },
+    /// Print the hex-encoded MLS ratchet tree hash
     TreeHash { convo: String },
 }
 
 #[derive(clap::Subcommand)]
 enum BlobCommands {
+    /// Encrypt and upload a local file attachment to a conversation
     Upload { convo: String, file: String },
+    /// Download and decrypt an attachment blob to a local path
     Download { blob_id: String, output: String },
+    /// Show current encrypted attachment blob count and storage quota usage
     Usage,
 }
 
 #[derive(clap::Subcommand)]
 enum AliasCommands {
+    /// Bind a local shorthand alias to a conversation ID
     Set { alias: String, convo_id: String },
+    /// List all configured local conversation aliases
     List,
+    /// Remove a local conversation alias
     Remove { alias: String },
 }
 // ── Service initialization ──────────────────────────────────────────────────
@@ -541,6 +550,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             device_label,
             timeout_secs,
         } => {
+            let handle = handle.as_deref().map(normalize_login_handle).transpose()?;
             if qr {
                 let config = Config::load()?;
                 let relay_url = relay
@@ -661,7 +671,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     eprint!("Handle: ");
                     let mut h = String::new();
                     std::io::stdin().read_line(&mut h)?;
-                    h.trim().to_string()
+                    normalize_login_handle(&h)?
                 }
             };
 
@@ -726,6 +736,8 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     let _ = catmos_core::storage::keys::delete_content_root_key(&config_dir, &acct);
                 }
                 println!("Logged out of {acct}");
+            } else {
+                println!("No active account is currently signed in.");
             }
             config.default_account = None;
             config.save()?;
@@ -792,7 +804,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     "  {name}  members={} epoch={} id={}",
                     c.members.len(),
                     c.epoch,
-                    &c.group_id[..12.min(c.group_id.len())]
+                    catmos_tui::app::short_prefix(&c.group_id, 12)
                 );
             }
         }
@@ -1316,8 +1328,8 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
 
             println!(
                 "Group reset: {} -> {} (generation {})",
-                &convo_id[..12.min(convo_id.len())],
-                &new_group_id[..12.min(new_group_id.len())],
+                catmos_tui::app::short_prefix(&convo_id, 12),
+                catmos_tui::app::short_prefix(&new_group_id, 12),
                 resp["resetGeneration"]
             );
         }
@@ -1528,7 +1540,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         );
                         println!("Pairing URI: {uri}");
                         println!(
-                            "State persisted in SQLCipher. Run `catmos partridge otc-poll <code >` or `catmos partridge otc-complete <code>` once approved."
+                            "State persisted in SQLCipher. Run `catmos partridge otc-poll <code>` or `catmos partridge otc-complete <code>` once approved."
                         );
                     } else {
                         let pairing = client.start_otc_with_generated_code()?;
@@ -1875,6 +1887,21 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Validate and normalize a user-supplied AT Protocol handle or DID on `catmos login`.
+fn normalize_login_handle(raw: &str) -> anyhow::Result<String> {
+    let raw = raw.trim();
+    let trimmed = raw.strip_prefix('@').unwrap_or(raw);
+    if trimmed.is_empty() {
+        anyhow::bail!(
+            "Handle cannot be empty. Pass `catmos login <handle>` or `catmos login --qr`."
+        );
+    }
+    if trimmed.contains('@') || trimmed.chars().any(char::is_whitespace) {
+        anyhow::bail!("Enter a handle such as @alice.example.com or an account DID.");
+    }
+    Ok(trimmed.to_string())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -2121,6 +2148,55 @@ mod tests {
         ] {
             let parsed = Cli::try_parse_from(args).expect("parse group subcommand");
             assert!(matches!(parsed.command, Some(Commands::Group(_))));
+        }
+    }
+
+    #[test]
+    fn normalize_login_handle_strips_at_prefix_and_rejects_empty_input() {
+        assert_eq!(
+            normalize_login_handle("  @alice.bsky.social \n").unwrap(),
+            "alice.bsky.social"
+        );
+        assert_eq!(
+            normalize_login_handle("did:plc:z72i7hdynmk6r22z27h6tvur").unwrap(),
+            "did:plc:z72i7hdynmk6r22z27h6tvur"
+        );
+        assert!(normalize_login_handle("").is_err());
+        assert!(normalize_login_handle("   ").is_err());
+        assert!(normalize_login_handle("@").is_err());
+        assert!(normalize_login_handle("@@alice.example.com").is_err());
+        assert!(normalize_login_handle("@ alice.example.com").is_err());
+    }
+
+    #[test]
+    fn offline_version_and_conversation_guide_commands_are_available() {
+        let version = Cli::try_parse_from(["catmos", "--version"]).err().unwrap();
+        assert_eq!(version.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert!(version.to_string().contains(env!("CARGO_PKG_VERSION")));
+        for action in ["create", "redeem-invite", "accept", "join-welcome"] {
+            let help = Cli::try_parse_from(["catmos", "convo", action, "--help"])
+                .err()
+                .unwrap();
+            assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+            assert!(help.to_string().contains(&format!("catmos convo {action}")));
+        }
+    }
+
+    #[test]
+    fn cli_help_documents_subcommands() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let top_help = cmd.render_long_help().to_string();
+        for expected in [
+            "Sign out of the active account",
+            "List locally saved accounts",
+            "Create, join, inspect, and manage encrypted MLS conversations",
+            "List, register, approve, revoke, or retire account MLS devices",
+        ] {
+            assert!(
+                top_help.contains(expected),
+                "missing `{expected}` in top-level --help"
+            );
         }
     }
 }

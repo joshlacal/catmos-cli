@@ -4,7 +4,32 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::app::App;
+use crate::app::{short_prefix, App};
+
+/// Pick a semantic foreground color for the status message based on severity.
+pub fn status_color(status: &str) -> Color {
+    let lower = status.to_ascii_lowercase();
+    if lower.contains("failed")
+        || lower.contains("unavailable")
+        || lower.contains("paused")
+        || lower.contains("error")
+        || lower.starts_with("no active conversation")
+    {
+        Color::LightRed
+    } else if lower.contains("disabled")
+        || lower.contains("pending")
+        || lower.contains("waiting")
+        || lower.contains("sending")
+        || lower.contains("approving")
+        || lower.contains("revoking")
+        || lower.contains("fetching")
+        || lower.contains("proposed")
+    {
+        Color::Yellow
+    } else {
+        Color::LightGreen
+    }
+}
 
 /// Render the 1-line status bar at the top of the screen.
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
@@ -28,7 +53,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
             .alias
             .as_deref()
             .or(convo.name.as_deref())
-            .unwrap_or(&convo.group_id[..8.min(convo.group_id.len())]);
+            .unwrap_or_else(|| short_prefix(&convo.group_id, 8));
 
         parts.push(Span::styled(" \u{00b7} ", bg));
         parts.push(Span::styled(name.to_string(), bg.fg(Color::Yellow)));
@@ -42,19 +67,19 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         ));
     }
 
-    parts.push(Span::styled(" · ", bg));
-    parts.push(Span::styled(app.status.clone(), bg.fg(Color::LightGreen)));
+    parts.push(Span::styled(" \u{00b7} ", bg));
+    parts.push(Span::styled(
+        app.status.clone(),
+        bg.fg(status_color(&app.status)),
+    ));
 
-    // Pad the rest of the line with background color
-    let content_len: usize = parts.iter().map(|s| s.content.len()).sum();
-    let padding = if area.width as usize > content_len {
-        " ".repeat(area.width as usize - content_len)
-    } else {
-        String::new()
-    };
-    parts.push(Span::styled(padding, bg));
-
-    let line = Line::from(parts);
-    let bar = Paragraph::new(line);
+    let mut line = Line::from(parts);
+    if line.width() > usize::from(area.width) {
+        line = Line::from(vec![
+            Span::styled(" catmos · ", bg.fg(Color::Cyan)),
+            Span::styled(app.status.as_str(), bg.fg(status_color(&app.status))),
+        ]);
+    }
+    let bar = Paragraph::new(line).style(bg);
     frame.render_widget(bar, area);
 }

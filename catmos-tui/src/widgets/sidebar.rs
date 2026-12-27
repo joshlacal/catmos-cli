@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem};
 use ratatui::Frame;
 
-use crate::app::App;
+use crate::app::{short_prefix, App};
 
 /// Render the conversation sidebar.
 ///
@@ -16,60 +16,76 @@ use crate::app::App;
 /// Both lines render only from locally-decrypted state — the server is
 /// cryptographically blind to titles after the metadata cutover.
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
-    let items: Vec<ListItem> = app
-        .conversations
-        .iter()
-        .enumerate()
-        .map(|(i, convo)| {
-            let is_active = i == app.active_convo;
-            let has_unread = convo.unread_count > 0;
+    let items: Vec<ListItem> = if app.conversations.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "  No conversations",
+            Style::default().fg(Color::DarkGray),
+        )))]
+    } else {
+        app.conversations
+            .iter()
+            .enumerate()
+            .map(|(i, convo)| {
+                let is_active = i == app.active_convo;
+                let has_unread = convo.unread_count > 0;
 
-            let name = convo
-                .alias
-                .as_deref()
-                .or(convo.name.as_deref())
-                .unwrap_or(&convo.group_id[..8.min(convo.group_id.len())]);
+                let name = convo
+                    .alias
+                    .as_deref()
+                    .or(convo.name.as_deref())
+                    .unwrap_or_else(|| short_prefix(&convo.group_id, 8));
 
-            let style = if is_active {
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else if has_unread {
-                Style::default().fg(Color::White)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
+                let style = if is_active {
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else if has_unread {
+                    Style::default().fg(Color::White)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
 
-            // Title line: marker + name.
-            let mut title_spans = Vec::new();
-            if is_active {
-                title_spans.push(Span::styled("\u{25b8} ", Style::default().fg(Color::Cyan)));
-            } else if has_unread {
-                title_spans.push(Span::styled("\u{25cf} ", Style::default().fg(Color::Green)));
-            } else {
-                title_spans.push(Span::raw("  "));
-            }
-            title_spans.push(Span::styled(name.to_string(), style));
-
-            // Description / avatar hint line. Dim grey, indented under the
-            // marker. Skipped entirely when there's nothing to show so
-            // groups without metadata don't get a stray blank row.
-            let mut lines = vec![Line::from(title_spans)];
-            let dim = Style::default().fg(Color::DarkGray);
-            let detail_text = match (convo.description.as_deref(), convo.avatar_bytes.is_some()) {
-                (Some(desc), _) if !desc.is_empty() => {
-                    Some(truncate_for_sidebar(desc, area.width as usize))
+                // Title line: marker + name (+ unread badge when > 0).
+                let mut title_spans = Vec::new();
+                if is_active {
+                    title_spans.push(Span::styled("\u{25b8} ", Style::default().fg(Color::Cyan)));
+                } else if has_unread {
+                    title_spans.push(Span::styled("\u{25cf} ", Style::default().fg(Color::Green)));
+                } else {
+                    title_spans.push(Span::raw("  "));
                 }
-                (_, true) => Some("[avatar]".to_string()),
-                _ => None,
-            };
-            if let Some(detail) = detail_text {
-                lines.push(Line::from(vec![Span::raw("  "), Span::styled(detail, dim)]));
-            }
+                let badge = if has_unread {
+                    format!(" ({})", convo.unread_count)
+                } else {
+                    String::new()
+                };
+                let available = usize::from(area.width).saturating_sub(badge.len());
+                title_spans.push(Span::styled(truncate_for_sidebar(name, available), style));
+                if has_unread {
+                    title_spans.push(Span::styled(badge, Style::default().fg(Color::Green)));
+                }
 
-            ListItem::new(lines)
-        })
-        .collect();
+                // Description / avatar hint line. Dim grey, indented under the
+                // marker. Skipped entirely when there's nothing to show so
+                // groups without metadata don't get a stray blank row.
+                let mut lines = vec![Line::from(title_spans)];
+                let dim = Style::default().fg(Color::DarkGray);
+                let detail_text = match (convo.description.as_deref(), convo.avatar_bytes.is_some())
+                {
+                    (Some(desc), _) if !desc.is_empty() => {
+                        Some(truncate_for_sidebar(desc, area.width as usize))
+                    }
+                    (_, true) => Some("[avatar]".to_string()),
+                    _ => None,
+                };
+                if let Some(detail) = detail_text {
+                    lines.push(Line::from(vec![Span::raw("  "), Span::styled(detail, dim)]));
+                }
+
+                ListItem::new(lines)
+            })
+            .collect()
+    };
 
     let block = Block::default()
         .borders(Borders::RIGHT)
@@ -114,13 +130,19 @@ fn truncate_for_sidebar(s: &str, width: usize) -> String {
     if budget == 0 {
         return String::new();
     }
-    let mut out = String::with_capacity(budget);
-    for (taken, ch) in s.chars().enumerate() {
-        if taken + 1 >= budget {
-            out.push('\u{2026}');
-            return out;
-        }
-        out.push(ch);
+    let text = Span::raw(s);
+    if text.width() <= budget {
+        return s.to_string();
     }
+    let mut out = String::with_capacity(budget);
+    let mut used = 0;
+    for grapheme in text.styled_graphemes(Style::default()) {
+        used += Span::raw(grapheme.symbol).width();
+        if used >= budget {
+            break;
+        }
+        out.push_str(grapheme.symbol);
+    }
+    out.push('…');
     out
 }

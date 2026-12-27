@@ -2,6 +2,10 @@
 
 Native Rust CLI and terminal UI (`catmos`, `catmos-core`, `catmos-tui`) for end-to-end encrypted MLS chat (`0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` on OpenMLS `0.10.0-rc.1`) and Partridge (`blue.catbird.partridge.*`) encrypted history backups on AT Protocol Spaces. You can run subcommands one at a time or launch the interactive `ratatui` interface (`catmos chat`). All three workspace crates enforce `#![forbid(unsafe_code)]`. The [legacy CLI](https://github.com/joshlacal/catmos-cli/tree/36c2617a6f0e805e2a4520d51418094f21cdfe24) remains available for reading pre-cutover local chat history.
 
+## Work with drafts in the terminal
+
+In `catmos chat`, use Ctrl+K for shortcuts and Ctrl+N for group commands. Tab and Shift+Tab switch conversations. Each conversation keeps its own unsent text and cursor position in memory until you quit. Text typed before a conversation is available stays unaddressed. Choose a conversation with an empty composer and press Ctrl+D to bring that draft into it. Review it before pressing Enter to send.
+
 ## Capabilities
 
 - **Post-quantum MLS (`0x0010`):** Direct Rust integration with `CatbirdMlsClient` (`catbird-mls`, OpenMLS `0.10.0-rc.1`), Welcome-only group admission, encrypted group invite links (`catmos convo create-invite` / `redeem-invite`), and SQLCipher-encrypted per-account storage.

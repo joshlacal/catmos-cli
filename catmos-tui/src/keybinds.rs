@@ -4,6 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Quit,
+    RestoreUnassignedDraft,
     ToggleSidebar,
     ToggleMembers,
     NewConvo,
@@ -63,6 +64,7 @@ pub fn map_key(key: KeyEvent) -> Action {
         // ── Ctrl combinations ───────────────────────────────────────
         KeyCode::Char('q') if ctrl => Action::Quit,
         KeyCode::Char('c') if ctrl => Action::Quit,
+        KeyCode::Char('d') if ctrl => Action::RestoreUnassignedDraft,
         KeyCode::Char('s') if ctrl => Action::ToggleSidebar,
         KeyCode::Char('m') if ctrl => Action::ToggleMembers,
         KeyCode::Char('n') if ctrl => Action::NewConvo,

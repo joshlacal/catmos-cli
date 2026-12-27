@@ -52,6 +52,10 @@ pub enum Screen {
     NewConvo,
 }
 
+// A group reset can keep the conversation ID while changing the group.
+// None represents text typed before any conversation was available.
+type DraftTarget = Option<(String, String)>;
+
 /// Central application state for the TUI.
 pub struct App {
     /// The chat service for XRPC calls, encryption, etc.
@@ -71,6 +75,9 @@ pub struct App {
 
     /// Current text in the input bar.
     pub input: String,
+
+    /// Unsent drafts remain in memory only, scoped to this service session.
+    drafts: HashMap<DraftTarget, (String, usize)>,
 
     /// Cursor position within `input` (byte offset).
     pub cursor_pos: usize,
@@ -134,6 +141,7 @@ impl App {
             active_convo: 0,
             messages: Vec::new(),
             input: String::new(),
+            drafts: HashMap::new(),
             cursor_pos: 0,
             sidebar_visible,
             member_panel_visible,
@@ -276,6 +284,10 @@ impl App {
     /// Compute the persistent, non-dismissible top-level security alert banner (`P0 S4`).
     /// Returns `None` only when local device is active and all sibling devices are recognized.
     pub fn security_banner(&self) -> Option<SecurityBannerSummary> {
+        self.security_banner_for_width(u16::MAX)
+    }
+
+    pub(crate) fn security_banner_for_width(&self, width: u16) -> Option<SecurityBannerSummary> {
         // 1. Unexpected own leaf merged into a group.
         if let Some((convo_id, dev_id)) = self.unexpected_own_leaves.first() {
             return Some(SecurityBannerSummary {
@@ -365,14 +377,25 @@ impl App {
                 .iter()
                 .any(|d| d.is_current_device && d.status == "pending_approval")
         {
-            let target = local_dev_id.unwrap_or("<device-id>");
+            // Never present a truncated device ID as an approval command.
+            let command = local_dev_id.map(|id| format!("catmos device approve {id}"));
+            let fits =
+                |value: &str| ratatui::text::Span::raw(value).width() + 3 <= usize::from(width);
+            let hint = match command {
+                Some(command) if fits(&command) => {
+                    let long = format!("{command} · Or pair via catmos partridge otc-start");
+                    if fits(&long) {
+                        long
+                    } else {
+                        command
+                    }
+                }
+                _ => "Run catmos device list on an active device".into(),
+            };
             return Some(SecurityBannerSummary {
                 severity: SecurityBannerSeverity::Critical,
-                headline: "SECURITY ALERT: This device is PENDING APPROVAL (limited chat access)"
-                    .to_string(),
-                action_hint: format!(
-                    "Approve from an active sibling (`catmos device approve {target}`) or pair via `catmos partridge otc-start`"
-                ),
+                headline: "PENDING APPROVAL · Use another active device".to_string(),
+                action_hint: hint,
                 first_approvable_device_id: None,
                 first_revocable_device_id: None,
             });
@@ -466,14 +489,59 @@ impl App {
         self.conversations.get(self.active_convo)
     }
 
-    /// Select a conversation by index and reset scroll/input state.
-    pub fn select_conversation(&mut self, index: usize) {
-        if index < self.conversations.len() {
-            self.active_convo = index;
+    fn draft_target(&self) -> DraftTarget {
+        self.active_conversation()
+            .map(|c| (c.conversation_id.clone(), c.group_id.clone()))
+    }
+
+    fn update_selection(&mut self, previous: DraftTarget) {
+        let current = self.draft_target();
+        if previous != current {
             self.scroll_offset = 0;
             self.messages.clear();
-            self.mentions.dismissed_trigger_start = None;
-            self.refresh_mentions();
+            self.mentions.reset();
+            if !self.input.is_empty() {
+                self.drafts
+                    .insert(previous, (std::mem::take(&mut self.input), self.cursor_pos));
+            }
+            (self.input, self.cursor_pos) = self.drafts.remove(&current).unwrap_or_default();
+        }
+        self.refresh_mentions();
+    }
+
+    /// Refreshes may reorder rooms, remove one, or replace its group generation.
+    pub(crate) fn replace_conversations(&mut self, conversations: Vec<Conversation>) {
+        let previous = self.draft_target();
+        self.active_convo = previous
+            .as_ref()
+            .and_then(|(id, _)| conversations.iter().position(|c| &c.conversation_id == id))
+            .unwrap_or_else(|| self.active_convo.min(conversations.len().saturating_sub(1)));
+        self.conversations = conversations;
+        self.update_selection(previous);
+    }
+
+    pub(crate) fn can_restore_unassigned(&self) -> bool {
+        self.active_conversation().is_some()
+            && self.input.is_empty()
+            && self.drafts.contains_key(&None)
+    }
+
+    /// Text composed before there was a chat needs an explicit recipient choice.
+    pub(crate) fn restore_unassigned(&mut self) {
+        if self.can_restore_unassigned() {
+            if let Some((text, cursor)) = self.drafts.remove(&None) {
+                self.input = text;
+                self.cursor_pos = cursor;
+                self.refresh_mentions();
+            }
+        }
+    }
+
+    pub fn select_conversation(&mut self, index: usize) {
+        if index < self.conversations.len() {
+            let previous = self.draft_target();
+            self.active_convo = index;
+            self.update_selection(previous);
         }
     }
 
@@ -644,6 +712,13 @@ impl App {
     }
 }
 
+pub fn short_prefix(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
 fn short_id(id: &str) -> &str {
-    &id[..12.min(id.len())]
+    short_prefix(id, 12)
 }
