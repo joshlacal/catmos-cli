@@ -298,18 +298,17 @@ dependencies = [
  "ciborium",
  "cid",
  "ed25519-dalek 2.2.0",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "http",
  "ipld-core",
- "k256 0.13.4",
+ "k256",
  "multibase",
  "multihash",
- "p256 0.13.2",
+ "p256 0.14.0",
  "petrel-api",
  "petrel-core",
- "rand 0.8.8",
  "serde",
  "serde_bytes",
  "serde_ipld_dagcbor 0.6.4",
@@ -704,6 +703,7 @@ dependencies = [
  "labyrinth",
  "labyrinth-protocol",
  "lazy_static",
+ "libc",
  "libcrux-ecdh",
  "libcrux-kem",
  "multibase",
@@ -716,6 +716,7 @@ dependencies = [
  "openmls_rust_crypto",
  "openmls_traits",
  "p256 0.13.2",
+ "p256 0.14.0",
  "petrel",
  "petrel-api",
  "petrel-catbird",
@@ -751,19 +752,27 @@ name = "catmos"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "catbird_mls",
  "catmos-core",
  "catmos-tui",
+ "chrono",
  "clap",
+ "dirs",
  "hex",
  "petrel-core",
  "rand 0.10.3",
  "rpassword",
+ "rusqlite",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "toml 0.9.12+spec-1.1.0",
  "tracing",
  "tracing-log",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -1752,7 +1761,6 @@ dependencies = [
  "ff 0.13.1",
  "generic-array",
  "group 0.13.0",
- "hkdf 0.12.4",
  "pem-rfc7468 0.7.0",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
@@ -2552,7 +2560,7 @@ dependencies = [
  "elliptic-curve 0.14.3",
  "hkdf 0.13.0",
  "hpke-rs-crypto",
- "k256 0.14.0",
+ "k256",
  "ml-kem",
  "p256 0.14.0",
  "p384",
@@ -3024,20 +3032,6 @@ dependencies = [
 
 [[package]]
 name = "k256"
-version = "0.13.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6e3919bbaa2945715f0bb6d3934a173d1e9a59ac23767fbaaef277265a7411b"
-dependencies = [
- "cfg-if",
- "ecdsa 0.16.9",
- "elliptic-curve 0.13.8",
- "once_cell",
- "sha2 0.10.9",
- "signature 2.2.0",
-]
-
-[[package]]
-name = "k256"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
@@ -3047,6 +3041,7 @@ dependencies = [
  "elliptic-curve 0.14.3",
  "primeorder 0.14.0",
  "sha2 0.11.1",
+ "signature 3.0.0",
  "wnaf",
 ]
 
@@ -3105,6 +3100,7 @@ dependencies = [
  "async-trait",
  "atproto-spaces",
  "base64 0.23.1",
+ "blake3",
  "chacha20 0.10.2",
  "cid",
  "curve25519-dalek 5.0.0",
@@ -3121,6 +3117,7 @@ dependencies = [
  "petrel-spaces",
  "rand_core 0.10.1",
  "serde",
+ "serde_bytes",
  "serde_ipld_dagcbor 0.6.4",
  "serde_json",
  "sha2 0.11.1",
@@ -4358,7 +4355,7 @@ dependencies = [
  "hickory-resolver",
  "http",
  "js-sys",
- "k256 0.14.0",
+ "k256",
  "p256 0.14.0",
  "petrel-api",
  "petrel-core",
@@ -4413,7 +4410,7 @@ dependencies = [
  "bs58",
  "getrandom 0.2.17",
  "hmac 0.12.1",
- "k256 0.14.0",
+ "k256",
  "p256 0.14.0",
  "petrel-core",
  "primeorder 0.14.0",
@@ -4509,7 +4506,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "getrandom 0.2.17",
- "k256 0.14.0",
+ "k256",
  "p256 0.14.0",
  "petrel-atproto",
  "petrel-core",
@@ -4535,7 +4532,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hmac 0.12.1",
  "http",
- "k256 0.14.0",
+ "k256",
  "p256 0.14.0",
  "petrel-atproto",
  "petrel-core",
