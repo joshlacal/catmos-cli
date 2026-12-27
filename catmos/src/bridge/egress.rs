@@ -149,11 +149,14 @@ impl EgressEngine {
             return Ok(());
         }
 
+        // Anti-echo suppression for ALL MLS-originated posts (both Josh's iPhone `human`
+        // messages and federated remote-peer `agent` messages like `owl.swan.place`).
+        if self.state.is_ctl_origin_iphone(msg.id)? {
+            return Ok(());
+        }
+
         // Mac / Web human parity without echoing iPhone-originated messages.
         if msg.sender_kind == "human" {
-            if self.state.is_ctl_origin_iphone(msg.id)? {
-                return Ok(());
-            }
             let topic = normalize_topic(&msg.topic);
             let lane = if topic == "questions" {
                 "questions"
@@ -437,6 +440,11 @@ impl EgressEngine {
         };
         let mut member_dids: Vec<String> = vec![self.config.owner_did.clone()];
         for did in self.port.all_persona_dids() {
+            if !member_dids.contains(&did) {
+                member_dids.push(did);
+            }
+        }
+        for did in self.config.remote_peer_dids() {
             if !member_dids.contains(&did) {
                 member_dids.push(did);
             }

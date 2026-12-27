@@ -32,9 +32,14 @@ pub enum IngressAction {
     IgnoredDedup,
     IgnoredEmpty,
     IgnoredUnknownRoom,
+    IgnoredRemotePeerQuestion,
     RejectedNonOwner,
     AnsweredQuestion(i64),
     AskedClarification,
+    PostedRemotePeerToCtl {
+        peer: String,
+        ctl_msg_id: i64,
+    },
     PostedToCtl {
         ctl_msg_id: i64,
         reply_to: Option<i64>,
@@ -80,7 +85,53 @@ impl IngressEngine {
             return Ok(IngressAction::IgnoredDedup);
         }
 
-        // 3. Strict cryptographic human auth: ONLY `config.owner_did` may act as human.
+        // 3. Trusted remote server-side peer agents (e.g. `owl.swan.place`):
+        //    strictly `sender_kind = "agent"`, NEVER `"human"` and NEVER answering `#questions`.
+        if let Some(peer) = ev
+            .sender_did
+            .as_deref()
+            .and_then(|did| self.config.remote_peer_by_did(did))
+        {
+            let trimmed = ev.plaintext.trim();
+            if trimmed.is_empty() {
+                return Ok(IngressAction::IgnoredEmpty);
+            }
+            let Some(room) = self.state.room_by_convo_id(&ev.convo_id)? else {
+                tracing::debug!(
+                    convo_id = %ev.convo_id,
+                    peer = %peer.name,
+                    "ignoring remote peer MLS message in unmapped convo"
+                );
+                return Ok(IngressAction::IgnoredUnknownRoom);
+            };
+            if room.topic == "questions" || room.lane == "questions" {
+                let _ = self.state.record_dedup(
+                    0,
+                    "remote_peer_q",
+                    &ev.convo_id,
+                    &ev.message_id,
+                    "mls_to_ctl",
+                );
+                return Ok(IngressAction::IgnoredRemotePeerQuestion);
+            }
+            let ctl_msg_id = self
+                .ctl
+                .post_agent(&peer.name, &room.topic, trimmed, None)
+                .await?;
+            self.state.record_dedup(
+                ctl_msg_id,
+                "remote_peer",
+                &ev.convo_id,
+                &ev.message_id,
+                "mls_to_ctl",
+            )?;
+            return Ok(IngressAction::PostedRemotePeerToCtl {
+                peer: peer.name.clone(),
+                ctl_msg_id,
+            });
+        }
+
+        // 4. Strict cryptographic human auth: ONLY `config.owner_did` may act as human.
         if ev.sender_did.as_deref() != Some(self.config.owner_did.as_str()) {
             tracing::warn!(
                 convo_id = %ev.convo_id,
@@ -821,5 +872,100 @@ mod tests {
             ctl_st.posts.lock().unwrap()[2]["body"],
             "@claude-ios-latest @claude-ios-older pause (via @wren-all)"
         );
+    }
+
+    #[tokio::test]
+    async fn remote_peer_owl_posts_as_agent_only_and_cannot_answer_questions() {
+        use crate::bridge::config::RemotePeerConfig;
+
+        let owl_did = "did:plc:5vtpgjdbz33ucgqoqmrlxsnf";
+        let ctl_st = MockCtlState::default();
+        *ctl_st.questions.lock().unwrap() = vec![json!({
+            "id": 9, "ts": 10, "agent": "corvid-a", "question": "deploy prod?",
+            "default": "wait", "context": null, "answer": null,
+            "answered_ts": null, "answered_by": null
+        })];
+        let (sock, _ctl_dir) = spawn_mock_ctl(ctl_st.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let cfg = BridgeConfig {
+            owner_did: OWNER_DID.to_string(),
+            ctl_socket: sock.clone(),
+            state_db: dir.path().join("bridge_state.db"),
+            remote_peers: vec![RemotePeerConfig {
+                name: "owl".into(),
+                handle: "owl.swan.place".into(),
+                did: owl_did.into(),
+            }],
+            ..Default::default()
+        };
+        let state = Arc::new(BridgeState::open(&cfg.state_db).unwrap());
+        state
+            .upsert_room("coord", "summary", "convo-coord", true)
+            .unwrap();
+        state
+            .upsert_room("questions", "questions", "convo-questions", true)
+            .unwrap();
+        let port = Arc::new(MockMlsBridgePort::new());
+        let engine = IngressEngine::new(
+            Arc::new(cfg),
+            state.clone(),
+            CtlBridgeClient::new(sock),
+            port,
+        );
+
+        // 1. `owl.swan.place` in `#coord` -> posts strictly as `agent = "owl"`, `sender_kind = "agent"` + records dedup!
+        let r1 = engine
+            .handle_mls_message(InboundMlsMessage {
+                convo_id: "convo-coord".into(),
+                message_id: "owl-msg-1".into(),
+                sender_did: Some(owl_did.into()),
+                plaintext: "nightly health scan clean".into(),
+                epoch: 2,
+                seq: 1,
+            })
+            .await
+            .unwrap();
+        let posted_id = match r1 {
+            IngressAction::PostedRemotePeerToCtl { peer, ctl_msg_id } => {
+                assert_eq!(peer, "owl");
+                ctl_msg_id
+            }
+            other => panic!("expected PostedRemotePeerToCtl, got {other:?}"),
+        };
+        assert_eq!(ctl_st.posts.lock().unwrap().len(), 1);
+        assert_eq!(ctl_st.posts.lock().unwrap()[0]["agent"], "owl");
+        assert_eq!(ctl_st.posts.lock().unwrap()[0]["sender_kind"], "agent");
+        assert!(state.is_mls_seen("owl-msg-1").unwrap());
+        assert!(state.is_ctl_origin_iphone(posted_id).unwrap());
+
+        // 2. `owl.swan.place` posting "approve" in `#questions` -> ignored (MUST NOT answer!).
+        let r2 = engine
+            .handle_mls_message(InboundMlsMessage {
+                convo_id: "convo-questions".into(),
+                message_id: "owl-q-1".into(),
+                sender_did: Some(owl_did.into()),
+                plaintext: "approve".into(),
+                epoch: 2,
+                seq: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r2, IngressAction::IgnoredRemotePeerQuestion);
+        assert!(ctl_st.answers.lock().unwrap().is_empty());
+
+        // 3. Unknown stranger DID STILL rejected.
+        let r3 = engine
+            .handle_mls_message(InboundMlsMessage {
+                convo_id: "convo-coord".into(),
+                message_id: "stranger-after-owl".into(),
+                sender_did: Some("did:plc:stranger000000000000000".into()),
+                plaintext: "spoof".into(),
+                epoch: 2,
+                seq: 3,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r3, IngressAction::RejectedNonOwner);
     }
 }

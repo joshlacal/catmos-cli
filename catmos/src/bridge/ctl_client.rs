@@ -445,6 +445,29 @@ impl CtlBridgeClient {
         .await
     }
 
+    /// Post a federated remote-peer agent message (`sender_kind = "agent"`, NEVER `"human"`).
+    pub async fn post_agent(
+        &self,
+        agent: &str,
+        topic: &str,
+        body: &str,
+        reply_to: Option<i64>,
+    ) -> Result<i64> {
+        let msg: CtlMessage = self
+            .call_op(
+                agent,
+                Some("mls-remote-peer"),
+                CtlOp::Post {
+                    topic: topic.to_string(),
+                    body: body.to_string(),
+                    reply_to,
+                    sender_kind: Some("agent".to_string()),
+                },
+            )
+            .await?;
+        Ok(msg.id)
+    }
+
     /// Answer an open `ctl` question as authenticated human (`agent = "josh"`, `sender_kind = "human"`).
     pub async fn answer_human(&self, id: i64, answer: &str) -> Result<Value> {
         self.call_op(

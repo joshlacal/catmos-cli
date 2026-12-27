@@ -5,7 +5,7 @@
 //! NEVER touches live `~/.ctl` — every test runs its own isolated `ctl daemon` inside a
 //! fresh `tempfile::tempdir()` (`CTL_HOME`).
 
-use catmos::bridge::config::{BridgeConfig, PersonaKind};
+use catmos::bridge::config::{BridgeConfig, PersonaKind, RemotePeerConfig};
 use catmos::bridge::ctl_client::{op_json, CtlBridgeClient};
 use catmos::bridge::diag::MlsFault;
 use catmos::bridge::mls_port::{
@@ -24,6 +24,7 @@ use tokio::sync::watch;
 
 const OWNER_DID: &str = "did:plc:joshunoe2e11111111111111";
 const STRANGER_DID: &str = "did:plc:strangere2e9999999999999";
+const OWL_DID: &str = "did:plc:5vtpgjdbz33ucgqoqmrlxsnf";
 
 fn find_ctl_bin() -> PathBuf {
     if let Ok(explicit) = std::env::var("CTL_BIN") {
@@ -114,6 +115,13 @@ struct RunningBridge {
 
 impl RunningBridge {
     async fn start(ctl_sock: PathBuf) -> Self {
+        Self::start_with_remote_peers(ctl_sock, Vec::new()).await
+    }
+
+    async fn start_with_remote_peers(
+        ctl_sock: PathBuf,
+        remote_peers: Vec<RemotePeerConfig>,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir for bridge");
         let state_db = dir.path().join("bridge_state.db");
         let ipc_sock = dir.path().join("bridge.sock");
@@ -125,6 +133,7 @@ impl RunningBridge {
             ipc_socket: ipc_sock.clone(),
             summary_wait_secs: 2,
             burst_limit_per_min: 6,
+            remote_peers,
             ..Default::default()
         };
 
@@ -1052,4 +1061,158 @@ async fn e2e_live_catmos_mcp_ipc_socket_permissions_and_offline_fallback() {
 
     drop(stdin);
     let _ = child.wait().await;
+}
+
+#[tokio::test]
+async fn e2e_remote_peer_owl_federation_zero_echo_no_questions_and_dynamic_invite() {
+    let ctl = IsolatedCtlDaemon::start().await;
+    let bridge = RunningBridge::start_with_remote_peers(
+        ctl.sock_path.clone(),
+        vec![RemotePeerConfig {
+            name: "owl".into(),
+            handle: "owl.swan.place".into(),
+            did: OWL_DID.into(),
+        }],
+    )
+    .await;
+    let cli = ctl.client();
+
+    // Seed an open question so we can prove owl CANNOT answer `#questions`.
+    let ask = cli
+        .call(
+            "corvid-mls",
+            op_json(
+                "ask",
+                json!({"question": "Cut production release?", "default": "hold"}),
+            ),
+        )
+        .await
+        .unwrap();
+    let q_id = ask["id"].as_i64().unwrap();
+    wait_until(Duration::from_secs(4), || {
+        bridge
+            .port
+            .sent_in_convo("convo-questions")
+            .iter()
+            .any(|m| m.text.contains(&format!("q#{q_id}")))
+    })
+    .await;
+
+    let coord_before = bridge.port.sent_in_convo("convo-coord").len();
+    let raw_before = bridge.port.sent_in_convo("convo-coord-raw").len();
+
+    // 1. `owl.swan.place` posts in `#coord` -> injected into isolated `ctl` as `agent="owl"`, `sender_kind="agent"`.
+    bridge
+        .port
+        .emit_inbound(InboundMlsEvent::Message(InboundMlsMessage {
+            convo_id: "convo-coord".into(),
+            message_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+            sender_did: Some(OWL_DID.into()),
+            plaintext: "swan-netcup canary passed".into(),
+            epoch: 2,
+            seq: 1,
+        }))
+        .await
+        .unwrap();
+
+    let mut found_owl = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        let msgs = cli
+            .board_view_topic(Some("coord"), &[], None, Some(20), false)
+            .await
+            .unwrap()
+            .messages;
+        if let Some(m) = msgs
+            .into_iter()
+            .find(|m| m.body == "swan-netcup canary passed")
+        {
+            found_owl = Some(m);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let owl_msg = found_owl.expect("owl post should arrive in isolated ctl");
+    assert_eq!(owl_msg.agent, "owl");
+    assert_eq!(owl_msg.sender_kind, "agent");
+
+    // Wait beyond summary_wait_secs (2s) to prove ZERO outbound MLS echo into `#coord` or `#coord-raw`!
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    assert_eq!(
+        bridge.port.sent_in_convo("convo-coord").len(),
+        coord_before,
+        "owl post must NEVER echo back into #coord"
+    );
+    assert_eq!(
+        bridge.port.sent_in_convo("convo-coord-raw").len(),
+        raw_before,
+        "owl post must NEVER echo back into #coord-raw"
+    );
+
+    // 2. `owl.swan.place` posting "approve" in `#questions` MUST NOT answer any question.
+    bridge
+        .port
+        .emit_inbound(InboundMlsEvent::Message(InboundMlsMessage {
+            convo_id: "convo-questions".into(),
+            message_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+            sender_did: Some(OWL_DID.into()),
+            plaintext: "approve".into(),
+            epoch: 2,
+            seq: 2,
+        }))
+        .await
+        .unwrap();
+
+    // 3. Unknown stranger DID in `#coord` is still rejected.
+    bridge
+        .port
+        .emit_inbound(InboundMlsEvent::Message(InboundMlsMessage {
+            convo_id: "convo-coord".into(),
+            message_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+            sender_did: Some(STRANGER_DID.into()),
+            plaintext: "unauthorized spoof".into(),
+            epoch: 2,
+            seq: 3,
+        }))
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        cli.list_open_questions().await.unwrap().len(),
+        1,
+        "owl must not answer open #questions"
+    );
+    let coord_msgs = cli
+        .board_view_topic(Some("coord"), &[], None, Some(20), false)
+        .await
+        .unwrap()
+        .messages;
+    assert!(coord_msgs
+        .iter()
+        .all(|m| !m.body.contains("unauthorized spoof")));
+
+    // 4. Dynamic `#<topic>` room creation automatically invites `owl`'s DID alongside owner & local personas.
+    cli.call(
+        "corvid-mls",
+        op_json(
+            "post",
+            json!({"topic": "netcup-ops", "body": "disk check ok"}),
+        ),
+    )
+    .await
+    .unwrap();
+    wait_until(Duration::from_secs(4), || {
+        bridge.port.created_groups().len() == 1
+    })
+    .await;
+    let group = &bridge.port.created_groups()[0];
+    assert_eq!(group.name, "#netcup-ops");
+    assert!(
+        group.member_dids.iter().any(|d| d == OWL_DID),
+        "dynamic #netcup-ops room must auto-invite owl.swan.place DID: {:?}",
+        group.member_dids
+    );
+
+    bridge.stop().await;
 }

@@ -374,6 +374,18 @@ pub fn default_routing_rules() -> Vec<RoutingRule> {
     ]
 }
 
+/// Configuration for a trusted remote server-side MLS peer agent (e.g. `owl.swan.place`).
+///
+/// Remote peers may post to local `ctl` board topics strictly as `sender_kind = "agent"`
+/// (NEVER `"human"` and NEVER answering `#questions`) and are auto-invited into dynamic
+/// `#<topic>` MLS groups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePeerConfig {
+    pub name: String,
+    pub handle: String,
+    pub did: String,
+}
+
 /// Top-level configuration loaded from `~/.config/catmos/bridge.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeConfig {
@@ -401,6 +413,9 @@ pub struct BridgeConfig {
     /// Ordered domain routing rules.
     #[serde(default = "default_routing_rules")]
     pub rules: Vec<RoutingRule>,
+    /// Optional server-side remote peer agents (e.g. `owl.swan.place`) bridged strictly as `sender_kind = "agent"`.
+    #[serde(default)]
+    pub remote_peers: Vec<RemotePeerConfig>,
 }
 
 impl Default for BridgeConfig {
@@ -414,6 +429,7 @@ impl Default for BridgeConfig {
             burst_limit_per_min: default_burst_limit_per_min(),
             personas: default_personas(),
             rules: default_routing_rules(),
+            remote_peers: Vec::new(),
         }
     }
 }
@@ -444,7 +460,32 @@ impl BridgeConfig {
         if cfg.rules.is_empty() {
             cfg.rules = default_routing_rules();
         }
+        for peer in &mut cfg.remote_peers {
+            peer.name = peer.name.trim().to_string();
+            peer.handle = peer.handle.trim().to_string();
+            peer.did = peer.did.trim().to_string();
+            if peer.name.is_empty() {
+                anyhow::bail!("bridge config `remote_peers[].name` must not be empty");
+            }
+            if peer.did.is_empty() || !peer.did.starts_with("did:") {
+                anyhow::bail!(
+                    "bridge config `remote_peers[].did` for `{}` must be a valid ATProto DID",
+                    peer.name
+                );
+            }
+        }
         Ok(cfg)
+    }
+
+    /// Look up a configured remote peer by exact ATProto DID.
+    pub fn remote_peer_by_did(&self, did: &str) -> Option<&RemotePeerConfig> {
+        let trimmed = did.trim();
+        self.remote_peers.iter().find(|p| p.did == trimmed)
+    }
+
+    /// Return all configured remote peer DIDs.
+    pub fn remote_peer_dids(&self) -> Vec<String> {
+        self.remote_peers.iter().map(|p| p.did.clone()).collect()
     }
 
     /// Look up the configuration entry for a specific [`PersonaKind`].
@@ -816,6 +857,29 @@ summary_wait_secs = 8
         assert_eq!(
             cfg.persona(PersonaKind::Ctl).unwrap().handle,
             "ctl.swan.place"
+        );
+        assert!(cfg.remote_peers.is_empty());
+
+        let with_owl = BridgeConfig::from_toml_str(
+            r#"
+owner_did = "did:plc:joshuno123456"
+
+[[remote_peers]]
+name = "owl"
+handle = "owl.swan.place"
+did = "did:plc:5vtpgjdbz33ucgqoqmrlxsnf"
+"#,
+        )
+        .unwrap();
+        assert_eq!(with_owl.remote_peers.len(), 1);
+        let owl = with_owl
+            .remote_peer_by_did("did:plc:5vtpgjdbz33ucgqoqmrlxsnf")
+            .unwrap();
+        assert_eq!(owl.name, "owl");
+        assert_eq!(owl.handle, "owl.swan.place");
+        assert_eq!(
+            with_owl.remote_peer_dids(),
+            vec!["did:plc:5vtpgjdbz33ucgqoqmrlxsnf".to_string()]
         );
 
         assert!(BridgeConfig::from_toml_str("owner_did = \"not-a-did\"").is_err());
