@@ -42,6 +42,37 @@ pub struct GroupRoomLink {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub linked_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_space_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_rkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_rkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_policy: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_status: Option<String>,
+}
+
+/// Offline cache entry written into `group_room_links` from authoritative
+/// `blue.catbird.chat.channel` Space records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceChannelCacheEntry {
+    pub group_did: String,
+    pub conversation_id: String,
+    pub host_url: Option<String>,
+    pub label: Option<String>,
+    pub channel_space_uri: Option<String>,
+    pub channel_rkey: Option<String>,
+    pub category_rkey: Option<String>,
+    pub category_name: Option<String>,
+    pub post_policy: Option<String>,
+    pub archived: bool,
+    pub binding_status: Option<String>,
 }
 
 /// SQLCipher-encrypted database for per-account storage.
@@ -318,6 +349,38 @@ impl Database {
                 })?;
         }
 
+        // ── Additive Space-backed offline cache columns on `group_room_links` ──
+        let group_link_columns: &[(&str, &str)] = &[
+            ("channel_space_uri", "TEXT NULL"),
+            ("channel_rkey", "TEXT NULL"),
+            ("category_rkey", "TEXT NULL"),
+            ("category_name", "TEXT NULL"),
+            ("post_policy", "TEXT NULL"),
+            ("archived", "INTEGER NOT NULL DEFAULT 0"),
+            ("binding_status", "TEXT NULL"),
+        ];
+        for (col, decl) in group_link_columns {
+            let existing: Option<(String,)> = sqlx::query_as(
+                "SELECT name FROM pragma_table_info('group_room_links') WHERE name = ?1",
+            )
+            .bind(col)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| {
+                CatmosError::Storage(format!("Probe group_room_links column '{col}' failed: {e}"))
+            })?;
+            if existing.is_some() {
+                continue;
+            }
+            let stmt = format!("ALTER TABLE group_room_links ADD COLUMN {col} {decl}");
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&self.pool)
+                .await
+                .map_err(|e| {
+                    CatmosError::Storage(format!("Add group_room_links column '{col}' failed: {e}"))
+                })?;
+        }
+
         // ── MLSMessageFieldMigrationV1: drop pre-cutover plaintext rows ──
         //
         // First-run drop of any pre-field-encryption message rows. Matches
@@ -473,10 +536,92 @@ impl Database {
         Ok(result.rows_affected() > 0)
     }
 
+    pub async fn cache_workspace_channel(&self, entry: &WorkspaceChannelCacheEntry) -> Result<()> {
+        let linked_at = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO group_room_links (
+                 group_did, conversation_id, host_url, label, linked_at,
+                 channel_space_uri, channel_rkey, category_rkey, category_name,
+                 post_policy, archived, binding_status
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(group_did, conversation_id) DO UPDATE SET
+               host_url = COALESCE(excluded.host_url, group_room_links.host_url),
+               label = COALESCE(excluded.label, group_room_links.label),
+               linked_at = excluded.linked_at,
+               channel_space_uri = COALESCE(excluded.channel_space_uri, group_room_links.channel_space_uri),
+               channel_rkey = COALESCE(excluded.channel_rkey, group_room_links.channel_rkey),
+               category_rkey = excluded.category_rkey,
+               category_name = excluded.category_name,
+               post_policy = COALESCE(excluded.post_policy, group_room_links.post_policy),
+               archived = excluded.archived,
+               binding_status = COALESCE(excluded.binding_status, group_room_links.binding_status)",
+        )
+        .bind(&entry.group_did)
+        .bind(&entry.conversation_id)
+        .bind(&entry.host_url)
+        .bind(&entry.label)
+        .bind(linked_at)
+        .bind(&entry.channel_space_uri)
+        .bind(&entry.channel_rkey)
+        .bind(&entry.category_rkey)
+        .bind(&entry.category_name)
+        .bind(&entry.post_policy)
+        .bind(i64::from(entry.archived))
+        .bind(&entry.binding_status)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn sync_workspace_channel_cache(
+        &self,
+        group_did: &str,
+        host_url: &str,
+        categories: &[catbird_mls::CategoryRecordDto],
+        channels: &[catbird_mls::ChannelRecordDto],
+    ) -> Result<()> {
+        let cat_names: std::collections::HashMap<&str, &str> = categories
+            .iter()
+            .map(|c| (c.rkey.as_str(), c.name.as_str()))
+            .collect();
+        for ch in channels {
+            let status_tag = match &ch.binding_status {
+                catbird_mls::WorkspaceBindingStatus::Verified => "verified",
+                catbird_mls::WorkspaceBindingStatus::HostUnreachable { .. } => "host_unreachable",
+                catbird_mls::WorkspaceBindingStatus::ChannelUnlinked => "channel_unlinked",
+                catbird_mls::WorkspaceBindingStatus::UnverifiedWorkspaceBinding { .. } => {
+                    "unverified"
+                }
+            };
+            let entry = WorkspaceChannelCacheEntry {
+                group_did: group_did.to_owned(),
+                conversation_id: ch.conversation_id.clone(),
+                host_url: Some(host_url.to_owned()),
+                label: Some(format!("#{}", ch.name.trim_start_matches('#'))),
+                channel_space_uri: Some(ch.space_uri.clone()),
+                channel_rkey: Some(ch.rkey.clone()),
+                category_rkey: ch.category_rkey.clone(),
+                category_name: ch
+                    .category_rkey
+                    .as_deref()
+                    .and_then(|rk| cat_names.get(rk).copied())
+                    .map(str::to_owned),
+                post_policy: Some(ch.post_policy.as_wire_str().to_owned()),
+                archived: ch.archived,
+                binding_status: Some(status_tag.to_owned()),
+            };
+            self.cache_workspace_channel(&entry).await?;
+        }
+        Ok(())
+    }
+
     pub async fn list_group_rooms(&self, group_did: Option<&str>) -> Result<Vec<GroupRoomLink>> {
         let rows = if let Some(did) = group_did {
             sqlx::query(
-                "SELECT group_did, conversation_id, host_url, label, linked_at
+                "SELECT group_did, conversation_id, host_url, label, linked_at,
+                        channel_space_uri, channel_rkey, category_rkey, category_name,
+                        post_policy, archived, binding_status
                  FROM group_room_links
                  WHERE group_did = ?1
                  ORDER BY linked_at DESC, conversation_id ASC",
@@ -486,7 +631,9 @@ impl Database {
             .await?
         } else {
             sqlx::query(
-                "SELECT group_did, conversation_id, host_url, label, linked_at
+                "SELECT group_did, conversation_id, host_url, label, linked_at,
+                        channel_space_uri, channel_rkey, category_rkey, category_name,
+                        post_policy, archived, binding_status
                  FROM group_room_links
                  ORDER BY group_did ASC, linked_at DESC, conversation_id ASC",
             )
@@ -502,6 +649,13 @@ impl Database {
                 host_url: r.get("host_url"),
                 label: r.get("label"),
                 linked_at: r.get("linked_at"),
+                channel_space_uri: r.get("channel_space_uri"),
+                channel_rkey: r.get("channel_rkey"),
+                category_rkey: r.get("category_rkey"),
+                category_name: r.get("category_name"),
+                post_policy: r.get("post_policy"),
+                archived: r.get::<i64, _>("archived") != 0,
+                binding_status: r.get("binding_status"),
             })
             .collect())
     }

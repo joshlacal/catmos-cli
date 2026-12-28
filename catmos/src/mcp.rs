@@ -459,7 +459,7 @@ fn readonly_tools_schema() -> Value {
         },
         {
             "name": "mls_inspect_convo",
-            "description": "Read-only MLS conversation inspection by channel name (#coord, #questions, #coord-raw, #<topic>) or raw convo_id: returns group_id, epoch, cipher_suite, member DIDs, owner_joined, last_seq, sync errors, and recent message metadata.",
+            "description": "Read-only MLS conversation inspection by channel name (#coord, #questions, #coord-raw, #<topic>) or raw convo_id: returns group_id, epoch, cipher_suite, member DIDs, owner_joined, last_seq, workspace_did, channel_space_uri, channel_rkey, binding_status, sync errors, and recent message metadata.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -687,7 +687,7 @@ fn read_offline_convo(state_db: &Path, query: &str, recent_limit: usize) -> Valu
                 obj.entry("found".to_string())
                     .or_insert_with(|| json!(true));
 
-                // Fill room tracking metadata if absent in the snapshot.
+                // Fill room tracking & Atmosphere Group workspace binding metadata if absent in the snapshot.
                 if let Some(cid) = obj
                     .get("convo_id")
                     .and_then(Value::as_str)
@@ -702,7 +702,30 @@ fn read_offline_convo(state_db: &Path, query: &str, recent_limit: usize) -> Valu
                             .or_insert_with(|| json!(room.last_bridged_ctl_msg_id));
                         obj.entry("last_bridged_persona".to_string())
                             .or_insert_with(|| json!(room.last_bridged_persona));
+                        obj.entry("conversation_kind".to_string())
+                            .or_insert_with(|| json!(room.conversation_kind));
+                        obj.entry("workspace_did".to_string())
+                            .or_insert_with(|| json!(room.workspace_did));
+                        obj.entry("channel_space_uri".to_string())
+                            .or_insert_with(|| json!(room.channel_space_uri));
+                        obj.entry("channel_rkey".to_string())
+                            .or_insert_with(|| json!(room.channel_rkey));
+                        obj.entry("binding_status".to_string())
+                            .or_insert_with(|| json!(room.binding_status));
+                        obj.entry("category_name".to_string())
+                            .or_insert_with(|| json!(room.category_name));
+                        obj.entry("muted".to_string())
+                            .or_insert_with(|| json!(room.muted));
                     }
+                }
+                // Always surface the four workspace binding fields (null in flat mode).
+                for key in [
+                    "workspace_did",
+                    "channel_space_uri",
+                    "channel_rkey",
+                    "binding_status",
+                ] {
+                    obj.entry(key.to_string()).or_insert(Value::Null);
                 }
             }
             truncate_recent_messages(&mut snap, recent_limit);

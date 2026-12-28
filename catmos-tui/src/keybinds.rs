@@ -14,6 +14,12 @@ pub enum Action {
     InspectPeerRepin,
     NextConvo,
     PrevConvo,
+    NextWorkspace,
+    PrevWorkspace,
+    SelectDmScope,
+    SelectWorkspaceIndex(usize),
+    NextChannel,
+    PrevChannel,
     SendMessage,
     ScrollUp,
     ScrollDown,
@@ -58,13 +64,25 @@ pub fn map_key_with_mentions(key: KeyEvent, mention_popup_open: bool) -> Action 
 pub fn map_key(key: KeyEvent) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
 
     match key.code {
+        // ── Alt workspace & channel navigation (`W1-8`, Spec §4.1) ──
+        KeyCode::Up if alt => Action::PrevChannel,
+        KeyCode::Down if alt => Action::NextChannel,
+        KeyCode::Left if alt => Action::PrevWorkspace,
+        KeyCode::Right if alt => Action::NextWorkspace,
+        KeyCode::Char('0') if alt => Action::SelectDmScope,
+        KeyCode::Char(d @ '1'..='9') if alt => {
+            Action::SelectWorkspaceIndex((d as u8 - b'1') as usize)
+        }
+
         // ── Ctrl combinations ───────────────────────────────────────
         KeyCode::Char('q') if ctrl => Action::Quit,
         KeyCode::Char('c') if ctrl => Action::Quit,
         KeyCode::Char('s') if ctrl => Action::ToggleSidebar,
         KeyCode::Char('m') if ctrl => Action::ToggleMembers,
+        KeyCode::Char('w') if ctrl => Action::NextWorkspace,
         KeyCode::Char('n') if ctrl => Action::NewConvo,
         KeyCode::Char('j') if ctrl => Action::JoinConvo,
         KeyCode::Char('k') if ctrl => Action::CommandPalette,
@@ -88,7 +106,7 @@ pub fn map_key(key: KeyEvent) -> Action {
         KeyCode::Esc => Action::Cancel,
 
         // ── Text editing ────────────────────────────────────────────
-        KeyCode::Char(c) if !ctrl => Action::TypeChar(c),
+        KeyCode::Char(c) if !ctrl && !alt => Action::TypeChar(c),
         KeyCode::Backspace => Action::Backspace,
         KeyCode::Delete => Action::Delete,
 
@@ -176,6 +194,42 @@ mod tests {
         assert_eq!(
             map_key_with_mentions(key(KeyCode::Esc, KeyModifiers::NONE), false),
             Action::Cancel
+        );
+    }
+
+    #[test]
+    fn workspace_and_channel_navigation_keybinds_work_without_breaking_typing() {
+        assert_eq!(
+            map_key(key(KeyCode::Down, KeyModifiers::ALT)),
+            Action::NextChannel
+        );
+        assert_eq!(
+            map_key(key(KeyCode::Up, KeyModifiers::ALT)),
+            Action::PrevChannel
+        );
+        assert_eq!(
+            map_key(key(KeyCode::Right, KeyModifiers::ALT)),
+            Action::NextWorkspace
+        );
+        assert_eq!(
+            map_key(key(KeyCode::Left, KeyModifiers::ALT)),
+            Action::PrevWorkspace
+        );
+        assert_eq!(
+            map_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            Action::NextWorkspace
+        );
+        assert_eq!(
+            map_key(key(KeyCode::Char('0'), KeyModifiers::ALT)),
+            Action::SelectDmScope
+        );
+        assert_eq!(
+            map_key(key(KeyCode::Char('2'), KeyModifiers::ALT)),
+            Action::SelectWorkspaceIndex(1)
+        );
+        assert_eq!(
+            map_key(key(KeyCode::Char('2'), KeyModifiers::NONE)),
+            Action::TypeChar('2')
         );
     }
 }

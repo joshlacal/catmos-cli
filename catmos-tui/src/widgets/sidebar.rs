@@ -1,25 +1,39 @@
+use std::collections::HashSet;
+
+use catbird_mls::metadata::ChannelPostPolicy;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem};
 use ratatui::Frame;
 
-use crate::app::App;
+use crate::app::{ActiveWorkspaceScope, App, WorkspaceChannelItem, WorkspacePaneState};
 
-/// Render the conversation sidebar.
+/// Render the conversation or Workspace Category/`#channel` sidebar (`W1-8`, Spec §4.1).
 ///
-/// Each list item is a two-line block: the first line is the
-/// active-marker plus the conversation title (alias > decrypted name >
-/// truncated group id); the second line is the decrypted description in
-/// dim grey, or a small placeholder line indicating the avatar
-/// availability when the description is empty (parity with iOS row UX).
-/// Both lines render only from locally-decrypted state — the server is
-/// cryptographically blind to titles after the metadata cutover.
+/// - In `DirectMessages` scope: renders DMs & private MLS groups (preserving 100% existing UX
+///   when zero workspaces exist).
+/// - In `Workspace(idx)` scope: renders workspace header, collapsible `blue.catbird.chat.category`
+///   sections, and `#channel` rows with `#` / lock (unlisted) / megaphone (`postPolicy != allMembers`)
+///   / archived / muted indicators.
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
-    let items: Vec<ListItem> = app
-        .conversations
-        .iter()
-        .enumerate()
+    match app.active_scope {
+        ActiveWorkspaceScope::DirectMessages => render_dm_sidebar(frame, app, area),
+        ActiveWorkspaceScope::Workspace(ws_idx) => {
+            if let Some(ws) = app.workspaces.get(ws_idx) {
+                render_workspace_sidebar(frame, app, ws, area);
+            } else {
+                render_dm_sidebar(frame, app, area);
+            }
+        }
+    }
+}
+
+fn render_dm_sidebar(frame: &mut Frame, app: &App, area: Rect) {
+    let indices = app.visible_dm_convo_indices();
+    let items: Vec<ListItem> = indices
+        .into_iter()
+        .filter_map(|i| app.conversations.get(i).map(|c| (i, c)))
         .map(|(i, convo)| {
             let is_active = i == app.active_convo;
             let has_unread = convo.unread_count > 0;
@@ -40,7 +54,6 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(Color::Gray)
             };
 
-            // Title line: marker + name.
             let mut title_spans = Vec::new();
             if is_active {
                 title_spans.push(Span::styled("\u{25b8} ", Style::default().fg(Color::Cyan)));
@@ -51,9 +64,6 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
             }
             title_spans.push(Span::styled(name.to_string(), style));
 
-            // Description / avatar hint line. Dim grey, indented under the
-            // marker. Skipped entirely when there's nothing to show so
-            // groups without metadata don't get a stray blank row.
             let mut lines = vec![Line::from(title_spans)];
             let dim = Style::default().fg(Color::DarkGray);
             let detail_text = match (convo.description.as_deref(), convo.avatar_bytes.is_some()) {
@@ -71,13 +81,166 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
+    let title = if app.workspaces.is_empty() {
+        " Conversations "
+    } else {
+        " DMs & Groups "
+    };
     let block = Block::default()
         .borders(Borders::RIGHT)
         .border_style(Style::default().fg(Color::DarkGray))
-        .title(" Conversations ");
+        .title(title);
 
     let list = List::new(items).block(block);
     frame.render_widget(list, area);
+}
+
+fn render_workspace_sidebar(frame: &mut Frame, app: &App, ws: &WorkspacePaneState, area: Rect) {
+    let active_convo_id = app
+        .active_conversation()
+        .map(|c| c.conversation_id.as_str());
+    let mut items: Vec<ListItem> = Vec::new();
+
+    // Workspace handle / offline subtitle.
+    let mut header_spans = vec![Span::styled(
+        truncate_for_sidebar(&format!("@{}", ws.handle), area.width as usize),
+        Style::default().fg(Color::DarkGray),
+    )];
+    if ws.host_unreachable {
+        header_spans.push(Span::styled(
+            " [offline]",
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    items.push(ListItem::new(Line::from(header_spans)));
+
+    let known_cats: HashSet<&str> = ws.categories.iter().map(|c| c.rkey.as_str()).collect();
+    for cat in &ws.categories {
+        let arrow = if cat.collapsed {
+            "\u{25b8}"
+        } else {
+            "\u{25be}"
+        };
+        items.push(ListItem::new(Line::from(vec![Span::styled(
+            format!("{arrow} {}", cat.name.to_uppercase()),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )])));
+        if cat.collapsed {
+            continue;
+        }
+        for ch in &ws.channels {
+            if ch.category_rkey.as_deref() == Some(cat.rkey.as_str()) {
+                items.push(render_channel_item(
+                    app,
+                    ch,
+                    active_convo_id,
+                    area.width as usize,
+                ));
+            }
+        }
+    }
+
+    // Uncategorized channels.
+    let uncategorized: Vec<&WorkspaceChannelItem> = ws
+        .channels
+        .iter()
+        .filter(|ch| {
+            ch.category_rkey
+                .as_deref()
+                .is_none_or(|rk| !known_cats.contains(rk))
+        })
+        .collect();
+    if !uncategorized.is_empty() {
+        if !ws.categories.is_empty() {
+            items.push(ListItem::new(Line::from(vec![Span::styled(
+                "\u{25be} CHANNELS",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )])));
+        }
+        for ch in uncategorized {
+            items.push(render_channel_item(
+                app,
+                ch,
+                active_convo_id,
+                area.width as usize,
+            ));
+        }
+    }
+
+    let title = format!(
+        " {} ",
+        truncate_for_sidebar(&ws.display_name, area.width as usize)
+    );
+    let block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(title);
+
+    let list = List::new(items).block(block);
+    frame.render_widget(list, area);
+}
+
+fn render_channel_item(
+    app: &App,
+    ch: &WorkspaceChannelItem,
+    active_convo_id: Option<&str>,
+    width: usize,
+) -> ListItem<'static> {
+    let is_active = active_convo_id == Some(ch.conversation_id.as_str());
+    let unread = app
+        .conversations
+        .iter()
+        .find(|c| c.conversation_id == ch.conversation_id)
+        .map(|c| c.unread_count)
+        .unwrap_or(0);
+
+    let icon = if ch.unlisted {
+        "\u{1f512}"
+    } else if ch.post_policy != ChannelPostPolicy::AllMembers {
+        "\u{1f4e3}"
+    } else {
+        "#"
+    };
+
+    let mut suffix = String::new();
+    if ch.archived {
+        suffix.push_str(" [arch]");
+    } else if ch.muted {
+        suffix.push_str(" [muted]");
+    }
+    if !ch.joined {
+        suffix.push_str(" [+]");
+    }
+
+    let style = if is_active {
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    } else if ch.archived || ch.muted {
+        Style::default().fg(Color::DarkGray)
+    } else if unread > 0 {
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+
+    let marker = if is_active {
+        Span::styled(" \u{25b8}", Style::default().fg(Color::Cyan))
+    } else if unread > 0 && !ch.muted {
+        Span::styled(" \u{25cf}", Style::default().fg(Color::Green))
+    } else {
+        Span::raw("  ")
+    };
+
+    let label = format!("{icon}{}{suffix}", ch.name.trim_start_matches('#'));
+    let clipped = truncate_for_sidebar(&label, width);
+    ListItem::new(Line::from(vec![marker, Span::styled(clipped, style)]))
 }
 
 #[cfg(test)]

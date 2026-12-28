@@ -19,7 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::watch;
 
-use crate::bridge::config::{default_config_path, BridgeConfig};
+use crate::bridge::config::{default_config_path, BridgeConfig, PersonaKind};
 use crate::bridge::ctl_client::CtlBridgeClient;
 use crate::bridge::diag::DiagEngine;
 use crate::bridge::egress::EgressEngine;
@@ -27,7 +27,7 @@ use crate::bridge::ingress::IngressEngine;
 use crate::bridge::mls_port::{
     ConvoInspectSnapshot, InboundMlsEvent, LiveMlsBridgePort, MlsBridgePort, PersonaHealthSnapshot,
 };
-use crate::bridge::state::BridgeState;
+use crate::bridge::state::{BridgeState, RoomWorkspaceBinding};
 use crate::mcp::{BridgeIpcRequest, BridgeIpcResponse};
 
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
@@ -120,6 +120,83 @@ impl BridgeRuntime {
             tracing::info!(ctl_cursor = head, "seeded initial ctl_cursor");
         }
 
+        // When `workspace_did` is configured, bootstrap/attach Atmosphere Group workspace
+        // Categories (`Core`, `Streams`, `Topics`), bind pre-existing channels, and (when
+        // `workspace_bootstrap == true`) create canonical `#coord`, `#questions`, `#coord-raw`
+        // Space-backed channels if absent. When `workspace_did` is None, preserve 100% flat mode.
+        if let Some(ws_did) = self.config.workspace_did.clone() {
+            let mut persona_dids = std::collections::HashMap::new();
+            for kind in PersonaKind::ALL {
+                let did = self.port.persona_did(kind);
+                if !did.is_empty() {
+                    persona_dids.insert(kind, did);
+                }
+            }
+            let desired_categories = BridgeConfig::default_workspace_categories();
+            let member_roles = self.config.workspace_member_specs(&persona_dids);
+            let ws_info = self
+                .port
+                .bootstrap_workspace(
+                    &ws_did,
+                    self.config.workspace_bootstrap,
+                    self.config.workspace_host.as_deref(),
+                    self.config.workspace_host_did.as_deref(),
+                    &desired_categories,
+                    &member_roles,
+                )
+                .await
+                .with_context(|| format!("bootstrap bridge workspace {ws_did}"))?;
+
+            for cat in &ws_info.categories {
+                self.state
+                    .upsert_workspace_category(&ws_did, &cat.name, &cat.rkey, cat.order)?;
+            }
+
+            for ch in &ws_info.existing_channels {
+                if let Some((topic, lane)) = map_display_topic_to_room(&ch.name) {
+                    if BridgeConfig::is_topic_excluded(&topic, "", "") {
+                        continue;
+                    }
+                    if self.state.room_by_convo_id(&ch.convo_id)?.is_some()
+                        || self.state.room_by_topic_lane(&topic, lane)?.is_some()
+                    {
+                        continue;
+                    }
+                    let owner_joined = ch.members.iter().any(|d| d == &self.config.owner_did);
+                    self.state
+                        .upsert_room(&topic, lane, &ch.convo_id, owner_joined)?;
+                    if owner_joined {
+                        let _ = self.state.mark_owner_recapped(&ch.convo_id);
+                    }
+                    self.state.set_room_workspace_binding(
+                        &ch.convo_id,
+                        &RoomWorkspaceBinding {
+                            workspace_did: ch.workspace_did.clone(),
+                            channel_space_uri: ch.channel_space_uri.clone(),
+                            channel_rkey: ch.channel_rkey.clone(),
+                            category_rkey: ch.category_rkey.clone(),
+                            category_name: ch.category_name.clone(),
+                            conversation_kind: ch.conversation_kind.clone(),
+                            binding_status: ch.binding_status.clone(),
+                            muted: ch.muted,
+                        },
+                    )?;
+                }
+            }
+
+            if self.config.workspace_bootstrap {
+                for spec in BridgeConfig::canonical_workspace_channels() {
+                    if self
+                        .state
+                        .room_by_topic_lane(spec.topic, spec.lane)?
+                        .is_none()
+                    {
+                        self.egress.ensure_room(spec.topic, spec.lane, None).await?;
+                    }
+                }
+            }
+        }
+
         // Register any existing conversations known to `ctl.swan.place` so rooms and
         // `owner_joined` state stay aligned across restarts without overwriting existing
         // `(topic, lane)` mappings or registering hard-excluded topics.
@@ -139,6 +216,33 @@ impl BridgeRuntime {
                     .upsert_room(&topic, lane, &snap.convo_id, owner_joined)?;
                 if owner_joined {
                     let _ = self.state.mark_owner_recapped(&snap.convo_id);
+                }
+                if let (Some(ws_did), Some(space_uri), Some(rkey)) = (
+                    snap.workspace_did.as_ref(),
+                    snap.channel_space_uri.as_ref(),
+                    snap.channel_rkey.as_ref(),
+                ) {
+                    let (cat_name, _, muted) = BridgeConfig::category_for_room(&topic, lane);
+                    let cat_rkey = self.state.workspace_category_rkey(ws_did, cat_name)?;
+                    let _ = self.state.set_room_workspace_binding(
+                        &snap.convo_id,
+                        &RoomWorkspaceBinding {
+                            workspace_did: ws_did.clone(),
+                            channel_space_uri: space_uri.clone(),
+                            channel_rkey: rkey.clone(),
+                            category_rkey: cat_rkey,
+                            category_name: Some(cat_name.to_string()),
+                            conversation_kind: snap
+                                .conversation_kind
+                                .clone()
+                                .unwrap_or_else(|| "channel".to_string()),
+                            binding_status: snap
+                                .binding_status
+                                .clone()
+                                .unwrap_or_else(|| "verified".to_string()),
+                            muted,
+                        },
+                    );
                 }
             }
         }
@@ -374,6 +478,8 @@ impl BridgeRuntime {
         json!({
             "bridge_status": status,
             "source": source,
+            "workspace_mode": self.config.is_workspace_mode(),
+            "workspace_did": self.config.workspace_did,
             "outbox_pending": outbox_pending,
             "personas": personas,
             "recent_errors": recent_errors,
@@ -506,10 +612,47 @@ impl BridgeRuntime {
             .cloned()
             .collect();
 
+        let workspace_did = snap
+            .workspace_did
+            .clone()
+            .or_else(|| room.as_ref().and_then(|r| r.workspace_did.clone()));
+        let channel_space_uri = snap
+            .channel_space_uri
+            .clone()
+            .or_else(|| room.as_ref().and_then(|r| r.channel_space_uri.clone()));
+        let channel_rkey = snap
+            .channel_rkey
+            .clone()
+            .or_else(|| room.as_ref().and_then(|r| r.channel_rkey.clone()));
+        let binding_status = snap
+            .binding_status
+            .clone()
+            .or_else(|| room.as_ref().and_then(|r| r.binding_status.clone()));
+        let conversation_kind = snap
+            .conversation_kind
+            .clone()
+            .or_else(|| room.as_ref().map(|r| r.conversation_kind.clone()))
+            .unwrap_or_else(|| {
+                if workspace_did.is_some() {
+                    "channel".to_string()
+                } else {
+                    "group".to_string()
+                }
+            });
+        let category_name = room.as_ref().and_then(|r| r.category_name.clone());
+        let muted = room.as_ref().map(|r| r.muted).unwrap_or(false);
+
         json!({
             "convo_id": snap.convo_id,
             "group_id": snap.group_id,
             "topic": snap.topic,
+            "conversation_kind": conversation_kind,
+            "workspace_did": workspace_did,
+            "channel_space_uri": channel_space_uri,
+            "channel_rkey": channel_rkey,
+            "binding_status": binding_status,
+            "category_name": category_name,
+            "muted": muted,
             "epoch": snap.epoch,
             "cipher_suite": snap.cipher_suite,
             "members": snap.members,

@@ -8,6 +8,13 @@
 //! reference in local metadata (`group_room_links`); it **never** imports plaintext
 //! `org.atgrp.members` into MLS membership or mutates MLS epochs.
 
+pub mod workspaces;
+
+pub use workspaces::{
+    parse_history_policy, parse_post_policy, resolve_workspace_handle, JoinedWorkspaceChannel,
+    ListedWorkspaceChannels, WorkspaceChannelService, DEFAULT_WORKSPACE_HOST_URL,
+};
+
 use std::sync::Arc;
 
 use petrel::oauth::{OAuthClient, OAuthIdentityResolver};

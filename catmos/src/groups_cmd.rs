@@ -1,18 +1,26 @@
-//! Additive `catmos group` CLI subcommands for Atmosphere Groups (`org.atgrp.*`).
+//! Additive `catmos group` CLI subcommands for Atmosphere Groups (`org.atgrp.*`)
+//! and Space-backed Workspaces & MLS `#channels` (`blue.catbird.chat.{workspace,channels,channel}`).
 //!
-//! Strict E2EE boundary: Atmosphere Groups are plaintext/role-governed community front-doors.
-//! `link-room` / `unlink-room` / `rooms` manage local metadata pointers only and NEVER
-//! synchronize plaintext `org.atgrp.members` into server-blind Catmos MLS rooms.
+//! - `workspace {list,init,enable-channels,categories}` and `channel {list,create,join,archive,reconcile}`
+//!   operate on real ATProto Space records via `catbird_mls::WorkspaceClient` (`createGroup` + `getGroupAuth`),
+//!   keeping local SQLite `group_room_links` strictly as an offline cache.
+//! - Legacy `link-room` / `unlink-room` / `rooms` commands continue managing local pointers only.
 
+use std::sync::Arc;
+
+use catbird_mls::metadata::ChannelHistoryPolicy;
+use catbird_mls::workspaces::{CreateChannelInput, CreateWorkspaceInput, EnableChannelsInput};
 use clap::Subcommand;
 use petrel_core::Did;
 
 use catmos_core::auth::{restore_saved_auth, AuthMethod};
 use catmos_core::groups::{
-    CatmosGroupService, GroupHostConfig, GroupJoinPolicy, GroupRoomDirectory,
+    parse_history_policy, parse_post_policy, CatmosGroupService, GroupHostConfig, GroupJoinPolicy,
+    GroupRoomDirectory, WorkspaceChannelService, DEFAULT_WORKSPACE_HOST_URL,
 };
 use catmos_core::storage::config::Config;
 use catmos_core::storage::db::Database;
+use catmos_core::CliUnifiedMlsClient;
 
 #[derive(Subcommand, Debug)]
 pub enum GroupCommands {
@@ -98,6 +106,12 @@ pub enum GroupCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage Space-backed Atmosphere Group Workspaces (`blue.catbird.chat.workspace`)
+    #[command(subcommand)]
+    Workspace(WorkspaceCommands),
+    /// Manage Space-backed encrypted MLS `#channels` (`blue.catbird.chat.channel`)
+    #[command(subcommand)]
+    Channel(ChannelCommands),
     /// Link a local front-door pointer from an Atmosphere Group DID to an encrypted MLS room.
     /// Does NOT synchronize plaintext org.atgrp.members into MLS membership.
     LinkRoom {
@@ -125,7 +139,7 @@ pub enum GroupCommands {
         #[arg(long)]
         json: bool,
     },
-    /// List linked MLS rooms for an Atmosphere Group (or all groups)
+    /// List linked MLS rooms (local SQLite offline cache / pointers) for an Atmosphere Group
     Rooms {
         /// Optional Atmosphere Group DID filter
         group_did: Option<String>,
@@ -135,8 +149,279 @@ pub enum GroupCommands {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub enum WorkspaceCommands {
+    /// Discover chat-enabled Atmosphere Group Workspaces for the active account
+    List {
+        /// Also include joined Atmosphere Groups that do not yet have channels enabled
+        #[arg(long)]
+        include_uninitialized: bool,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new Atmosphere Group Workspace (`createGroup` + `getGroupAuth` + `#general` channel)
+    Init {
+        /// Full group handle (e.g. `agents.groups.catbird.blue`) or label under the host domain
+        #[arg(long)]
+        handle: String,
+        /// Workspace display name
+        #[arg(long)]
+        name: String,
+        /// Optional description
+        #[arg(long)]
+        description: Option<String>,
+        /// Join policy (`open`, `approval`, or `invite`)
+        #[arg(long, default_value = "approval")]
+        join_policy: String,
+        /// Keep group metadata private (`metaPublicRead = false`)
+        #[arg(long)]
+        private: bool,
+        /// Additional steward DID(s) granted `admin` role at group creation
+        #[arg(long = "steward")]
+        stewards: Vec<String>,
+        /// Optional Option 5A founder admission JWT (from `blue.catbird.chat.requestWorkspaceAdmission`)
+        #[arg(long)]
+        admission_token: Option<String>,
+        /// Default MLS delivery sequencer DID (defaults to CATMOS_MLS_DS_DID or did:web:chat.catbird.blue)
+        #[arg(long)]
+        sequencer: Option<String>,
+        /// Optional Partridge v2 Archive Indexer DID
+        #[arg(long)]
+        archive_indexer: Option<String>,
+        /// Default channel history visibility (`shared` or `from-join`)
+        #[arg(long, default_value = "shared")]
+        history: String,
+        /// Group host URL (defaults to CATMOS_GROUP_HOST_URL or https://groups.catbird.blue)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable Catbird MLS Channels (`workspace/self` + `channels/default` + `#general`) on an existing joined group
+    EnableChannels {
+        /// Atmosphere Group DID (`did:plc:...` or `did:web:...`) or handle
+        group: String,
+        /// Default MLS delivery sequencer DID (defaults to CATMOS_MLS_DS_DID or did:web:chat.catbird.blue)
+        #[arg(long)]
+        sequencer: Option<String>,
+        /// Optional Partridge v2 Archive Indexer DID
+        #[arg(long)]
+        archive_indexer: Option<String>,
+        /// Default channel history visibility (`shared` or `from-join`)
+        #[arg(long, default_value = "shared")]
+        history: String,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// List or create `blue.catbird.chat.category` sidebar categories in `workspace/self`
+    #[command(subcommand)]
+    Categories(CategoryCommands),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CategoryCommands {
+    /// List categories in `blue.catbird.chat.workspace/self`
+    List {
+        /// Atmosphere Group DID (`did:plc:...` or `did:web:...`) or handle
+        group: String,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new `blue.catbird.chat.category` record in `blue.catbird.chat.workspace/self`
+    Create {
+        /// Atmosphere Group DID (`did:plc:...` or `did:web:...`) or handle
+        group: String,
+        /// Category display name (e.g. `Core`, `Streams`, `Topics`)
+        #[arg(long)]
+        name: String,
+        /// Sort order integer (e.g. 100, 200, 300)
+        #[arg(long, default_value_t = 100)]
+        order: i64,
+        /// Collapse category by default in clients
+        #[arg(long)]
+        collapsed: bool,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ChannelCommands {
+    /// List Space-backed `#channels` for a workspace (falling back to local SQLite cache if offline)
+    List {
+        /// Atmosphere Group DID (`did:plc:...` or `did:web:...`) or handle
+        group: String,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Read strictly from local SQLite `group_room_links` offline cache without network calls
+        #[arg(long)]
+        offline: bool,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new Space-backed encrypted `#channel` (`conversationKind = "channel"` + `blue.catbird.chat.channel`)
+    Create {
+        /// Atmosphere Group DID (`did:plc:...` or `did:web:...`) or handle
+        group: String,
+        /// Channel name (e.g. `engineering` or `#engineering`)
+        #[arg(long)]
+        name: String,
+        /// Optional channel topic / description
+        #[arg(long)]
+        topic: Option<String>,
+        /// Optional `blue.catbird.chat.category` record key (`rkey`)
+        #[arg(long)]
+        category: Option<String>,
+        /// Channel sort order within its category
+        #[arg(long, default_value_t = 100)]
+        order: i64,
+        /// History visibility (`shared` or `from-join`)
+        #[arg(long, default_value = "shared")]
+        history: String,
+        /// Optional rolling days window for `shared` history
+        #[arg(long)]
+        rolling_days: Option<u32>,
+        /// Post policy (`all-members`, `moderators-and-admins`, or `admins-only`)
+        #[arg(long, default_value = "all-members")]
+        post_policy: String,
+        /// Place channel in a fresh unlisted role-gated `channels/<tid>` Space
+        #[arg(long)]
+        unlisted: bool,
+        /// Role(s) allowed to read an unlisted/role-gated channel Space (e.g. `moderator`)
+        #[arg(long = "allowed-role")]
+        allowed_roles: Vec<String>,
+        /// Override invite link admission mode (`true` = approvalRequired, `false` = open)
+        #[arg(long)]
+        approval_required: Option<bool>,
+        /// Explicit channel Space URI override (`at:space/<groupDid>/blue.catbird.chat.channels/<skey>`)
+        #[arg(long)]
+        space: Option<String>,
+        /// MLS delivery sequencer DID (defaults to CATMOS_MLS_DS_DID or did:web:chat.catbird.blue)
+        #[arg(long)]
+        sequencer: Option<String>,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Join a Space-backed `#channel` via its `blue.catbird.chat.channel` Space record (verifying two-way binding)
+    Join {
+        /// Atmosphere Group DID (`did:plc:...` or `did:web:...`) or handle
+        group: String,
+        /// Channel `#name`, record key (`rkey`), or MLS `conversation_id`
+        channel: String,
+        /// Optional explicit channel Space URI
+        #[arg(long)]
+        space: Option<String>,
+        /// Optional explicit channel record key
+        #[arg(long)]
+        rkey: Option<String>,
+        /// Optional explicit MLS conversation ID
+        #[arg(long)]
+        convo_id: Option<String>,
+        /// Optional explicit MLS sequencer DID
+        #[arg(long)]
+        sequencer: Option<String>,
+        /// Optional explicit invite link ID override
+        #[arg(long)]
+        invite_link_id: Option<String>,
+        /// Optional explicit base64 invite secret override
+        #[arg(long)]
+        invite_secret: Option<String>,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Archive (or `--unarchive`) a `#channel` in its `blue.catbird.chat.channel` Space record via `getGroupAuth`
+    Archive {
+        /// Atmosphere Group DID (`did:plc:...` or `did:web:...`) or handle
+        group: String,
+        /// Channel `#name`, record key (`rkey`), or MLS `conversation_id`
+        channel: String,
+        /// Optional explicit channel Space URI
+        #[arg(long)]
+        space: Option<String>,
+        /// Restore an archived channel (`archived = false`)
+        #[arg(long)]
+        unarchive: bool,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reconcile workspace MLS channel membership & rotate invite links against `org.atgrp.members` (§5.5)
+    Reconcile {
+        /// Atmosphere Group DID (`did:plc:...` or `did:web:...`) or handle
+        group: String,
+        /// Optional single channel `#name`, `rkey`, or `conversation_id` (defaults to all channels)
+        #[arg(long)]
+        channel: Option<String>,
+        /// Optional ejected member DID for cross-channel §5.5 Check (b) removal + link rotation
+        #[arg(long)]
+        ejected_did: Option<String>,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 pub async fn handle_group_command(cmd: GroupCommands) -> anyhow::Result<()> {
     match cmd {
+        GroupCommands::Workspace(ws_cmd) => handle_workspace_command(ws_cmd).await,
+        GroupCommands::Channel(ch_cmd) => handle_channel_command(ch_cmd).await,
         GroupCommands::LinkRoom {
             group_did,
             convo,
@@ -153,7 +438,7 @@ pub async fn handle_group_command(cmd: GroupCommands) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&link)?);
             } else {
                 println!(
-                    "Linked Atmosphere Group {} -> MLS room {} (metadata pointer only; MLS membership remains server-blind and invite-verified)",
+                    "Linked Atmosphere Group {} -> MLS room {} (local offline cache/pointer)",
                     link.group_did, link.conversation_id
                 );
             }
@@ -203,8 +488,9 @@ pub async fn handle_group_command(cmd: GroupCommands) -> anyhow::Result<()> {
                         .as_deref()
                         .map(|h| format!(" ({h})"))
                         .unwrap_or_default();
+                    let archived = if link.archived { " [archived]" } else { "" };
                     println!(
-                        "  {} -> {}{label}{host}",
+                        "  {} -> {}{label}{host}{archived}",
                         link.group_did, link.conversation_id
                     );
                 }
@@ -275,7 +561,7 @@ pub async fn handle_group_command(cmd: GroupCommands) -> anyhow::Result<()> {
                 println!("Roles:       {}", info.roles.len());
                 println!("Members:     {}", info.members.len());
                 if !info.linked_mls_rooms.is_empty() {
-                    println!("Linked MLS rooms (local metadata pointers only):");
+                    println!("Cached/linked MLS channels:");
                     for link in &info.linked_mls_rooms {
                         let label = link
                             .label
@@ -347,6 +633,526 @@ pub async fn handle_group_command(cmd: GroupCommands) -> anyhow::Result<()> {
     }
 }
 
+async fn handle_workspace_command(cmd: WorkspaceCommands) -> anyhow::Result<()> {
+    match cmd {
+        WorkspaceCommands::List {
+            include_uninitialized,
+            json,
+        } => {
+            let (db, _unified, ws_svc) = open_workspace_service().await?;
+            let workspaces = ws_svc.list_workspaces(Some(&db)).await?;
+            let uninitialized = if include_uninitialized {
+                ws_svc.list_joined_groups_without_channels()?
+            } else {
+                Vec::new()
+            };
+            if json {
+                if include_uninitialized {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "workspaces": workspaces,
+                            "groupsWithoutChannels": uninitialized,
+                        }))?
+                    );
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&workspaces)?);
+                }
+            } else if workspaces.is_empty() && uninitialized.is_empty() {
+                println!("No chat-enabled Atmosphere Group Workspaces found.");
+            } else {
+                for ws in &workspaces {
+                    println!(
+                        "  {} (@{}, did={}, channels={}, categories={}, host={})",
+                        ws.display_name,
+                        ws.handle,
+                        ws.group_did,
+                        ws.channels.len(),
+                        ws.categories.len(),
+                        ws.host_origin
+                    );
+                }
+                if !uninitialized.is_empty() {
+                    println!("Joined Atmosphere Groups without channels:");
+                    for g in &uninitialized {
+                        let action = if g.viewer_is_admin {
+                            "run `catmos group workspace enable-channels`"
+                        } else {
+                            "ask an admin to enable channels"
+                        };
+                        println!(
+                            "  {} (@{}, did={}) — {action}",
+                            g.display_name, g.handle, g.group_did
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        WorkspaceCommands::Init {
+            handle,
+            name,
+            description,
+            join_policy,
+            private,
+            stewards,
+            admission_token,
+            sequencer,
+            archive_indexer,
+            history,
+            host,
+            host_did,
+            json,
+        } => {
+            let policy = GroupJoinPolicy::parse(&join_policy)?;
+            let history_policy = parse_history_policy(&history)?;
+            let (host_origin, host_did) =
+                WorkspaceChannelService::resolve_init_host(host.as_deref(), host_did.as_deref())?;
+            let resolved_handle =
+                catmos_core::groups::resolve_workspace_handle(&handle, &host_origin)?;
+            let (db, unified, ws_svc) = open_workspace_service().await?;
+            let default_sequencer_did = sequencer.unwrap_or_else(|| unified.home_ds_did());
+
+            let summary = ws_svc
+                .init_workspace(
+                    CreateWorkspaceInput {
+                        host_origin,
+                        host_did,
+                        handle: resolved_handle,
+                        display_name: name,
+                        description,
+                        join_policy: Some(policy.as_wire_str().to_owned()),
+                        meta_public_read: Some(!private),
+                        stewards,
+                        admission_token,
+                        default_sequencer_did,
+                        archive_indexer_did: archive_indexer,
+                        default_history_visibility: Some(history_policy),
+                    },
+                    Some(&db),
+                )
+                .await?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "Initialized Atmosphere Group Workspace {} (@{}, {})",
+                    summary.display_name, summary.handle, summary.group_did
+                );
+                println!("  Host:            {}", summary.host_origin);
+                println!(
+                    "  Default Space:   {}",
+                    summary.config.default_channel_space
+                );
+                if let Some(ch) = summary.channels.first() {
+                    println!(
+                        "  Default Channel: #{} (convo={}, rkey={})",
+                        ch.name, ch.conversation_id, ch.rkey
+                    );
+                }
+            }
+            Ok(())
+        }
+        WorkspaceCommands::EnableChannels {
+            group,
+            sequencer,
+            archive_indexer,
+            history,
+            host,
+            host_did,
+            json,
+        } => {
+            let history_policy: ChannelHistoryPolicy = parse_history_policy(&history)?;
+            let (db, unified, ws_svc) = open_workspace_service().await?;
+            let group_did =
+                resolve_group_did_arg(&group, host.as_deref(), host_did.as_deref()).await?;
+            let (host_origin, host_did) =
+                ws_svc.resolve_group_host(&group_did, host.as_deref(), host_did.as_deref())?;
+            let default_sequencer_did = sequencer.unwrap_or_else(|| unified.home_ds_did());
+
+            let summary = ws_svc
+                .enable_channels(
+                    EnableChannelsInput {
+                        group_did,
+                        host_origin,
+                        host_did,
+                        default_sequencer_did,
+                        archive_indexer_did: archive_indexer,
+                        default_history_visibility: Some(history_policy),
+                    },
+                    Some(&db),
+                )
+                .await?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "Enabled Catbird MLS Channels on @{} ({})",
+                    summary.handle, summary.group_did
+                );
+                println!(
+                    "  Default Space:   {}",
+                    summary.config.default_channel_space
+                );
+                if let Some(ch) = summary.channels.first() {
+                    println!(
+                        "  Default Channel: #{} (convo={}, rkey={})",
+                        ch.name, ch.conversation_id, ch.rkey
+                    );
+                }
+            }
+            Ok(())
+        }
+        WorkspaceCommands::Categories(cat_cmd) => match cat_cmd {
+            CategoryCommands::List {
+                group,
+                host,
+                host_did,
+                json,
+            } => {
+                let (_db, _unified, ws_svc) = open_workspace_service().await?;
+                let group_did =
+                    resolve_group_did_arg(&group, host.as_deref(), host_did.as_deref()).await?;
+                let (host_origin, host_did) =
+                    ws_svc.resolve_group_host(&group_did, host.as_deref(), host_did.as_deref())?;
+                let cats = ws_svc.list_categories(&group_did, &host_origin, &host_did)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&cats)?);
+                } else if cats.is_empty() {
+                    println!("No categories found in workspace {group_did}.");
+                } else {
+                    for c in cats {
+                        let collapsed = if c.collapsed_by_default {
+                            " [collapsed]"
+                        } else {
+                            ""
+                        };
+                        println!("  [{}] {} (rkey={}){collapsed}", c.order, c.name, c.rkey);
+                    }
+                }
+                Ok(())
+            }
+            CategoryCommands::Create {
+                group,
+                name,
+                order,
+                collapsed,
+                host,
+                host_did,
+                json,
+            } => {
+                let (_db, _unified, ws_svc) = open_workspace_service().await?;
+                let group_did =
+                    resolve_group_did_arg(&group, host.as_deref(), host_did.as_deref()).await?;
+                let (host_origin, host_did) =
+                    ws_svc.resolve_group_host(&group_did, host.as_deref(), host_did.as_deref())?;
+                let created = ws_svc.create_category(
+                    &group_did,
+                    &host_origin,
+                    &host_did,
+                    name,
+                    order,
+                    collapsed,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&created)?);
+                } else {
+                    println!(
+                        "Created category '{}' (order={}, rkey={}) in {}",
+                        created.name, created.order, created.rkey, group_did
+                    );
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+async fn handle_channel_command(cmd: ChannelCommands) -> anyhow::Result<()> {
+    match cmd {
+        ChannelCommands::List {
+            group,
+            host,
+            host_did,
+            offline,
+            json,
+        } => {
+            if offline {
+                let (_did, db) = open_active_account_db().await?;
+                let group_did = group.trim().to_owned();
+                let links = GroupRoomDirectory::new(&db)
+                    .list_rooms(Some(&group_did))
+                    .await?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "groupDid": group_did,
+                            "source": "offline_cache",
+                            "channels": links,
+                        }))?
+                    );
+                } else if links.is_empty() {
+                    println!("No offline cached channels for {group_did}.");
+                } else {
+                    println!("Cached workspace channels for {group_did} (offline cache):");
+                    for l in links {
+                        let name = l.label.as_deref().unwrap_or(&l.conversation_id);
+                        let arch = if l.archived { " [archived]" } else { "" };
+                        println!("  {name} (convo={}){arch}", l.conversation_id);
+                    }
+                }
+                return Ok(());
+            }
+
+            let (db, _unified, ws_svc) = open_workspace_service().await?;
+            let group_did =
+                resolve_group_did_arg(&group, host.as_deref(), host_did.as_deref()).await?;
+            let (host_origin, host_did) =
+                ws_svc.resolve_group_host(&group_did, host.as_deref(), host_did.as_deref())?;
+            let listed = ws_svc
+                .list_channels(&group_did, &host_origin, &host_did, Some(&db), false)
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&listed)?);
+            } else if listed.channels.is_empty() {
+                println!("No channels found for workspace {group_did}.");
+            } else {
+                if listed.source == "offline_cache" {
+                    println!(
+                        "Workspace {group_did} channels (offline cache — host unreachable: {}):",
+                        listed
+                            .host_unreachable_reason
+                            .as_deref()
+                            .unwrap_or("unknown")
+                    );
+                }
+                for ch in &listed.channels {
+                    let arch = if ch.archived { " [archived]" } else { "" };
+                    let policy = format!(" [{}]", ch.post_policy.as_wire_str());
+                    println!(
+                        "  #{} (convo={}, rkey={}, space={}){policy}{arch}",
+                        ch.name, ch.conversation_id, ch.rkey, ch.space_uri
+                    );
+                }
+            }
+            Ok(())
+        }
+        ChannelCommands::Create {
+            group,
+            name,
+            topic,
+            category,
+            order,
+            history,
+            rolling_days,
+            post_policy,
+            unlisted,
+            allowed_roles,
+            approval_required,
+            space,
+            sequencer,
+            host,
+            host_did,
+            json,
+        } => {
+            let history_policy = parse_history_policy(&history)?;
+            let post_policy = parse_post_policy(&post_policy)?;
+            let (db, unified, ws_svc) = open_workspace_service().await?;
+            let group_did =
+                resolve_group_did_arg(&group, host.as_deref(), host_did.as_deref()).await?;
+            let (host_origin, host_did) =
+                ws_svc.resolve_group_host(&group_did, host.as_deref(), host_did.as_deref())?;
+            let sequencer_did = sequencer.unwrap_or_else(|| unified.home_ds_did());
+            let clean_name = name.trim().trim_start_matches('#').to_owned();
+
+            let created = ws_svc
+                .create_channel(
+                    CreateChannelInput {
+                        group_did,
+                        host_origin,
+                        host_did,
+                        channel_space_uri: space,
+                        category_rkey: category,
+                        name: clean_name,
+                        topic,
+                        order,
+                        history_policy,
+                        rolling_days,
+                        post_policy,
+                        unlisted,
+                        allowed_roles,
+                        approval_required,
+                        sequencer_did,
+                    },
+                    Some(&db),
+                )
+                .await?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&created)?);
+            } else {
+                println!(
+                    "Created channel #{} (convo={}, rkey={}, space={})",
+                    created.name, created.conversation_id, created.rkey, created.space_uri
+                );
+            }
+            Ok(())
+        }
+        ChannelCommands::Join {
+            group,
+            channel,
+            space,
+            rkey,
+            convo_id,
+            sequencer,
+            invite_link_id,
+            invite_secret,
+            host,
+            host_did,
+            json,
+        } => {
+            let (db, _unified, ws_svc) = open_workspace_service().await?;
+            let group_did =
+                resolve_group_did_arg(&group, host.as_deref(), host_did.as_deref()).await?;
+            let (host_origin, host_did) =
+                ws_svc.resolve_group_host(&group_did, host.as_deref(), host_did.as_deref())?;
+            let joined = ws_svc
+                .join_channel(
+                    &group_did,
+                    &host_origin,
+                    &host_did,
+                    &channel,
+                    space.as_deref(),
+                    rkey.as_deref(),
+                    convo_id.as_deref(),
+                    sequencer.as_deref(),
+                    invite_link_id.as_deref(),
+                    invite_secret.as_deref(),
+                    Some(&db),
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&joined)?);
+            } else {
+                println!(
+                    "Channel #{} join outcome={} (convo={}, space={}, rkey={})",
+                    joined.channel_name,
+                    joined.outcome,
+                    joined.conversation_id,
+                    joined.channel_space_uri,
+                    joined.channel_rkey
+                );
+            }
+            Ok(())
+        }
+        ChannelCommands::Archive {
+            group,
+            channel,
+            space,
+            unarchive,
+            host,
+            host_did,
+            json,
+        } => {
+            let (db, _unified, ws_svc) = open_workspace_service().await?;
+            let group_did =
+                resolve_group_did_arg(&group, host.as_deref(), host_did.as_deref()).await?;
+            let (host_origin, host_did) =
+                ws_svc.resolve_group_host(&group_did, host.as_deref(), host_did.as_deref())?;
+            let updated = ws_svc
+                .archive_channel(
+                    &group_did,
+                    &host_origin,
+                    &host_did,
+                    &channel,
+                    space.as_deref(),
+                    !unarchive,
+                    Some(&db),
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&updated)?);
+            } else {
+                let verb = if updated.archived {
+                    "Archived"
+                } else {
+                    "Unarchived"
+                };
+                println!(
+                    "{verb} channel #{} (convo={}, rkey={}, space={})",
+                    updated.name, updated.conversation_id, updated.rkey, updated.space_uri
+                );
+            }
+            Ok(())
+        }
+        ChannelCommands::Reconcile {
+            group,
+            channel,
+            ejected_did,
+            host,
+            host_did,
+            json,
+        } => {
+            let (db, _unified, ws_svc) = open_workspace_service().await?;
+            let group_did =
+                resolve_group_did_arg(&group, host.as_deref(), host_did.as_deref()).await?;
+            let (host_origin, host_did) =
+                ws_svc.resolve_group_host(&group_did, host.as_deref(), host_did.as_deref())?;
+            let outcomes = ws_svc
+                .reconcile_channels(
+                    &group_did,
+                    &host_origin,
+                    &host_did,
+                    channel.as_deref(),
+                    ejected_did.as_deref(),
+                    Some(&db),
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcomes)?);
+            } else if outcomes.is_empty() {
+                println!("Workspace {group_did} channels are in sync (0 actions required).");
+            } else {
+                for out in outcomes {
+                    println!(
+                        "  Reconciled {} (rkey={}): removed={}, role_updates={}, rotated_link={:?}, space_updated={}",
+                        out.conversation_id,
+                        out.channel_rkey,
+                        out.removed_dids.len(),
+                        out.updated_roles.len(),
+                        out.rotated_invite_link_id,
+                        out.updated_channel_space_record
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn resolve_group_did_arg(
+    group: &str,
+    host: Option<&str>,
+    host_did: Option<&str>,
+) -> anyhow::Result<String> {
+    let trimmed = group.trim().trim_start_matches('@');
+    if trimmed.starts_with("did:") {
+        catmos_core::groups::validate_did(trimmed)?;
+        return Ok(trimmed.to_owned());
+    }
+    let host_url = host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_WORKSPACE_HOST_URL);
+    let cfg = GroupHostConfig::parse(host_url, host_did)?;
+    let (_did, _db, svc) = open_group_service(cfg).await?;
+    let resolved = svc.resolve_group_did(trimmed).await?;
+    Ok(resolved.as_str().to_owned())
+}
+
 async fn open_active_account_db() -> anyhow::Result<(String, Database)> {
     let config = Config::load()?;
     let did = config
@@ -359,6 +1165,35 @@ async fn open_active_account_db() -> anyhow::Result<(String, Database)> {
     let db_key = catmos_core::mls::context::get_or_create_db_key(&did)?;
     let db = Database::open(&db_path, &db_key).await?;
     Ok((did, db))
+}
+
+async fn open_workspace_service(
+) -> anyhow::Result<(Database, CliUnifiedMlsClient, WorkspaceChannelService)> {
+    let config = Config::load()?;
+    let (did, db) = open_active_account_db().await?;
+    let restored = restore_saved_auth(&db, &did)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("No saved session found. Run `catmos login` first."))?;
+    if matches!(restored.auth, AuthMethod::AppPassword { .. }) {
+        anyhow::bail!(
+            "Workspace Channels require an OAuth/CAB session. Run `catmos login` in this profile."
+        );
+    }
+    let data_dir = Config::native_storage_root()?;
+    let home_ds_did = std::env::var("CATMOS_MLS_DS_DID")
+        .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
+    let home_ds_endpoint =
+        std::env::var("CATMOS_MLS_DS_URL").unwrap_or_else(|_| config.server.mls_url.clone());
+    let unified = CliUnifiedMlsClient::open_desktop(
+        data_dir,
+        &did,
+        home_ds_did,
+        home_ds_endpoint,
+        restored.auth.pds_endpoint().to_owned(),
+    )?;
+    unified.set_session_auth(&restored.auth);
+    let svc = WorkspaceChannelService::from_mls_client(Arc::clone(unified.sdk()));
+    Ok((db, unified, svc))
 }
 
 async fn open_group_service(

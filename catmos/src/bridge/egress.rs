@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 use crate::bridge::config::{format_seat_prefix, BridgeConfig, PersonaKind};
 use crate::bridge::ctl_client::{CtlAgent, CtlBoardEvent, CtlBridgeClient, CtlClaim, CtlMessage};
 use crate::bridge::diag::{DiagEngine, MlsFault};
-use crate::bridge::mls_port::MlsBridgePort;
+use crate::bridge::mls_port::{MlsBridgePort, WorkspaceChannelCreateRequest};
 use crate::bridge::redact::redact_secrets;
-use crate::bridge::state::BridgeState;
+use crate::bridge::state::{BridgeState, RoomWorkspaceBinding};
 
 const METADATA_CACHE_TTL: Duration = Duration::from_secs(5);
 const BURST_WINDOW: Duration = Duration::from_secs(60);
@@ -450,12 +450,51 @@ impl EgressEngine {
             }
         }
         let desc = format!("Catbird agent board channel {display_name}");
-        let convo_id = self
-            .port
-            .create_group(&display_name, &member_dids, Some(&desc))
-            .await?;
-
-        self.state.upsert_room(topic, lane, &convo_id, false)?;
+        let convo_id = if let Some(ref ws_did) = self.config.workspace_did {
+            let (category_name, sort_order, muted) = BridgeConfig::category_for_room(topic, lane);
+            let category_rkey = self.state.workspace_category_rkey(ws_did, category_name)?;
+            let bare_name = display_name.trim_start_matches('#').to_string();
+            let bound = self
+                .port
+                .create_workspace_channel(&WorkspaceChannelCreateRequest {
+                    workspace_did: ws_did.clone(),
+                    host_origin: self.config.workspace_host.clone(),
+                    host_did: self.config.workspace_host_did.clone(),
+                    name: bare_name,
+                    description: Some(desc),
+                    category_rkey: category_rkey.clone(),
+                    category_name: category_name.to_string(),
+                    order: sort_order,
+                    muted,
+                    member_dids,
+                })
+                .await?;
+            self.state
+                .upsert_room(topic, lane, &bound.convo_id, false)?;
+            self.state.set_room_workspace_binding(
+                &bound.convo_id,
+                &RoomWorkspaceBinding {
+                    workspace_did: bound.workspace_did,
+                    channel_space_uri: bound.channel_space_uri,
+                    channel_rkey: bound.channel_rkey,
+                    category_rkey: bound.category_rkey.or(category_rkey),
+                    category_name: bound
+                        .category_name
+                        .or_else(|| Some(category_name.to_string())),
+                    conversation_kind: bound.conversation_kind,
+                    binding_status: bound.binding_status,
+                    muted: bound.muted,
+                },
+            )?;
+            bound.convo_id
+        } else {
+            let cid = self
+                .port
+                .create_group(&display_name, &member_dids, Some(&desc))
+                .await?;
+            self.state.upsert_room(topic, lane, &cid, false)?;
+            cid
+        };
 
         // Announce dynamic `#<topic>` room creation once in `#coord`.
         if !matches!(topic, "coord" | "questions") {

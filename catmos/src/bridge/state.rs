@@ -16,6 +16,23 @@ use uuid::Uuid;
 const BUSY_TIMEOUT_MS: i64 = 5_000;
 const MAX_RECENT_ERRORS: i64 = 200;
 
+fn default_conversation_kind() -> String {
+    "group".to_string()
+}
+
+/// Space-backed workspace binding metadata persisted for a bridge room (`W1-8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomWorkspaceBinding {
+    pub workspace_did: String,
+    pub channel_space_uri: String,
+    pub channel_rkey: String,
+    pub category_rkey: Option<String>,
+    pub category_name: Option<String>,
+    pub conversation_kind: String,
+    pub binding_status: String,
+    pub muted: bool,
+}
+
 /// Mapped MLS room record persisted per `(topic, lane)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomRecord {
@@ -27,6 +44,22 @@ pub struct RoomRecord {
     pub last_bridged_ctl_msg_id: Option<i64>,
     pub last_bridged_persona: Option<String>,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_space_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_rkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_rkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_name: Option<String>,
+    #[serde(default = "default_conversation_kind")]
+    pub conversation_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_status: Option<String>,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 /// Outbound `ctl -> MLS` outbox row with protocol-compliant random UUIDv4 `outbox_msg_id`.
@@ -177,29 +210,131 @@ impl BridgeState {
 
     pub fn room_by_convo_id(&self, convo_id: &str) -> Result<Option<RoomRecord>> {
         let conn = self.lock_conn();
-        let row = conn
-            .query_row(
-                "SELECT topic, lane, convo_id, owner_joined, owner_recapped,
-                        last_bridged_ctl_msg_id, last_bridged_persona, created_at
-                 FROM bridge_rooms
-                 WHERE convo_id = ?1",
-                params![convo_id],
-                row_to_room,
-            )
-            .optional()?;
-        Ok(row)
+        query_room_by_convo_id(&conn, convo_id)
     }
 
     pub fn list_rooms(&self) -> Result<Vec<RoomRecord>> {
         let conn = self.lock_conn();
+        if bridge_rooms_has_workspace_columns(&conn) {
+            let mut stmt = conn.prepare(
+                "SELECT topic, lane, convo_id, owner_joined, owner_recapped,
+                        last_bridged_ctl_msg_id, last_bridged_persona, created_at,
+                        workspace_did, channel_space_uri, channel_rkey, category_rkey,
+                        category_name, conversation_kind, binding_status, muted
+                 FROM bridge_rooms
+                 ORDER BY topic ASC, lane ASC",
+            )?;
+            let rows = stmt
+                .query_map([], row_to_room_full)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT topic, lane, convo_id, owner_joined, owner_recapped,
+                        last_bridged_ctl_msg_id, last_bridged_persona, created_at
+                 FROM bridge_rooms
+                 ORDER BY topic ASC, lane ASC",
+            )?;
+            let rows = stmt
+                .query_map([], row_to_room_legacy)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+    }
+
+    /// Persist Space-backed workspace binding metadata onto an existing room record.
+    pub fn set_room_workspace_binding(
+        &self,
+        convo_id: &str,
+        binding: &RoomWorkspaceBinding,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE bridge_rooms
+             SET workspace_did = ?1,
+                 channel_space_uri = ?2,
+                 channel_rkey = ?3,
+                 category_rkey = ?4,
+                 category_name = ?5,
+                 conversation_kind = ?6,
+                 binding_status = ?7,
+                 muted = ?8
+             WHERE convo_id = ?9",
+            params![
+                binding.workspace_did,
+                binding.channel_space_uri,
+                binding.channel_rkey,
+                binding.category_rkey,
+                binding.category_name,
+                binding.conversation_kind,
+                binding.binding_status,
+                i64::from(binding.muted),
+                convo_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    // ── Workspace categories cache ──────────────────────────────────────
+
+    pub fn upsert_workspace_category(
+        &self,
+        workspace_did: &str,
+        name: &str,
+        rkey: &str,
+        sort_order: i64,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO bridge_workspace_categories (workspace_did, name, rkey, sort_order)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(workspace_did, name) DO UPDATE SET
+                rkey = excluded.rkey,
+                sort_order = excluded.sort_order",
+            params![workspace_did, name, rkey, sort_order],
+        )?;
+        Ok(())
+    }
+
+    pub fn workspace_category_rkey(
+        &self,
+        workspace_did: &str,
+        name: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.lock_conn();
+        if !table_exists(&conn, "bridge_workspace_categories") {
+            return Ok(None);
+        }
+        let rkey: Option<String> = conn
+            .query_row(
+                "SELECT rkey FROM bridge_workspace_categories
+                 WHERE workspace_did = ?1 AND lower(name) = lower(?2)
+                 LIMIT 1",
+                params![workspace_did, name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(rkey)
+    }
+
+    pub fn list_workspace_categories(
+        &self,
+        workspace_did: &str,
+    ) -> Result<Vec<(String, String, i64)>> {
+        let conn = self.lock_conn();
+        if !table_exists(&conn, "bridge_workspace_categories") {
+            return Ok(Vec::new());
+        }
         let mut stmt = conn.prepare(
-            "SELECT topic, lane, convo_id, owner_joined, owner_recapped,
-                    last_bridged_ctl_msg_id, last_bridged_persona, created_at
-             FROM bridge_rooms
-             ORDER BY topic ASC, lane ASC",
+            "SELECT name, rkey, sort_order
+             FROM bridge_workspace_categories
+             WHERE workspace_did = ?1
+             ORDER BY sort_order ASC, name ASC",
         )?;
         let rows = stmt
-            .query_map([], row_to_room)?
+            .query_map(params![workspace_did], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -624,9 +759,25 @@ fn init_schema(conn: &Connection) -> Result<()> {
              last_bridged_ctl_msg_id INTEGER,
              last_bridged_persona TEXT,
              created_at INTEGER NOT NULL,
+             workspace_did TEXT,
+             channel_space_uri TEXT,
+             channel_rkey TEXT,
+             category_rkey TEXT,
+             category_name TEXT,
+             conversation_kind TEXT NOT NULL DEFAULT 'group',
+             binding_status TEXT,
+             muted INTEGER NOT NULL DEFAULT 0,
              PRIMARY KEY (topic, lane)
          );
          CREATE INDEX IF NOT EXISTS idx_bridge_rooms_convo ON bridge_rooms(convo_id);
+
+         CREATE TABLE IF NOT EXISTS bridge_workspace_categories (
+             workspace_did TEXT NOT NULL,
+             name TEXT NOT NULL,
+             rkey TEXT NOT NULL,
+             sort_order INTEGER NOT NULL,
+             PRIMARY KEY (workspace_did, name)
+         );
 
          CREATE TABLE IF NOT EXISTS bridge_outbox (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -690,7 +841,79 @@ fn init_schema(conn: &Connection) -> Result<()> {
          );",
     )
     .context("initialize bridge_state.db schema")?;
+
+    // Additive migration for pre-W1-8 `bridge_rooms` tables without workspace columns.
+    let existing_cols = table_columns(conn, "bridge_rooms");
+    for (col_name, ddl) in [
+        (
+            "workspace_did",
+            "ALTER TABLE bridge_rooms ADD COLUMN workspace_did TEXT",
+        ),
+        (
+            "channel_space_uri",
+            "ALTER TABLE bridge_rooms ADD COLUMN channel_space_uri TEXT",
+        ),
+        (
+            "channel_rkey",
+            "ALTER TABLE bridge_rooms ADD COLUMN channel_rkey TEXT",
+        ),
+        (
+            "category_rkey",
+            "ALTER TABLE bridge_rooms ADD COLUMN category_rkey TEXT",
+        ),
+        (
+            "category_name",
+            "ALTER TABLE bridge_rooms ADD COLUMN category_name TEXT",
+        ),
+        (
+            "conversation_kind",
+            "ALTER TABLE bridge_rooms ADD COLUMN conversation_kind TEXT NOT NULL DEFAULT 'group'",
+        ),
+        (
+            "binding_status",
+            "ALTER TABLE bridge_rooms ADD COLUMN binding_status TEXT",
+        ),
+        (
+            "muted",
+            "ALTER TABLE bridge_rooms ADD COLUMN muted INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        if !existing_cols.iter().any(|c| c == col_name) {
+            conn.execute(ddl, [])
+                .with_context(|| format!("migrate bridge_rooms add column {col_name}"))?;
+        }
+    }
+
     Ok(())
+}
+
+fn table_exists(conn: &Connection, table_name: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        params![table_name],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn table_columns(conn: &Connection, table_name: &str) -> Vec<String> {
+    let sql = format!("PRAGMA table_info({table_name})");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(iter) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return Vec::new();
+    };
+    iter.filter_map(std::result::Result::ok).collect()
+}
+
+fn bridge_rooms_has_workspace_columns(conn: &Connection) -> bool {
+    table_columns(conn, "bridge_rooms")
+        .iter()
+        .any(|c| c == "workspace_did")
 }
 
 fn query_room_by_topic_lane(
@@ -698,20 +921,66 @@ fn query_room_by_topic_lane(
     topic: &str,
     lane: &str,
 ) -> Result<Option<RoomRecord>> {
-    let row = conn
-        .query_row(
-            "SELECT topic, lane, convo_id, owner_joined, owner_recapped,
-                    last_bridged_ctl_msg_id, last_bridged_persona, created_at
-             FROM bridge_rooms
-             WHERE topic = ?1 AND lane = ?2",
-            params![topic, lane],
-            row_to_room,
-        )
-        .optional()?;
-    Ok(row)
+    if bridge_rooms_has_workspace_columns(conn) {
+        let row = conn
+            .query_row(
+                "SELECT topic, lane, convo_id, owner_joined, owner_recapped,
+                        last_bridged_ctl_msg_id, last_bridged_persona, created_at,
+                        workspace_did, channel_space_uri, channel_rkey, category_rkey,
+                        category_name, conversation_kind, binding_status, muted
+                 FROM bridge_rooms
+                 WHERE topic = ?1 AND lane = ?2",
+                params![topic, lane],
+                row_to_room_full,
+            )
+            .optional()?;
+        Ok(row)
+    } else {
+        let row = conn
+            .query_row(
+                "SELECT topic, lane, convo_id, owner_joined, owner_recapped,
+                        last_bridged_ctl_msg_id, last_bridged_persona, created_at
+                 FROM bridge_rooms
+                 WHERE topic = ?1 AND lane = ?2",
+                params![topic, lane],
+                row_to_room_legacy,
+            )
+            .optional()?;
+        Ok(row)
+    }
 }
 
-fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoomRecord> {
+fn query_room_by_convo_id(conn: &Connection, convo_id: &str) -> Result<Option<RoomRecord>> {
+    if bridge_rooms_has_workspace_columns(conn) {
+        let row = conn
+            .query_row(
+                "SELECT topic, lane, convo_id, owner_joined, owner_recapped,
+                        last_bridged_ctl_msg_id, last_bridged_persona, created_at,
+                        workspace_did, channel_space_uri, channel_rkey, category_rkey,
+                        category_name, conversation_kind, binding_status, muted
+                 FROM bridge_rooms
+                 WHERE convo_id = ?1",
+                params![convo_id],
+                row_to_room_full,
+            )
+            .optional()?;
+        Ok(row)
+    } else {
+        let row = conn
+            .query_row(
+                "SELECT topic, lane, convo_id, owner_joined, owner_recapped,
+                        last_bridged_ctl_msg_id, last_bridged_persona, created_at
+                 FROM bridge_rooms
+                 WHERE convo_id = ?1",
+                params![convo_id],
+                row_to_room_legacy,
+            )
+            .optional()?;
+        Ok(row)
+    }
+}
+
+fn row_to_room_legacy(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoomRecord> {
     Ok(RoomRecord {
         topic: row.get(0)?,
         lane: row.get(1)?,
@@ -721,6 +990,37 @@ fn row_to_room(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoomRecord> {
         last_bridged_ctl_msg_id: row.get(5)?,
         last_bridged_persona: row.get(6)?,
         created_at: row.get(7)?,
+        workspace_did: None,
+        channel_space_uri: None,
+        channel_rkey: None,
+        category_rkey: None,
+        category_name: None,
+        conversation_kind: default_conversation_kind(),
+        binding_status: None,
+        muted: false,
+    })
+}
+
+fn row_to_room_full(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoomRecord> {
+    Ok(RoomRecord {
+        topic: row.get(0)?,
+        lane: row.get(1)?,
+        convo_id: row.get(2)?,
+        owner_joined: row.get::<_, i64>(3)? != 0,
+        owner_recapped: row.get::<_, i64>(4)? != 0,
+        last_bridged_ctl_msg_id: row.get(5)?,
+        last_bridged_persona: row.get(6)?,
+        created_at: row.get(7)?,
+        workspace_did: row.get(8)?,
+        channel_space_uri: row.get(9)?,
+        channel_rkey: row.get(10)?,
+        category_rkey: row.get(11)?,
+        category_name: row.get(12)?,
+        conversation_kind: row
+            .get::<_, Option<String>>(13)?
+            .unwrap_or_else(default_conversation_kind),
+        binding_status: row.get(14)?,
+        muted: row.get::<_, Option<i64>>(15)?.unwrap_or(0) != 0,
     })
 }
 
@@ -910,5 +1210,89 @@ mod tests {
 
         // Readonly handle must reject writes.
         assert!(reader.set_ctl_cursor(999).is_err());
+    }
+
+    #[test]
+    fn workspace_binding_and_categories_roundtrip_and_readonly_legacy_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bridge_state.db");
+
+        // Simulate a legacy pre-W1-8 `bridge_rooms` schema without workspace columns.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE bridge_rooms (
+                     topic TEXT NOT NULL,
+                     lane TEXT NOT NULL,
+                     convo_id TEXT NOT NULL UNIQUE,
+                     owner_joined INTEGER NOT NULL DEFAULT 0,
+                     owner_recapped INTEGER NOT NULL DEFAULT 0,
+                     last_bridged_ctl_msg_id INTEGER,
+                     last_bridged_persona TEXT,
+                     created_at INTEGER NOT NULL,
+                     PRIMARY KEY (topic, lane)
+                 );
+                 INSERT INTO bridge_rooms (topic, lane, convo_id, owner_joined, owner_recapped, created_at)
+                 VALUES ('coord', 'summary', 'legacy-convo', 1, 1, 100);",
+            )
+            .unwrap();
+        }
+        // `open_readonly` MUST read legacy DB cleanly without running DDL!
+        {
+            let ro = BridgeState::open_readonly(&db_path).unwrap();
+            let room = ro.room_by_convo_id("legacy-convo").unwrap().unwrap();
+            assert_eq!(room.conversation_kind, "group");
+            assert_eq!(room.workspace_did, None);
+            assert!(ro
+                .list_workspace_categories("did:plc:ws")
+                .unwrap()
+                .is_empty());
+        }
+
+        // Now open RW -> additive migration adds workspace columns & categories table.
+        let rw = BridgeState::open(&db_path).unwrap();
+        rw.upsert_workspace_category("did:plc:ws1", "Core", "cat-core", 100)
+            .unwrap();
+        rw.upsert_workspace_category("did:plc:ws1", "Streams", "cat-streams", 200)
+            .unwrap();
+        rw.upsert_workspace_category("did:plc:ws1", "Topics", "cat-topics", 300)
+            .unwrap();
+        assert_eq!(
+            rw.workspace_category_rkey("did:plc:ws1", "core")
+                .unwrap()
+                .as_deref(),
+            Some("cat-core")
+        );
+        assert_eq!(
+            rw.list_workspace_categories("did:plc:ws1").unwrap().len(),
+            3
+        );
+
+        rw.set_room_workspace_binding(
+            "legacy-convo",
+            &RoomWorkspaceBinding {
+                workspace_did: "did:plc:ws1".into(),
+                channel_space_uri: "at:space/did:plc:ws1/blue.catbird.chat.channels/default".into(),
+                channel_rkey: "3lch1".into(),
+                category_rkey: Some("cat-core".into()),
+                category_name: Some("Core".into()),
+                conversation_kind: "channel".into(),
+                binding_status: "verified".into(),
+                muted: false,
+            },
+        )
+        .unwrap();
+
+        let ro2 = BridgeState::open_readonly(&db_path).unwrap();
+        let upgraded = ro2.room_by_convo_id("legacy-convo").unwrap().unwrap();
+        assert_eq!(upgraded.workspace_did.as_deref(), Some("did:plc:ws1"));
+        assert_eq!(
+            upgraded.channel_space_uri.as_deref(),
+            Some("at:space/did:plc:ws1/blue.catbird.chat.channels/default")
+        );
+        assert_eq!(upgraded.channel_rkey.as_deref(), Some("3lch1"));
+        assert_eq!(upgraded.conversation_kind, "channel");
+        assert_eq!(upgraded.binding_status.as_deref(), Some("verified"));
+        assert!(!upgraded.muted);
     }
 }

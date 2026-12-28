@@ -16,6 +16,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, RwLock};
 
+use catbird_mls::metadata::{ChannelHistoryPolicy, ChannelPostPolicy};
+use catbird_mls::workspaces::{
+    channels_space_uri, CreateChannelInput, EnableChannelsInput, JoinChannelInput,
+    DEFAULT_CHANNELS_SKEY,
+};
 use catmos_core::auth::cab::CabAuth;
 use catmos_core::auth::AuthMethod;
 use catmos_core::chat::{ChatService, WsEvent};
@@ -26,7 +31,9 @@ use catmos_core::storage::db::Database;
 use catmos_core::types::MessageContent;
 use catmos_core::unified_client::{CliUnifiedMlsClient, PlatformChangeEvent};
 
-use crate::bridge::config::{BridgeConfig, PersonaKind};
+use crate::bridge::config::{
+    BridgeConfig, BridgeWorkspaceCategorySpec, BridgeWorkspaceMemberSpec, PersonaKind,
+};
 use crate::bridge::diag::{DiagEngine, MlsFault};
 
 const RECONNECT_STORM_WINDOW_SECS: u64 = 120;
@@ -101,6 +108,66 @@ pub struct ConvoInspectSnapshot {
     pub last_seq: u64,
     pub recent_sync_errors: Vec<String>,
     pub recent_messages: Vec<RecentMessageMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_space_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_rkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_status: Option<String>,
+}
+
+/// Space-backed Atmosphere Group workspace channel metadata returned by [`MlsBridgePort`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundWorkspaceChannel {
+    pub convo_id: String,
+    pub workspace_did: String,
+    pub channel_space_uri: String,
+    pub channel_rkey: String,
+    pub category_rkey: Option<String>,
+    pub category_name: Option<String>,
+    pub name: String,
+    pub conversation_kind: String,
+    pub binding_status: String,
+    pub muted: bool,
+    pub members: Vec<String>,
+}
+
+/// Request to create a Space-backed `#channel` in `channels/default` under a workspace category.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceChannelCreateRequest {
+    pub workspace_did: String,
+    pub host_origin: Option<String>,
+    pub host_did: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+    pub category_rkey: Option<String>,
+    pub category_name: String,
+    pub order: i64,
+    pub muted: bool,
+    pub member_dids: Vec<String>,
+}
+
+/// Resolved or created workspace sidebar category (`name` -> Space `rkey` + `order`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrappedWorkspaceCategory {
+    pub name: String,
+    pub rkey: String,
+    pub order: i64,
+}
+
+/// Result of bootstrapping or attaching `catmos bridge` to an Atmosphere Group workspace (`W1-8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrappedWorkspaceInfo {
+    pub workspace_did: String,
+    pub host_origin: String,
+    pub host_did: String,
+    pub categories: Vec<BootstrappedWorkspaceCategory>,
+    pub existing_channels: Vec<BoundWorkspaceChannel>,
+    pub member_roles: Vec<BridgeWorkspaceMemberSpec>,
 }
 
 /// Decrypted inbound MLS text message received via `ctl.swan.place`.
@@ -139,6 +206,25 @@ pub trait MlsBridgePort: Send + Sync {
         member_dids: &[String],
         desc: Option<&str>,
     ) -> Result<String>;
+
+    /// Bootstrap or attach to an Atmosphere Group workspace (`workspace_did`), ensuring
+    /// `Core` / `Streams` / `Topics` categories exist and capturing steward/bot member roles.
+    async fn bootstrap_workspace(
+        &self,
+        workspace_did: &str,
+        bootstrap_if_missing: bool,
+        host_origin: Option<&str>,
+        host_did: Option<&str>,
+        categories: &[BridgeWorkspaceCategorySpec],
+        member_roles: &[BridgeWorkspaceMemberSpec],
+    ) -> Result<BootstrappedWorkspaceInfo>;
+
+    /// Create a Space-backed MLS channel (`conversationKind = "channel"`) in `channels/default`
+    /// with two-way `workspaceBinding` and a `blue.catbird.chat.channel` Space record.
+    async fn create_workspace_channel(
+        &self,
+        req: &WorkspaceChannelCreateRequest,
+    ) -> Result<BoundWorkspaceChannel>;
 
     /// Send an encrypted message from `persona` using caller-supplied canonical UUIDv4 `msg_id`.
     async fn send_message(
@@ -400,6 +486,294 @@ impl MlsBridgePort for LiveMlsBridgePort {
         Ok(convo_id)
     }
 
+    async fn bootstrap_workspace(
+        &self,
+        workspace_did: &str,
+        bootstrap_if_missing: bool,
+        host_origin_override: Option<&str>,
+        host_did_override: Option<&str>,
+        desired_categories: &[BridgeWorkspaceCategorySpec],
+        member_roles: &[BridgeWorkspaceMemberSpec],
+    ) -> Result<BootstrappedWorkspaceInfo> {
+        let ctl_sess = self.session(PersonaKind::Ctl)?;
+        let unified = ctl_sess
+            .service
+            .unified_client()
+            .await
+            .ok_or_else(|| anyhow!("ctl.swan.place unified client not attached"))?;
+
+        let ws_did = workspace_did.to_string();
+        let host_origin_opt = host_origin_override.map(ToString::to_string);
+        let host_did_opt = host_did_override.map(ToString::to_string);
+        let desired_cats = desired_categories.to_vec();
+        let u = Arc::clone(&unified);
+        let (host_origin, host_did, categories, existing_channels) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let ws_client = u.workspace_client();
+                let (host_origin, host_did) = match (host_origin_opt, host_did_opt) {
+                    (Some(origin), Some(did)) => (origin, did),
+                    _ => {
+                        let resolved = ws_client
+                            .host_transport()
+                            .resolve_group_host(&ws_did)
+                            .map_err(|e| anyhow!("resolve workspace host for {ws_did}: {e}"))?;
+                        (resolved.host_origin, resolved.host_did)
+                    }
+                };
+                let _ = u
+                    .sdk()
+                    .cache_workspace_host_hint(&ws_did, &host_origin, &host_did);
+
+                let existing_ws = ws_client
+                    .list_workspaces()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|w| w.group_did == ws_did);
+
+                let ws_summary = match existing_ws {
+                    Some(ws) => ws,
+                    None if bootstrap_if_missing => ws_client
+                        .enable_channels_for_group(EnableChannelsInput {
+                            group_did: ws_did.clone(),
+                            host_origin: host_origin.clone(),
+                            host_did: host_did.clone(),
+                            default_sequencer_did: u.home_ds_did(),
+                            archive_indexer_did: None,
+                            default_history_visibility: Some(ChannelHistoryPolicy::Shared),
+                        })
+                        .map_err(|e| anyhow!("enable_channels_for_group for {ws_did}: {e}"))?,
+                    None => bail!(
+                        "workspace {ws_did} does not have `blue.catbird.chat.workspace/self` initialized (set `workspace_bootstrap = true` or run `catmos group workspace enable-channels`)"
+                    ),
+                };
+
+                let mut resolved_categories: Vec<BootstrappedWorkspaceCategory> = ws_summary
+                    .categories
+                    .iter()
+                    .map(|c| BootstrappedWorkspaceCategory {
+                        name: c.name.clone(),
+                        rkey: c.rkey.clone(),
+                        order: c.order,
+                    })
+                    .collect();
+
+                if bootstrap_if_missing {
+                    for spec in &desired_cats {
+                        let already = resolved_categories
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(&spec.name));
+                        if !already {
+                            let created = ws_client
+                                .create_category(
+                                    &ws_did,
+                                    &host_origin,
+                                    &host_did,
+                                    spec.name.clone(),
+                                    spec.order,
+                                    spec.collapsed_by_default,
+                                )
+                                .map_err(|e| {
+                                    anyhow!(
+                                        "create workspace category `{}` in {ws_did}: {e}",
+                                        spec.name
+                                    )
+                                })?;
+                            resolved_categories.push(BootstrappedWorkspaceCategory {
+                                name: created.name,
+                                rkey: created.rkey,
+                                order: created.order,
+                            });
+                        }
+                    }
+                }
+
+                let cat_name_by_rkey: HashMap<&str, &str> = resolved_categories
+                    .iter()
+                    .map(|c| (c.rkey.as_str(), c.name.as_str()))
+                    .collect();
+                let existing_channels: Vec<BoundWorkspaceChannel> = ws_summary
+                    .channels
+                    .iter()
+                    .filter(|ch| !ch.archived)
+                    .map(|ch| BoundWorkspaceChannel {
+                        convo_id: ch.conversation_id.clone(),
+                        workspace_did: ws_did.clone(),
+                        channel_space_uri: ch.space_uri.clone(),
+                        channel_rkey: ch.rkey.clone(),
+                        category_rkey: ch.category_rkey.clone(),
+                        category_name: ch
+                            .category_rkey
+                            .as_deref()
+                            .and_then(|rk| cat_name_by_rkey.get(rk).copied())
+                            .map(ToString::to_string),
+                        name: ch.name.clone(),
+                        conversation_kind: "channel".to_string(),
+                        binding_status: format_binding_status(&ch.binding_status),
+                        muted: ch.name.eq_ignore_ascii_case("coord-raw"),
+                        members: Vec::new(),
+                    })
+                    .collect();
+
+                Ok((host_origin, host_did, resolved_categories, existing_channels))
+            })
+            .await
+            .context("join bootstrap_workspace task")??;
+
+        // Cache host hint across all 5 hosted personas for §5.5 background joinAdd verification.
+        for sess in self.sessions.values() {
+            if let Some(u) = sess.service.unified_client().await {
+                let ws = workspace_did.to_string();
+                let ho = host_origin.clone();
+                let hd = host_did.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    u.sdk().cache_workspace_host_hint(&ws, &ho, &hd)
+                })
+                .await;
+            }
+        }
+
+        Ok(BootstrappedWorkspaceInfo {
+            workspace_did: workspace_did.to_string(),
+            host_origin,
+            host_did,
+            categories,
+            existing_channels,
+            member_roles: member_roles.to_vec(),
+        })
+    }
+
+    async fn create_workspace_channel(
+        &self,
+        req: &WorkspaceChannelCreateRequest,
+    ) -> Result<BoundWorkspaceChannel> {
+        let ctl_sess = self.session(PersonaKind::Ctl)?;
+        let unified = ctl_sess
+            .service
+            .unified_client()
+            .await
+            .ok_or_else(|| anyhow!("ctl.swan.place unified client not attached"))?;
+
+        let req_cloned = req.clone();
+        let u = Arc::clone(&unified);
+        let (dto, host_origin, host_did) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let ws_client = u.workspace_client();
+            let (host_origin, host_did) = match (req_cloned.host_origin, req_cloned.host_did) {
+                (Some(origin), Some(did)) => (origin, did),
+                _ => {
+                    let resolved = ws_client
+                        .host_transport()
+                        .resolve_group_host(&req_cloned.workspace_did)
+                        .map_err(|e| {
+                            anyhow!(
+                                "resolve workspace host for {}: {e}",
+                                req_cloned.workspace_did
+                            )
+                        })?;
+                    (resolved.host_origin, resolved.host_did)
+                }
+            };
+            let _ = u.sdk().cache_workspace_host_hint(
+                &req_cloned.workspace_did,
+                &host_origin,
+                &host_did,
+            );
+            let default_space_uri =
+                channels_space_uri(&req_cloned.workspace_did, DEFAULT_CHANNELS_SKEY);
+            let dto = ws_client
+                .create_channel(CreateChannelInput {
+                    group_did: req_cloned.workspace_did.clone(),
+                    host_origin: host_origin.clone(),
+                    host_did: host_did.clone(),
+                    channel_space_uri: Some(default_space_uri),
+                    category_rkey: req_cloned.category_rkey.clone(),
+                    name: req_cloned.name.trim_start_matches('#').to_string(),
+                    topic: req_cloned.description.clone(),
+                    order: req_cloned.order,
+                    history_policy: ChannelHistoryPolicy::Shared,
+                    rolling_days: None,
+                    post_policy: ChannelPostPolicy::AllMembers,
+                    unlisted: false,
+                    allowed_roles: Vec::new(),
+                    approval_required: Some(false),
+                    sequencer_did: u.home_ds_did(),
+                })
+                .map_err(|e| {
+                    anyhow!(
+                        "create workspace channel `{}` in {}: {e}",
+                        req_cloned.name,
+                        req_cloned.workspace_did
+                    )
+                })?;
+            Ok((dto, host_origin, host_did))
+        })
+        .await
+        .context("join create_workspace_channel task")??;
+
+        // Auto-join the other 4 local personas via the open channel invite link so local
+        // multi-persona sends and Partridge archiving work immediately.
+        if let (Some(invite_link_id), Some(invite_secret)) =
+            (dto.invite_link_id.clone(), dto.invite_secret.clone())
+        {
+            for (&kind, sess) in &self.sessions {
+                if kind == PersonaKind::Ctl {
+                    continue;
+                }
+                if let Some(u_peer) = sess.service.unified_client().await {
+                    let input = JoinChannelInput {
+                        group_did: req.workspace_did.clone(),
+                        host_origin: host_origin.clone(),
+                        host_did: host_did.clone(),
+                        channel_space_uri: dto.space_uri.clone(),
+                        channel_rkey: dto.rkey.clone(),
+                        conversation_id: dto.conversation_id.clone(),
+                        sequencer_did: dto.sequencer_did.clone(),
+                        invite_link_id: invite_link_id.clone(),
+                        invite_secret: invite_secret.clone(),
+                    };
+                    let res = tokio::task::spawn_blocking(move || {
+                        u_peer.workspace_client().join_channel(input)
+                    })
+                    .await;
+                    if let Err(e) = res {
+                        tracing::warn!(
+                            persona = kind.as_str(),
+                            convo_id = %dto.conversation_id,
+                            error = %e,
+                            "local persona join_channel task failed"
+                        );
+                    }
+                }
+            }
+            let _ = ctl_sess
+                .service
+                .sync_and_join_welcome_unified(&dto.conversation_id)
+                .await;
+            for (&kind, sess) in &self.sessions {
+                if kind == PersonaKind::Ctl {
+                    continue;
+                }
+                let _ = sess
+                    .service
+                    .sync_and_join_welcome_unified(&dto.conversation_id)
+                    .await;
+            }
+        }
+
+        Ok(BoundWorkspaceChannel {
+            convo_id: dto.conversation_id,
+            workspace_did: req.workspace_did.clone(),
+            channel_space_uri: dto.space_uri,
+            channel_rkey: dto.rkey,
+            category_rkey: dto.category_rkey,
+            category_name: Some(req.category_name.clone()),
+            name: dto.name,
+            conversation_kind: "channel".to_string(),
+            binding_status: format_binding_status(&dto.binding_status),
+            muted: req.muted,
+            members: req.member_dids.clone(),
+        })
+    }
+
     async fn send_message(
         &self,
         persona: PersonaKind,
@@ -568,6 +942,7 @@ impl MlsBridgePort for LiveMlsBridgePort {
             .map(|t| t.recent_sync_errors.clone())
             .unwrap_or_default();
 
+        let unified_ctl = ctl_sess.service.unified_client().await;
         let mut snapshots = Vec::with_capacity(convos.len());
         for convo in convos {
             let messages = ctl_sess
@@ -598,6 +973,28 @@ impl MlsBridgePort for LiveMlsBridgePort {
                 .map(|q| q.iter().cloned().collect())
                 .unwrap_or_default();
 
+            let (conversation_kind, workspace_did, channel_space_uri, channel_rkey, binding_status) =
+                if let Some(ref u) = unified_ctl {
+                    let u_clone = Arc::clone(u);
+                    let cid = convo.conversation_id.clone();
+                    match tokio::task::spawn_blocking(move || u_clone.workspace_binding_info(&cid))
+                        .await
+                        .ok()
+                        .flatten()
+                    {
+                        Some(binding) => (
+                            Some("channel".to_string()),
+                            Some(binding.group_did),
+                            Some(binding.channel_space_uri),
+                            Some(binding.channel_rkey),
+                            Some("verified".to_string()),
+                        ),
+                        None => (Some("group".to_string()), None, None, None, None),
+                    }
+                } else {
+                    (None, None, None, None, None)
+                };
+
             snapshots.push(ConvoInspectSnapshot {
                 convo_id: convo.conversation_id,
                 group_id: convo.group_id,
@@ -612,6 +1009,11 @@ impl MlsBridgePort for LiveMlsBridgePort {
                 last_seq,
                 recent_sync_errors,
                 recent_messages,
+                conversation_kind,
+                workspace_did,
+                channel_space_uri,
+                channel_rkey,
+                binding_status,
             });
         }
         snapshots
@@ -1024,6 +1426,21 @@ fn push_bounded(queue: &mut VecDeque<String>, value: String, max: usize) {
     }
 }
 
+fn format_binding_status(status: &catbird_mls::metadata::WorkspaceBindingStatus) -> String {
+    match status {
+        catbird_mls::metadata::WorkspaceBindingStatus::Verified => "verified".to_string(),
+        catbird_mls::metadata::WorkspaceBindingStatus::HostUnreachable { .. } => {
+            "host_unreachable".to_string()
+        }
+        catbird_mls::metadata::WorkspaceBindingStatus::ChannelUnlinked => {
+            "channel_unlinked".to_string()
+        }
+        catbird_mls::metadata::WorkspaceBindingStatus::UnverifiedWorkspaceBinding { .. } => {
+            "unverified".to_string()
+        }
+    }
+}
+
 /// Extract plain text from either a raw text payload or a Catbird JSON message envelope,
 /// ignoring reactions and system frames.
 pub fn extract_text_plaintext(raw: &str) -> Option<String> {
@@ -1080,9 +1497,30 @@ pub struct MockCreatedGroup {
     pub desc: Option<String>,
 }
 
+/// Recorded Space-backed workspace channel creation call made on [`MockMlsBridgePort`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockCreatedWorkspaceChannel {
+    pub convo_id: String,
+    pub workspace_did: String,
+    pub channel_space_uri: String,
+    pub channel_rkey: String,
+    pub category_rkey: Option<String>,
+    pub category_name: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub conversation_kind: String,
+    pub binding_status: String,
+    pub muted: bool,
+    pub member_dids: Vec<String>,
+}
+
 struct MockInner {
     persona_dids: HashMap<PersonaKind, String>,
     created_groups: Vec<MockCreatedGroup>,
+    created_channels: Vec<MockCreatedWorkspaceChannel>,
+    bootstrapped_workspaces: Vec<BootstrappedWorkspaceInfo>,
+    seeded_workspace_channels: HashMap<String, Vec<BoundWorkspaceChannel>>,
+    workspace_binding_by_convo: HashMap<String, BoundWorkspaceChannel>,
     sent: Vec<MockSentRecord>,
     reactions: Vec<MockReactionRecord>,
     /// Optional queue of scripted send behaviors: `Err(msg)` fails once, `Ok(Some(id))` rotates `message_id`.
@@ -1111,6 +1549,10 @@ impl MockMlsBridgePort {
             inner: Mutex::new(MockInner {
                 persona_dids,
                 created_groups: Vec::new(),
+                created_channels: Vec::new(),
+                bootstrapped_workspaces: Vec::new(),
+                seeded_workspace_channels: HashMap::new(),
+                workspace_binding_by_convo: HashMap::new(),
                 sent: Vec::new(),
                 reactions: Vec::new(),
                 scripted_sends: VecDeque::new(),
@@ -1130,6 +1572,32 @@ impl MockMlsBridgePort {
             .insert(convo_id.to_string(), topic.to_string());
         g.members_by_convo.insert(convo_id.to_string(), members);
         g.epoch_by_convo.entry(convo_id.to_string()).or_insert(1);
+    }
+
+    /// Seed a pre-existing Space-backed workspace channel for attach/reconcile tests.
+    pub fn seed_workspace_channel(&self, channel: BoundWorkspaceChannel) {
+        let mut g = self.inner.lock().unwrap();
+        let display = format!("#{}", channel.name.trim_start_matches('#'));
+        g.topic_by_convo.insert(channel.convo_id.clone(), display);
+        g.members_by_convo
+            .insert(channel.convo_id.clone(), channel.members.clone());
+        g.epoch_by_convo
+            .entry(channel.convo_id.clone())
+            .or_insert(1);
+        g.workspace_binding_by_convo
+            .insert(channel.convo_id.clone(), channel.clone());
+        g.seeded_workspace_channels
+            .entry(channel.workspace_did.clone())
+            .or_default()
+            .push(channel);
+    }
+
+    pub fn bootstrapped_workspaces(&self) -> Vec<BootstrappedWorkspaceInfo> {
+        self.inner.lock().unwrap().bootstrapped_workspaces.clone()
+    }
+
+    pub fn created_channels(&self) -> Vec<MockCreatedWorkspaceChannel> {
+        self.inner.lock().unwrap().created_channels.clone()
     }
 
     /// Script the next `send_message` call to return a rotated UUIDv4 `message_id`.
@@ -1235,6 +1703,90 @@ impl MlsBridgePort for MockMlsBridgePort {
             .insert(convo_id.clone(), member_dids.to_vec());
         g.epoch_by_convo.insert(convo_id.clone(), 1);
         Ok(convo_id)
+    }
+
+    async fn bootstrap_workspace(
+        &self,
+        workspace_did: &str,
+        _bootstrap_if_missing: bool,
+        host_origin: Option<&str>,
+        host_did: Option<&str>,
+        categories: &[BridgeWorkspaceCategorySpec],
+        member_roles: &[BridgeWorkspaceMemberSpec],
+    ) -> Result<BootstrappedWorkspaceInfo> {
+        let mut g = self.inner.lock().unwrap();
+        let resolved_categories: Vec<BootstrappedWorkspaceCategory> = categories
+            .iter()
+            .map(|c| BootstrappedWorkspaceCategory {
+                name: c.name.clone(),
+                rkey: format!("cat-{}", c.name.to_ascii_lowercase()),
+                order: c.order,
+            })
+            .collect();
+        let existing_channels = g
+            .seeded_workspace_channels
+            .get(workspace_did)
+            .cloned()
+            .unwrap_or_default();
+        let info = BootstrappedWorkspaceInfo {
+            workspace_did: workspace_did.to_string(),
+            host_origin: host_origin
+                .unwrap_or("https://groups.swan.place")
+                .to_string(),
+            host_did: host_did.unwrap_or("did:web:groups.swan.place").to_string(),
+            categories: resolved_categories,
+            existing_channels,
+            member_roles: member_roles.to_vec(),
+        };
+        g.bootstrapped_workspaces.push(info.clone());
+        Ok(info)
+    }
+
+    async fn create_workspace_channel(
+        &self,
+        req: &WorkspaceChannelCreateRequest,
+    ) -> Result<BoundWorkspaceChannel> {
+        let mut g = self.inner.lock().unwrap();
+        let idx = g.created_channels.len() + 1;
+        let convo_id = format!("mock-ws-ch-{idx}");
+        let bare = req.name.trim_start_matches('#').to_string();
+        let channel_rkey = format!("3lch{idx:04}");
+        let channel_space_uri = channels_space_uri(&req.workspace_did, DEFAULT_CHANNELS_SKEY);
+        let bound = BoundWorkspaceChannel {
+            convo_id: convo_id.clone(),
+            workspace_did: req.workspace_did.clone(),
+            channel_space_uri: channel_space_uri.clone(),
+            channel_rkey: channel_rkey.clone(),
+            category_rkey: req.category_rkey.clone(),
+            category_name: Some(req.category_name.clone()),
+            name: bare.clone(),
+            conversation_kind: "channel".to_string(),
+            binding_status: "verified".to_string(),
+            muted: req.muted,
+            members: req.member_dids.clone(),
+        };
+        g.created_channels.push(MockCreatedWorkspaceChannel {
+            convo_id: convo_id.clone(),
+            workspace_did: req.workspace_did.clone(),
+            channel_space_uri,
+            channel_rkey,
+            category_rkey: req.category_rkey.clone(),
+            category_name: req.category_name.clone(),
+            name: bare.clone(),
+            description: req.description.clone(),
+            conversation_kind: "channel".to_string(),
+            binding_status: "verified".to_string(),
+            muted: req.muted,
+            member_dids: req.member_dids.clone(),
+        });
+        g.topic_by_convo
+            .insert(convo_id.clone(), format!("#{bare}"));
+        g.members_by_convo
+            .insert(convo_id.clone(), req.member_dids.clone());
+        g.epoch_by_convo.insert(convo_id.clone(), 1);
+        g.workspace_binding_by_convo
+            .insert(convo_id.clone(), bound.clone());
+        Ok(bound)
     }
 
     async fn send_message(
@@ -1356,6 +1908,7 @@ impl MlsBridgePort for MockMlsBridgePort {
                     created_at: chrono::Utc::now().to_rfc3339(),
                 })
                 .collect();
+            let ws_binding = g.workspace_binding_by_convo.get(convo_id);
             out.push(ConvoInspectSnapshot {
                 convo_id: convo_id.clone(),
                 group_id: format!("gid-{convo_id}"),
@@ -1366,6 +1919,13 @@ impl MlsBridgePort for MockMlsBridgePort {
                 last_seq,
                 recent_sync_errors: Vec::new(),
                 recent_messages,
+                conversation_kind: ws_binding
+                    .map(|b| b.conversation_kind.clone())
+                    .or_else(|| Some("group".to_string())),
+                workspace_did: ws_binding.map(|b| b.workspace_did.clone()),
+                channel_space_uri: ws_binding.map(|b| b.channel_space_uri.clone()),
+                channel_rkey: ws_binding.map(|b| b.channel_rkey.clone()),
+                binding_status: ws_binding.map(|b| b.binding_status.clone()),
             });
         }
         out

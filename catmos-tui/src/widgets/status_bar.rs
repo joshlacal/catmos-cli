@@ -23,7 +23,26 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(account_display, bg),
     ];
 
-    if let Some(convo) = app.active_conversation() {
+    if let Some((ws, ch)) = app.active_channel_context() {
+        parts.push(Span::styled(" \u{00b7} ", bg));
+        parts.push(Span::styled(
+            format!("@{} #{}", ws.display_name, ch.name.trim_start_matches('#')),
+            bg.fg(Color::Yellow),
+        ));
+        if let Some(convo) = app.active_conversation() {
+            parts.push(Span::styled(
+                format!(
+                    " \u{00b7} epoch {} \u{00b7} {} members",
+                    convo.epoch,
+                    convo.members.len()
+                ),
+                bg,
+            ));
+        }
+        if ch.archived {
+            parts.push(Span::styled(" [archived]", bg.fg(Color::Gray)));
+        }
+    } else if let Some(convo) = app.active_conversation() {
         let name = convo
             .alias
             .as_deref()

@@ -20,6 +20,8 @@ pub enum AppEvent {
     EpochAdvanced { convo_id: String, new_epoch: u64 },
     /// The conversation list was updated.
     ConvoListUpdated(Vec<Conversation>),
+    /// Chat-enabled Atmosphere Group workspaces were refreshed (`W1-8`).
+    WorkspacesUpdated(Vec<catbird_mls::WorkspaceSummary>),
     /// The MLS tree diverged for a conversation — needs silent repair.
     TreeDiverged { convo_id: String },
     /// The MLS group was reset by an admin — rejoin with new group ID.

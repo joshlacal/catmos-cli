@@ -6,6 +6,7 @@ pub mod messages;
 pub mod security_banner;
 pub mod sidebar;
 pub mod status_bar;
+pub mod workspace_rail;
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::Frame;
@@ -58,12 +59,17 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
 }
 
-/// Render the middle section with optional sidebar and member panel.
+/// Render the middle section with optional workspace rail, sidebar, and member panel.
 fn render_middle(frame: &mut Frame, app: &App, area: Rect) {
+    let show_rail = app.sidebar_visible && app.should_show_workspace_rail() && area.width >= 56;
     let mut constraints = Vec::new();
 
+    if show_rail {
+        constraints.push(Constraint::Length(14));
+    }
+
     if app.sidebar_visible {
-        constraints.push(Constraint::Length(22));
+        constraints.push(Constraint::Length(24));
     }
 
     constraints.push(Constraint::Min(1)); // messages
@@ -78,6 +84,11 @@ fn render_middle(frame: &mut Frame, app: &App, area: Rect) {
         .split(area);
 
     let mut col = 0;
+
+    if show_rail {
+        workspace_rail::render(frame, app, horizontal[col]);
+        col += 1;
+    }
 
     if app.sidebar_visible {
         sidebar::render(frame, app, horizontal[col]);

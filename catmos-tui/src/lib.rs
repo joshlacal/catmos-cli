@@ -156,6 +156,30 @@ pub async fn run() -> anyhow::Result<()> {
         });
     }
 
+    // ── 7a0b. Initial Atmosphere Group workspace discovery (ctl #2: ONLY when opted in) ─
+    if mls_opted_in {
+        let svc = Arc::clone(&service);
+        let tx = event_tx.clone();
+        tokio::spawn(async move {
+            if let Some(unified) = svc.unified_client().await {
+                let u = Arc::clone(&unified);
+                match tokio::task::spawn_blocking(move || u.workspace_client().list_workspaces())
+                    .await
+                {
+                    Ok(Ok(workspaces)) => {
+                        let _ = tx.send(AppEvent::WorkspacesUpdated(workspaces));
+                    }
+                    Ok(Err(e)) => {
+                        debug!("Initial workspace discovery skipped/unavailable: {e}");
+                    }
+                    Err(e) => {
+                        warn!("Initial workspace discovery join error: {e}");
+                    }
+                }
+            }
+        });
+    }
+
     // ── 7a. Start WebSocket subscription ──────────────────────────────
     // Call subscribe() on the current task, then hand only the receiver
     // to the spawned task.
@@ -446,6 +470,7 @@ pub(crate) async fn dispatch_app_event(
             let prev_selected_id = app.active_conversation().map(|c| c.conversation_id.clone());
             app.set_status(format!("list refreshed · {} conversations", convos.len()));
             app.conversations = convos;
+            app.sync_workspace_joined_flags();
             if let Some(selected_id) = prev_selected_id {
                 if let Some(idx) = app
                     .conversations
@@ -464,6 +489,18 @@ pub(crate) async fn dispatch_app_event(
                 reload_messages(app).await;
             }
             app.refresh_mentions();
+        }
+        AppEvent::WorkspacesUpdated(workspaces) => {
+            let ws_count = workspaces.len();
+            app.set_workspaces(workspaces);
+            if ws_count > 0 {
+                app.set_status(format!(
+                    "ready · {} conversations · {} workspace{}",
+                    app.conversations.len(),
+                    ws_count,
+                    if ws_count == 1 { "" } else { "s" }
+                ));
+            }
         }
         AppEvent::GroupReset {
             convo_id,
@@ -677,12 +714,28 @@ async fn handle_chat_key(
                 });
             }
         }
-        Action::NextConvo => {
+        Action::NextConvo | Action::NextChannel => {
             app.next_conversation();
             reload_messages(app).await;
         }
-        Action::PrevConvo => {
+        Action::PrevConvo | Action::PrevChannel => {
             app.prev_conversation();
+            reload_messages(app).await;
+        }
+        Action::NextWorkspace => {
+            app.next_workspace();
+            reload_messages(app).await;
+        }
+        Action::PrevWorkspace => {
+            app.prev_workspace();
+            reload_messages(app).await;
+        }
+        Action::SelectDmScope => {
+            app.select_dm_scope();
+            reload_messages(app).await;
+        }
+        Action::SelectWorkspaceIndex(idx) => {
+            app.select_workspace(idx);
             reload_messages(app).await;
         }
         Action::SendMessage => {
@@ -1560,6 +1613,276 @@ mod tui_event_tests {
         dispatch_app_event(&mut app, key_event(KeyCode::Enter, KeyModifiers::NONE), &tx).await;
         assert!(app.input.is_empty());
         assert_eq!(app.status, "sending · encrypting message");
+
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn workspace_rail_categories_channel_switching_and_dm_coexistence() {
+        use catbird_mls::groups::lifecycle::MemberRole;
+        use catbird_mls::metadata::{
+            ChannelHistoryPolicy, ChannelPostPolicy, WorkspaceBindingStatus,
+        };
+        use catbird_mls::workspaces::{
+            CategoryRecordDto, ChannelRecordDto, WorkspaceConfigDto, WorkspaceSummary,
+            DEFAULT_CHANNELS_SKEY,
+        };
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use ratatui::backend::TestBackend;
+
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-workspaces-test-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Arc::new(
+            Database::open(&root.join("catmos.db"), "test-key")
+                .await
+                .unwrap(),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: "did:plc:self".to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+        let mut app = App::new(service, true, false);
+
+        let mut dm = sample_convo("convo-dm");
+        dm.name = Some("Alice DM".to_string());
+        dm.unread_count = 2;
+        let mut priv_group = sample_convo("convo-priv");
+        priv_group.name = Some("Private Friends".to_string());
+        let mut ch_coord = sample_convo("convo-coord");
+        ch_coord.name = Some("#coord".to_string());
+        ch_coord.unread_count = 1;
+        let mut ch_questions = sample_convo("convo-questions");
+        ch_questions.name = Some("#questions".to_string());
+        let mut ch_raw = sample_convo("convo-raw");
+        ch_raw.name = Some("#coord-raw".to_string());
+
+        app.conversations = vec![dm, priv_group, ch_coord, ch_questions, ch_raw];
+        app.select_conversation(0);
+
+        let ws_did = "did:plc:catbirdagentsws111";
+        let default_space =
+            format!("at:space/{ws_did}/blue.catbird.chat.channels/{DEFAULT_CHANNELS_SKEY}");
+        let private_space = format!("at:space/{ws_did}/blue.catbird.chat.channels/admins-only");
+        let created_at = "2026-12-28T12:00:00.000Z".to_string();
+        let summary = WorkspaceSummary {
+            group_did: ws_did.to_string(),
+            handle: "agents.swan.place".to_string(),
+            display_name: "Catbird Agents".to_string(),
+            description: Some("Agent board workspace".to_string()),
+            host_origin: "https://groups.swan.place".to_string(),
+            host_did: "did:web:groups.swan.place".to_string(),
+            member_count: 6,
+            viewer_roles: vec!["admin".to_string()],
+            viewer_mls_role: MemberRole::Admin,
+            config: WorkspaceConfigDto {
+                default_sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                archive_indexer_did: None,
+                default_channel_space: default_space.clone(),
+                default_channel_id: Some("convo-coord".to_string()),
+                default_history_visibility: Some("shared".to_string()),
+                created_at: created_at.clone(),
+            },
+            categories: vec![
+                CategoryRecordDto {
+                    rkey: "cat-core".to_string(),
+                    name: "Core".to_string(),
+                    order: 100,
+                    collapsed_by_default: false,
+                    created_at: created_at.clone(),
+                },
+                CategoryRecordDto {
+                    rkey: "cat-streams".to_string(),
+                    name: "Streams".to_string(),
+                    order: 200,
+                    collapsed_by_default: false,
+                    created_at: created_at.clone(),
+                },
+            ],
+            channels: vec![
+                ChannelRecordDto {
+                    rkey: "ch-coord".to_string(),
+                    space_uri: default_space.clone(),
+                    channel_mode: "mls".to_string(),
+                    conversation_id: "convo-coord".to_string(),
+                    sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                    category_rkey: Some("cat-core".to_string()),
+                    name: "coord".to_string(),
+                    topic: Some("Agent coordination".to_string()),
+                    order: 100,
+                    history_policy: ChannelHistoryPolicy::Shared,
+                    rolling_days: None,
+                    post_policy: ChannelPostPolicy::AllMembers,
+                    invite_link_id: None,
+                    invite_secret: None,
+                    invite_mode: None,
+                    archived: false,
+                    created_at: created_at.clone(),
+                    binding_status: WorkspaceBindingStatus::Verified,
+                },
+                ChannelRecordDto {
+                    rkey: "ch-questions".to_string(),
+                    space_uri: default_space.clone(),
+                    channel_mode: "mls".to_string(),
+                    conversation_id: "convo-questions".to_string(),
+                    sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                    category_rkey: Some("cat-core".to_string()),
+                    name: "questions".to_string(),
+                    topic: Some("Decision queue".to_string()),
+                    order: 110,
+                    history_policy: ChannelHistoryPolicy::Shared,
+                    rolling_days: None,
+                    post_policy: ChannelPostPolicy::AdminsOnly,
+                    invite_link_id: None,
+                    invite_secret: None,
+                    invite_mode: None,
+                    archived: false,
+                    created_at: created_at.clone(),
+                    binding_status: WorkspaceBindingStatus::Verified,
+                },
+                ChannelRecordDto {
+                    rkey: "ch-raw".to_string(),
+                    space_uri: default_space,
+                    channel_mode: "mls".to_string(),
+                    conversation_id: "convo-raw".to_string(),
+                    sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                    category_rkey: Some("cat-streams".to_string()),
+                    name: "coord-raw".to_string(),
+                    topic: None,
+                    order: 200,
+                    history_policy: ChannelHistoryPolicy::Shared,
+                    rolling_days: None,
+                    post_policy: ChannelPostPolicy::AllMembers,
+                    invite_link_id: None,
+                    invite_secret: None,
+                    invite_mode: None,
+                    archived: false,
+                    created_at: created_at.clone(),
+                    binding_status: WorkspaceBindingStatus::Verified,
+                },
+                ChannelRecordDto {
+                    rkey: "ch-stewards".to_string(),
+                    space_uri: private_space,
+                    channel_mode: "mls".to_string(),
+                    conversation_id: "convo-unjoined".to_string(),
+                    sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                    category_rkey: Some("cat-core".to_string()),
+                    name: "stewards".to_string(),
+                    topic: None,
+                    order: 120,
+                    history_policy: ChannelHistoryPolicy::Shared,
+                    rolling_days: None,
+                    post_policy: ChannelPostPolicy::AdminsOnly,
+                    invite_link_id: None,
+                    invite_secret: None,
+                    invite_mode: None,
+                    archived: false,
+                    created_at,
+                    binding_status: WorkspaceBindingStatus::Verified,
+                },
+            ],
+        };
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        dispatch_app_event(&mut app, AppEvent::WorkspacesUpdated(vec![summary]), &tx).await;
+
+        // Starts in DirectMessages scope: DMs & private groups remain isolated & accessible.
+        assert_eq!(app.active_scope, app::ActiveWorkspaceScope::DirectMessages);
+        assert_eq!(app.visible_dm_convo_indices(), vec![0, 1]);
+        assert_eq!(app.dm_unread_count(), 2);
+        assert_eq!(app.workspace_unread_count(0), 1);
+
+        let dm_screen = screen_text(&app);
+        assert!(dm_screen.contains("DMs & Groups"));
+        assert!(dm_screen.contains("Alice DM"));
+        assert!(dm_screen.contains("Private Friends"));
+
+        // Alt+1 switches to Workspace(0) and focuses first joined channel (`#coord`).
+        dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::Char('1'), KeyModifiers::ALT),
+            &tx,
+        )
+        .await;
+        assert_eq!(app.active_scope, app::ActiveWorkspaceScope::Workspace(0));
+        assert_eq!(
+            app.active_conversation()
+                .map(|c| c.conversation_id.as_str()),
+            Some("convo-coord")
+        );
+
+        let ws_screen = screen_text(&app);
+        assert!(ws_screen.contains("Catbird Agents"));
+        assert!(ws_screen.contains("@agents.swan.place"));
+        assert!(ws_screen.contains("CORE"));
+        assert!(ws_screen.contains("STREAMS"));
+        assert!(ws_screen.contains("#coord"));
+        assert!(ws_screen.contains("questions"));
+        assert!(ws_screen.contains("[muted]"));
+        assert!(ws_screen.contains("stewards"));
+        assert!(ws_screen.contains("@Catbird Agents #coord"));
+
+        // Alt+Down / Tab walk strictly within joined workspace channels without leaking into DMs.
+        dispatch_app_event(&mut app, key_event(KeyCode::Down, KeyModifiers::ALT), &tx).await;
+        assert_eq!(
+            app.active_conversation()
+                .map(|c| c.conversation_id.as_str()),
+            Some("convo-questions")
+        );
+        dispatch_app_event(&mut app, key_event(KeyCode::Tab, KeyModifiers::NONE), &tx).await;
+        assert_eq!(
+            app.active_conversation()
+                .map(|c| c.conversation_id.as_str()),
+            Some("convo-raw")
+        );
+        dispatch_app_event(&mut app, key_event(KeyCode::Tab, KeyModifiers::NONE), &tx).await;
+        assert_eq!(
+            app.active_conversation()
+                .map(|c| c.conversation_id.as_str()),
+            Some("convo-coord")
+        );
+
+        // Collapsing Streams hides `#coord-raw` from workspace channel cycling.
+        assert!(app.toggle_category_collapse("cat-streams"));
+        assert_eq!(app.visible_workspace_channel_convo_indices(0), vec![2, 3]);
+        let collapsed_screen = screen_text(&app);
+        assert!(collapsed_screen.contains("▸ STREAMS"));
+
+        // Alt+0 switches straight back to DMs & private groups; Ctrl+W cycles back to Workspace(0).
+        dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::Char('0'), KeyModifiers::ALT),
+            &tx,
+        )
+        .await;
+        assert_eq!(app.active_scope, app::ActiveWorkspaceScope::DirectMessages);
+        assert_eq!(
+            app.active_conversation()
+                .map(|c| c.conversation_id.as_str()),
+            Some("convo-dm")
+        );
+        dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            &tx,
+        )
+        .await;
+        assert_eq!(app.active_scope, app::ActiveWorkspaceScope::Workspace(0));
+
+        // Narrow terminal renders cleanly without panic when workspace rail auto-hides.
+        let mut narrow = ratatui::Terminal::new(TestBackend::new(44, 16)).unwrap();
+        narrow.draw(|frame| widgets::render(frame, &app)).unwrap();
 
         db.close().await;
         let _ = std::fs::remove_dir_all(&root);

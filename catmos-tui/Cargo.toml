@@ -19,6 +19,7 @@ terminal-images = []
 
 [dependencies]
 catmos-core = { workspace = true }
+catbird-mls = { workspace = true }
 ratatui = "0.30.2"
 crossterm = "0.29.0"
 tokio = { workspace = true }

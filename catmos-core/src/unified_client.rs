@@ -2099,6 +2099,34 @@ impl CliUnifiedMlsClient {
         &self.sdk
     }
 
+    pub fn workspace_client(&self) -> catbird_mls::WorkspaceClient {
+        self.sdk.workspace_client()
+    }
+
+    /// Inspect locally decrypted `GroupMetadataV1.workspace_binding` for `conversation_id`, if any.
+    pub fn workspace_binding_info(
+        &self,
+        conversation_id: &str,
+    ) -> Option<catbird_mls::WorkspaceBinding> {
+        let row = self
+            .sdk
+            .get_group_metadata(conversation_id)
+            .ok()
+            .flatten()?;
+        if let Ok(meta) =
+            serde_json::from_str::<catbird_mls::metadata::GroupMetadataV1>(&row.metadata_json)
+        {
+            if let Some(binding) = meta.workspace_binding {
+                return Some(binding);
+            }
+        }
+        let val: serde_json::Value = serde_json::from_str(&row.metadata_json).ok()?;
+        let binding_val = val
+            .get("workspaceBinding")
+            .or_else(|| val.get("workspace_binding"))?;
+        serde_json::from_value(binding_val.clone()).ok()
+    }
+
     pub fn transport(&self) -> Arc<CliPlatformTransport> {
         Arc::clone(&self.transport)
     }

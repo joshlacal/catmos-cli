@@ -336,3 +336,143 @@ async fn mcp_queries_live_bridge_ipc_socket_when_available() {
     assert_eq!(payload["bridge_status"], "online");
     assert_eq!(payload["personas"][0]["persona"], "wren");
 }
+
+#[tokio::test]
+async fn mcp_inspect_convo_surfaces_workspace_binding_fields_offline_and_flat_nulls() {
+    use catmos::bridge::state::RoomWorkspaceBinding;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("bridge_state.db");
+    let missing_sock = dir.path().join("missing-bridge.sock");
+
+    let state = BridgeState::open(&db_path).unwrap();
+    // 1. Workspace-bound channel whose snapshot JSON omits workspace fields -> hydrated from `bridge_rooms`.
+    state
+        .upsert_room("coord", "summary", "convo-ws-coord", true)
+        .unwrap();
+    state
+        .set_room_workspace_binding(
+            "convo-ws-coord",
+            &RoomWorkspaceBinding {
+                workspace_did: "did:plc:wsagent001".into(),
+                channel_space_uri: "at:space/did:plc:wsagent001/blue.catbird.chat.channels/default"
+                    .into(),
+                channel_rkey: "3lch0001".into(),
+                category_rkey: Some("cat-core".into()),
+                category_name: Some("Core".into()),
+                conversation_kind: "channel".into(),
+                binding_status: "verified".into(),
+                muted: false,
+            },
+        )
+        .unwrap();
+    state
+        .write_convo_snapshot(
+            "convo-ws-coord",
+            "#coord",
+            &json!({
+                "convo_id": "convo-ws-coord",
+                "topic": "#coord",
+                "group_id": "grp-ws-1",
+                "epoch": 4,
+                "members": ["did:plc:ctl001", "did:plc:joshuno"],
+                "last_seq": 12
+            }),
+        )
+        .unwrap();
+
+    // 2. Flat group conversation -> workspace fields explicitly `null`.
+    state
+        .upsert_room("flat", "summary", "convo-flat-1", true)
+        .unwrap();
+    state
+        .write_convo_snapshot(
+            "convo-flat-1",
+            "#flat",
+            &json!({
+                "convo_id": "convo-flat-1",
+                "topic": "#flat",
+                "group_id": "grp-flat-1",
+                "epoch": 2,
+                "members": ["did:plc:ctl001"],
+                "last_seq": 3
+            }),
+        )
+        .unwrap();
+
+    let requests = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "mls_inspect_convo",
+                "arguments": { "convo": "#coord" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "mls_inspect_convo",
+                "arguments": { "convo": "#flat" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "mls_workspace_bootstrap",
+                "arguments": {}
+            }
+        }),
+    ];
+
+    let responses = run_mcp_session(&db_path, &missing_sock, &requests).await;
+    assert_eq!(responses.len(), 4);
+
+    // Strictly read-only: zero write tools added.
+    let tool_names: Vec<&str> = responses[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tool_names,
+        vec!["mls_health", "partridge_status", "mls_inspect_convo"]
+    );
+
+    // Workspace channel hydrated cleanly from `bridge_rooms`.
+    let ws_sc = &responses[1]["result"]["structuredContent"];
+    assert_eq!(ws_sc["bridge_status"], "bridge_offline");
+    assert_eq!(ws_sc["conversation_kind"], "channel");
+    assert_eq!(ws_sc["workspace_did"], "did:plc:wsagent001");
+    assert_eq!(
+        ws_sc["channel_space_uri"],
+        "at:space/did:plc:wsagent001/blue.catbird.chat.channels/default"
+    );
+    assert_eq!(ws_sc["channel_rkey"], "3lch0001");
+    assert_eq!(ws_sc["binding_status"], "verified");
+    assert_eq!(ws_sc["category_name"], "Core");
+    assert_eq!(ws_sc["muted"], false);
+
+    // Flat group returns `null` for all 4 workspace fields.
+    let flat_sc = &responses[2]["result"]["structuredContent"];
+    assert_eq!(flat_sc["conversation_kind"], "group");
+    assert!(flat_sc["workspace_did"].is_null());
+    assert!(flat_sc["channel_space_uri"].is_null());
+    assert!(flat_sc["channel_rkey"].is_null());
+    assert!(flat_sc["binding_status"].is_null());
+
+    // Any write-like tool name is rejected.
+    assert_eq!(responses[3]["error"]["code"], -32602);
+}

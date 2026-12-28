@@ -1,6 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use catbird_mls::metadata::{ChannelPostPolicy, WorkspaceBindingStatus};
+use catbird_mls::workspaces::{WorkspaceSummary, DEFAULT_CHANNELS_SKEY};
 use catmos_core::chat::service::ChatService;
 use catmos_core::types::{Conversation, Message};
 use catmos_core::unified_client::{
@@ -50,6 +52,56 @@ pub enum Screen {
     Chat,
     CommandPalette,
     NewConvo,
+}
+
+/// Active left-rail navigation scope in `catmos-tui` (`W1-8`, Spec §4.1).
+///
+/// DMs and private MLS groups remain accessible under `DirectMessages` alongside
+/// any chat-enabled Atmosphere Group workspaces (`Workspace(idx)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveWorkspaceScope {
+    #[default]
+    DirectMessages,
+    Workspace(usize),
+}
+
+/// Sidebar category state inside a workspace pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceCategoryItem {
+    pub rkey: String,
+    pub name: String,
+    pub order: i64,
+    pub collapsed: bool,
+}
+
+/// Sidebar `#channel` row state inside a workspace pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceChannelItem {
+    pub rkey: String,
+    pub space_uri: String,
+    pub conversation_id: String,
+    pub category_rkey: Option<String>,
+    pub name: String,
+    pub topic: Option<String>,
+    pub order: i64,
+    pub post_policy: ChannelPostPolicy,
+    pub unlisted: bool,
+    pub archived: bool,
+    pub muted: bool,
+    pub binding_status: WorkspaceBindingStatus,
+    pub joined: bool,
+}
+
+/// Chat-enabled Atmosphere Group workspace state rendered in the Workspace Rail and Channel Sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspacePaneState {
+    pub group_did: String,
+    pub handle: String,
+    pub display_name: String,
+    pub host_origin: String,
+    pub categories: Vec<WorkspaceCategoryItem>,
+    pub channels: Vec<WorkspaceChannelItem>,
+    pub host_unreachable: bool,
 }
 
 /// Central application state for the TUI.
@@ -119,6 +171,15 @@ pub struct App {
 
     /// Non-blocking peer re-pin proposal currently being inspected in the TUI.
     pub pending_repin_proposal: Option<PeerRepinProposalInfo>,
+
+    /// Discovered chat-enabled Atmosphere Group workspaces (`W1-8`).
+    pub workspaces: Vec<WorkspacePaneState>,
+
+    /// Selected Workspace Rail scope (`DirectMessages` vs `Workspace(idx)`).
+    pub active_scope: ActiveWorkspaceScope,
+
+    /// Explicit rail visibility toggle (rail also auto-shows whenever `workspaces` is non-empty).
+    pub workspace_rail_visible: bool,
 }
 
 impl App {
@@ -150,6 +211,9 @@ impl App {
             inline_security_notices: HashMap::new(),
             peer_key_changed_dids: Vec::new(),
             pending_repin_proposal: None,
+            workspaces: Vec::new(),
+            active_scope: ActiveWorkspaceScope::DirectMessages,
+            workspace_rail_visible: false,
         }
     }
 
@@ -466,6 +530,321 @@ impl App {
         self.conversations.get(self.active_convo)
     }
 
+    /// Replace discovered Atmosphere Group workspaces while preserving category collapse states
+    /// and the user's current rail scope (`W1-8`).
+    pub fn set_workspaces(&mut self, summaries: Vec<WorkspaceSummary>) {
+        let prev_collapsed: HashMap<(String, String), bool> = self
+            .workspaces
+            .iter()
+            .flat_map(|ws| {
+                ws.categories
+                    .iter()
+                    .map(|c| ((ws.group_did.clone(), c.rkey.clone()), c.collapsed))
+            })
+            .collect();
+        let prev_ws_did = match self.active_scope {
+            ActiveWorkspaceScope::Workspace(idx) => {
+                self.workspaces.get(idx).map(|ws| ws.group_did.clone())
+            }
+            ActiveWorkspaceScope::DirectMessages => None,
+        };
+        let joined_ids: HashSet<&str> = self
+            .conversations
+            .iter()
+            .map(|c| c.conversation_id.as_str())
+            .collect();
+
+        let mut next = Vec::with_capacity(summaries.len());
+        for ws in summaries {
+            let mut categories: Vec<WorkspaceCategoryItem> = ws
+                .categories
+                .into_iter()
+                .map(|c| {
+                    let collapsed = prev_collapsed
+                        .get(&(ws.group_did.clone(), c.rkey.clone()))
+                        .copied()
+                        .unwrap_or(c.collapsed_by_default);
+                    WorkspaceCategoryItem {
+                        rkey: c.rkey,
+                        name: c.name,
+                        order: c.order,
+                        collapsed,
+                    }
+                })
+                .collect();
+            categories.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+
+            let mut channels: Vec<WorkspaceChannelItem> = ws
+                .channels
+                .into_iter()
+                .map(|ch| {
+                    let unlisted = !ch.space_uri.ends_with(&format!("/{DEFAULT_CHANNELS_SKEY}"));
+                    let muted = ch.name.eq_ignore_ascii_case("coord-raw");
+                    let joined = joined_ids.contains(ch.conversation_id.as_str());
+                    WorkspaceChannelItem {
+                        rkey: ch.rkey,
+                        space_uri: ch.space_uri,
+                        conversation_id: ch.conversation_id,
+                        category_rkey: ch.category_rkey,
+                        name: ch.name,
+                        topic: ch.topic,
+                        order: ch.order,
+                        post_policy: ch.post_policy,
+                        unlisted,
+                        archived: ch.archived,
+                        muted,
+                        binding_status: ch.binding_status,
+                        joined,
+                    }
+                })
+                .collect();
+            channels.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+
+            next.push(WorkspacePaneState {
+                group_did: ws.group_did,
+                handle: ws.handle,
+                display_name: ws.display_name,
+                host_origin: ws.host_origin,
+                categories,
+                channels,
+                host_unreachable: false,
+            });
+        }
+
+        self.workspaces = next;
+        if let Some(prev_did) = prev_ws_did {
+            if let Some(new_idx) = self.workspaces.iter().position(|w| w.group_did == prev_did) {
+                self.active_scope = ActiveWorkspaceScope::Workspace(new_idx);
+            } else {
+                self.active_scope = ActiveWorkspaceScope::DirectMessages;
+            }
+        }
+    }
+
+    /// Re-sync `joined` markers on workspace channels after `self.conversations` refreshes.
+    pub fn sync_workspace_joined_flags(&mut self) {
+        let joined_ids: HashSet<&str> = self
+            .conversations
+            .iter()
+            .map(|c| c.conversation_id.as_str())
+            .collect();
+        for ws in &mut self.workspaces {
+            for ch in &mut ws.channels {
+                ch.joined = joined_ids.contains(ch.conversation_id.as_str());
+            }
+        }
+    }
+
+    /// Returns `true` when the Workspace Rail should be rendered beside the sidebar.
+    pub fn should_show_workspace_rail(&self) -> bool {
+        !self.workspaces.is_empty() || self.workspace_rail_visible
+    }
+
+    /// Returns `true` if `convo_id` belongs to any discovered workspace channel.
+    pub fn is_workspace_channel_convo(&self, convo_id: &str) -> bool {
+        self.workspaces
+            .iter()
+            .any(|ws| ws.channels.iter().any(|ch| ch.conversation_id == convo_id))
+    }
+
+    /// Returns the currently selected workspace, if `active_scope` is `Workspace(idx)`.
+    pub fn active_workspace(&self) -> Option<&WorkspacePaneState> {
+        match self.active_scope {
+            ActiveWorkspaceScope::Workspace(idx) => self.workspaces.get(idx),
+            ActiveWorkspaceScope::DirectMessages => None,
+        }
+    }
+
+    /// Returns workspace & channel metadata for the active conversation, if it is a channel.
+    pub fn active_channel_context(&self) -> Option<(&WorkspacePaneState, &WorkspaceChannelItem)> {
+        let active_id = self.active_conversation()?.conversation_id.as_str();
+        for ws in &self.workspaces {
+            if let Some(ch) = ws.channels.iter().find(|c| c.conversation_id == active_id) {
+                return Some((ws, ch));
+            }
+        }
+        None
+    }
+
+    /// Indices into `self.conversations` that belong to DMs & private groups (excluding
+    /// conversations bound to any workspace `#channel`).
+    pub fn visible_dm_convo_indices(&self) -> Vec<usize> {
+        if self.workspaces.is_empty() {
+            return (0..self.conversations.len()).collect();
+        }
+        self.conversations
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !self.is_workspace_channel_convo(&c.conversation_id))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Indices into `self.conversations` for joined, non-collapsed `#channels` inside workspace `ws_idx`,
+    /// ordered by category `order` then channel `order`.
+    pub fn visible_workspace_channel_convo_indices(&self, ws_idx: usize) -> Vec<usize> {
+        let Some(ws) = self.workspaces.get(ws_idx) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut emitted: HashSet<&str> = HashSet::new();
+
+        for cat in &ws.categories {
+            if cat.collapsed {
+                continue;
+            }
+            for ch in &ws.channels {
+                if ch.category_rkey.as_deref() == Some(cat.rkey.as_str()) {
+                    if let Some(idx) = self
+                        .conversations
+                        .iter()
+                        .position(|c| c.conversation_id == ch.conversation_id)
+                    {
+                        if emitted.insert(ch.conversation_id.as_str()) {
+                            out.push(idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Uncategorized channels (or channels whose category_rkey wasn't listed).
+        let known_cats: HashSet<&str> = ws.categories.iter().map(|c| c.rkey.as_str()).collect();
+        for ch in &ws.channels {
+            let uncategorized = ch
+                .category_rkey
+                .as_deref()
+                .is_none_or(|rk| !known_cats.contains(rk));
+            if uncategorized {
+                if let Some(idx) = self
+                    .conversations
+                    .iter()
+                    .position(|c| c.conversation_id == ch.conversation_id)
+                {
+                    if emitted.insert(ch.conversation_id.as_str()) {
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Aggregate unread count across DMs & private groups (shown on `[0] DMs` rail entry).
+    pub fn dm_unread_count(&self) -> u32 {
+        self.visible_dm_convo_indices()
+            .into_iter()
+            .filter_map(|i| self.conversations.get(i))
+            .map(|c| c.unread_count)
+            .sum()
+    }
+
+    /// Aggregate unread count across joined channels in workspace `ws_idx`.
+    pub fn workspace_unread_count(&self, ws_idx: usize) -> u32 {
+        let Some(ws) = self.workspaces.get(ws_idx) else {
+            return 0;
+        };
+        let ch_ids: HashSet<&str> = ws
+            .channels
+            .iter()
+            .map(|c| c.conversation_id.as_str())
+            .collect();
+        self.conversations
+            .iter()
+            .filter(|c| ch_ids.contains(c.conversation_id.as_str()))
+            .map(|c| c.unread_count)
+            .sum()
+    }
+
+    /// Switch the Workspace Rail back to DMs & Private Groups (`Alt+0`).
+    pub fn select_dm_scope(&mut self) {
+        self.active_scope = ActiveWorkspaceScope::DirectMessages;
+        let dm_indices = self.visible_dm_convo_indices();
+        if !dm_indices.is_empty() && !dm_indices.contains(&self.active_convo) {
+            self.select_conversation(dm_indices[0]);
+        }
+    }
+
+    /// Switch the Workspace Rail to workspace `idx` (`Alt+1`..`Alt+9`), focusing its first joined channel.
+    pub fn select_workspace(&mut self, idx: usize) {
+        if idx >= self.workspaces.len() {
+            return;
+        }
+        self.active_scope = ActiveWorkspaceScope::Workspace(idx);
+        let ch_indices = self.visible_workspace_channel_convo_indices(idx);
+        if !ch_indices.is_empty() && !ch_indices.contains(&self.active_convo) {
+            self.select_conversation(ch_indices[0]);
+        }
+    }
+
+    /// Cycle forward through `[DirectMessages, Workspace(0), Workspace(1), ...]`.
+    pub fn next_workspace(&mut self) {
+        if self.workspaces.is_empty() {
+            self.active_scope = ActiveWorkspaceScope::DirectMessages;
+            return;
+        }
+        match self.active_scope {
+            ActiveWorkspaceScope::DirectMessages => self.select_workspace(0),
+            ActiveWorkspaceScope::Workspace(idx) => {
+                if idx + 1 < self.workspaces.len() {
+                    self.select_workspace(idx + 1);
+                } else {
+                    self.select_dm_scope();
+                }
+            }
+        }
+    }
+
+    /// Cycle backward through `[DirectMessages, Workspace(0), Workspace(1), ...]`.
+    pub fn prev_workspace(&mut self) {
+        if self.workspaces.is_empty() {
+            self.active_scope = ActiveWorkspaceScope::DirectMessages;
+            return;
+        }
+        match self.active_scope {
+            ActiveWorkspaceScope::DirectMessages => {
+                self.select_workspace(self.workspaces.len() - 1);
+            }
+            ActiveWorkspaceScope::Workspace(0) => self.select_dm_scope(),
+            ActiveWorkspaceScope::Workspace(idx) => self.select_workspace(idx - 1),
+        }
+    }
+
+    /// Toggle collapse on a category inside the active workspace.
+    pub fn toggle_category_collapse(&mut self, category_rkey: &str) -> bool {
+        let ActiveWorkspaceScope::Workspace(ws_idx) = self.active_scope else {
+            return false;
+        };
+        let Some(ws) = self.workspaces.get_mut(ws_idx) else {
+            return false;
+        };
+        if let Some(cat) = ws.categories.iter_mut().find(|c| c.rkey == category_rkey) {
+            cat.collapsed = !cat.collapsed;
+            return true;
+        }
+        false
+    }
+
+    /// Select a specific `#channel` by `conversation_id` and focus its owning workspace.
+    pub fn select_workspace_channel(&mut self, convo_id: &str) -> bool {
+        let Some(convo_idx) = self
+            .conversations
+            .iter()
+            .position(|c| c.conversation_id == convo_id)
+        else {
+            return false;
+        };
+        if let Some(ws_idx) = self
+            .workspaces
+            .iter()
+            .position(|ws| ws.channels.iter().any(|ch| ch.conversation_id == convo_id))
+        {
+            self.active_scope = ActiveWorkspaceScope::Workspace(ws_idx);
+        }
+        self.select_conversation(convo_idx);
+        true
+    }
+
     /// Select a conversation by index and reset scroll/input state.
     pub fn select_conversation(&mut self, index: usize) {
         if index < self.conversations.len() {
@@ -477,17 +856,43 @@ impl App {
         }
     }
 
-    /// Move to the next conversation.
+    /// Move to the next visible conversation or `#channel` in the active rail scope.
     pub fn next_conversation(&mut self) {
-        if !self.conversations.is_empty() {
+        let visible = match self.active_scope {
+            ActiveWorkspaceScope::DirectMessages => self.visible_dm_convo_indices(),
+            ActiveWorkspaceScope::Workspace(ws_idx) => {
+                self.visible_workspace_channel_convo_indices(ws_idx)
+            }
+        };
+        if !visible.is_empty() {
+            let next_pos = visible
+                .iter()
+                .position(|&i| i == self.active_convo)
+                .map(|p| (p + 1) % visible.len())
+                .unwrap_or(0);
+            self.select_conversation(visible[next_pos]);
+        } else if !self.conversations.is_empty() {
             let next = (self.active_convo + 1) % self.conversations.len();
             self.select_conversation(next);
         }
     }
 
-    /// Move to the previous conversation.
+    /// Move to the previous visible conversation or `#channel` in the active rail scope.
     pub fn prev_conversation(&mut self) {
-        if !self.conversations.is_empty() {
+        let visible = match self.active_scope {
+            ActiveWorkspaceScope::DirectMessages => self.visible_dm_convo_indices(),
+            ActiveWorkspaceScope::Workspace(ws_idx) => {
+                self.visible_workspace_channel_convo_indices(ws_idx)
+            }
+        };
+        if !visible.is_empty() {
+            let prev_pos = visible
+                .iter()
+                .position(|&i| i == self.active_convo)
+                .map(|p| if p == 0 { visible.len() - 1 } else { p - 1 })
+                .unwrap_or(0);
+            self.select_conversation(visible[prev_pos]);
+        } else if !self.conversations.is_empty() {
             let prev = if self.active_convo == 0 {
                 self.conversations.len() - 1
             } else {

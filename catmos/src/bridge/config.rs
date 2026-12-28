@@ -386,12 +386,62 @@ pub struct RemotePeerConfig {
     pub did: String,
 }
 
+/// Canonical Atmosphere Group workspace category layout for `catmos bridge` (`W1-8`, Spec §4.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeWorkspaceCategorySpec {
+    pub name: String,
+    pub order: i64,
+    pub collapsed_by_default: bool,
+}
+
+/// Desired Atmosphere Group workspace member role specification (`W1-8`, Spec §4.3).
+///
+/// - `@josh.uno` (`owner_did`): `admin` steward (`bot = false`)
+/// - `ctl.swan.place`: `admin` steward (`bot = true`)
+/// - `wren`, `corvid`, `pipit`, `kestrel` (and remote peers): `member` (`bot = true`)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeWorkspaceMemberSpec {
+    pub did: String,
+    pub handle: String,
+    pub role: String,
+    pub bot: bool,
+}
+
+/// Canonical bridge workspace channel bootstrap descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeWorkspaceChannelBootstrap {
+    pub topic: &'static str,
+    pub lane: &'static str,
+    pub name: &'static str,
+    pub category_name: &'static str,
+    pub order: i64,
+    pub muted: bool,
+    pub description: &'static str,
+}
+
 /// Top-level configuration loaded from `~/.config/catmos/bridge.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeConfig {
     /// Exact ATProto DID (`did:plc:...`) of the human owner (`@josh.uno`).
     /// Only MLS messages verified from this DID may inject `sender_kind = "human"` into `ctl`.
     pub owner_did: String,
+    /// Optional Atmosphere Group DID (`did:plc:...` or `did:web:...`) enabling Space-backed
+    /// workspace channel mode (`blue.catbird.chat.{workspace,channels,channel}`).
+    ///
+    /// When `None`, `catmos bridge` preserves 100% existing flat MLS group behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_did: Option<String>,
+    /// When `true` alongside `workspace_did = Some(...)`, bootstrap the workspace's
+    /// `Core` / `Streams` / `Topics` categories and canonical `#coord`, `#questions`,
+    /// `#coord-raw` channels on startup if not yet bound.
+    #[serde(default)]
+    pub workspace_bootstrap: bool,
+    /// Optional explicit Atmosphere Group host origin (e.g. `https://groups.swan.place`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_host: Option<String>,
+    /// Optional explicit Atmosphere Group host service DID (e.g. `did:web:groups.swan.place`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_host_did: Option<String>,
     /// Path to local `ctl` Unix socket (`~/.ctl/ctl.sock`).
     #[serde(default = "default_ctl_socket_path")]
     pub ctl_socket: PathBuf,
@@ -422,6 +472,10 @@ impl Default for BridgeConfig {
     fn default() -> Self {
         Self {
             owner_did: String::new(),
+            workspace_did: None,
+            workspace_bootstrap: false,
+            workspace_host: None,
+            workspace_host_did: None,
             ctl_socket: default_ctl_socket_path(),
             state_db: default_state_db_path(),
             ipc_socket: default_ipc_socket_path(),
@@ -451,6 +505,35 @@ impl BridgeConfig {
                 "bridge config `owner_did` must be a valid ATProto DID (e.g. \"did:plc:...\")"
             );
         }
+        cfg.workspace_did = cfg
+            .workspace_did
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref ws_did) = cfg.workspace_did {
+            if !ws_did.starts_with("did:") {
+                anyhow::bail!(
+                    "bridge config `workspace_did` must be a valid ATProto DID (got {ws_did:?})"
+                );
+            }
+        }
+        cfg.workspace_host = cfg
+            .workspace_host
+            .take()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        cfg.workspace_host_did = cfg
+            .workspace_host_did
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref host_did) = cfg.workspace_host_did {
+            if !host_did.starts_with("did:") {
+                anyhow::bail!(
+                    "bridge config `workspace_host_did` must be a valid ATProto DID (got {host_did:?})"
+                );
+            }
+        }
         cfg.ctl_socket = expand_tilde(&cfg.ctl_socket);
         cfg.state_db = expand_tilde(&cfg.state_db);
         cfg.ipc_socket = expand_tilde(&cfg.ipc_socket);
@@ -475,6 +558,151 @@ impl BridgeConfig {
             }
         }
         Ok(cfg)
+    }
+
+    /// Returns `true` when Atmosphere Group workspace channel mode is active (`workspace_did` set).
+    pub fn is_workspace_mode(&self) -> bool {
+        self.workspace_did.is_some()
+    }
+
+    /// Canonical Categories for `catmos bridge` workspace mode (Spec §4.3):
+    /// - `Core` (order 100): `#coord`, `#questions`
+    /// - `Streams` (order 200): `#coord-raw` (muted)
+    /// - `Topics` (order 300): dynamic `#<topic>` channels
+    pub fn default_workspace_categories() -> Vec<BridgeWorkspaceCategorySpec> {
+        vec![
+            BridgeWorkspaceCategorySpec {
+                name: "Core".to_string(),
+                order: 100,
+                collapsed_by_default: false,
+            },
+            BridgeWorkspaceCategorySpec {
+                name: "Streams".to_string(),
+                order: 200,
+                collapsed_by_default: false,
+            },
+            BridgeWorkspaceCategorySpec {
+                name: "Topics".to_string(),
+                order: 300,
+                collapsed_by_default: false,
+            },
+        ]
+    }
+
+    /// Canonical channels bootstrapped when `workspace_did` is set and `workspace_bootstrap = true`.
+    pub fn canonical_workspace_channels() -> [BridgeWorkspaceChannelBootstrap; 3] {
+        [
+            BridgeWorkspaceChannelBootstrap {
+                topic: "coord",
+                lane: "summary",
+                name: "coord",
+                category_name: "Core",
+                order: 100,
+                muted: false,
+                description: "Catbird agent board plain-English coordination channel",
+            },
+            BridgeWorkspaceChannelBootstrap {
+                topic: "questions",
+                lane: "questions",
+                name: "questions",
+                category_name: "Core",
+                order: 110,
+                muted: false,
+                description: "Catbird agent board human decision queue",
+            },
+            BridgeWorkspaceChannelBootstrap {
+                topic: "coord",
+                lane: "raw",
+                name: "coord-raw",
+                category_name: "Streams",
+                order: 200,
+                muted: true,
+                description: "Catbird agent board raw coordination stream (muted by default)",
+            },
+        ]
+    }
+
+    /// Map a `(topic, lane)` pair to `(category_name, sort_order, muted)` in workspace mode.
+    pub fn category_for_room(topic: &str, lane: &str) -> (&'static str, i64, bool) {
+        match (topic, lane) {
+            ("coord", "raw") => ("Streams", 200, true),
+            ("coord", _) => ("Core", 100, false),
+            ("questions", _) => ("Core", 110, false),
+            _ => ("Topics", 300, false),
+        }
+    }
+
+    /// Compute the desired Atmosphere Group workspace member roles:
+    /// - `@josh.uno` (`owner_did`) and `ctl.swan.place` as `admin` stewards
+    /// - `wren`, `corvid`, `pipit`, `kestrel` (and remote peers) as `member` (`bot: true`)
+    pub fn workspace_member_specs(
+        &self,
+        persona_dids: &std::collections::HashMap<PersonaKind, String>,
+    ) -> Vec<BridgeWorkspaceMemberSpec> {
+        let mut specs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        if !self.owner_did.is_empty() && seen.insert(self.owner_did.clone()) {
+            specs.push(BridgeWorkspaceMemberSpec {
+                did: self.owner_did.clone(),
+                handle: "josh.uno".to_string(),
+                role: "admin".to_string(),
+                bot: false,
+            });
+        }
+
+        if let Some(ctl_did) = persona_dids
+            .get(&PersonaKind::Ctl)
+            .filter(|d| !d.is_empty())
+        {
+            if seen.insert(ctl_did.clone()) {
+                let handle = self
+                    .persona(PersonaKind::Ctl)
+                    .map(|p| p.handle.clone())
+                    .unwrap_or_else(|| PersonaKind::Ctl.default_handle().to_string());
+                specs.push(BridgeWorkspaceMemberSpec {
+                    did: ctl_did.clone(),
+                    handle,
+                    role: "admin".to_string(),
+                    bot: true,
+                });
+            }
+        }
+
+        for kind in [
+            PersonaKind::Wren,
+            PersonaKind::Corvid,
+            PersonaKind::Pipit,
+            PersonaKind::Kestrel,
+        ] {
+            if let Some(did) = persona_dids.get(&kind).filter(|d| !d.is_empty()) {
+                if seen.insert(did.clone()) {
+                    let handle = self
+                        .persona(kind)
+                        .map(|p| p.handle.clone())
+                        .unwrap_or_else(|| kind.default_handle().to_string());
+                    specs.push(BridgeWorkspaceMemberSpec {
+                        did: did.clone(),
+                        handle,
+                        role: "member".to_string(),
+                        bot: true,
+                    });
+                }
+            }
+        }
+
+        for peer in &self.remote_peers {
+            if !peer.did.is_empty() && seen.insert(peer.did.clone()) {
+                specs.push(BridgeWorkspaceMemberSpec {
+                    did: peer.did.clone(),
+                    handle: peer.handle.clone(),
+                    role: "member".to_string(),
+                    bot: true,
+                });
+            }
+        }
+
+        specs
     }
 
     /// Look up a configured remote peer by exact ATProto DID.
@@ -883,5 +1111,76 @@ did = "did:plc:5vtpgjdbz33ucgqoqmrlxsnf"
         );
 
         assert!(BridgeConfig::from_toml_str("owner_did = \"not-a-did\"").is_err());
+
+        // Workspace mode config parsing & validation.
+        assert!(!cfg.is_workspace_mode());
+        assert_eq!(cfg.workspace_did, None);
+        assert!(!cfg.workspace_bootstrap);
+
+        let ws_cfg = BridgeConfig::from_toml_str(
+            r#"
+owner_did = "did:plc:joshuno123456"
+workspace_did = "did:plc:catbirdagentsws111"
+workspace_bootstrap = true
+workspace_host = "https://groups.swan.place/"
+workspace_host_did = "did:web:groups.swan.place"
+"#,
+        )
+        .unwrap();
+        assert!(ws_cfg.is_workspace_mode());
+        assert_eq!(
+            ws_cfg.workspace_did.as_deref(),
+            Some("did:plc:catbirdagentsws111")
+        );
+        assert!(ws_cfg.workspace_bootstrap);
+        assert_eq!(
+            ws_cfg.workspace_host.as_deref(),
+            Some("https://groups.swan.place")
+        );
+        assert_eq!(
+            ws_cfg.workspace_host_did.as_deref(),
+            Some("did:web:groups.swan.place")
+        );
+
+        assert!(BridgeConfig::from_toml_str(
+            r#"
+owner_did = "did:plc:joshuno123456"
+workspace_did = "not-a-did"
+"#
+        )
+        .is_err());
+
+        assert_eq!(
+            BridgeConfig::category_for_room("coord", "summary"),
+            ("Core", 100, false)
+        );
+        assert_eq!(
+            BridgeConfig::category_for_room("questions", "questions"),
+            ("Core", 110, false)
+        );
+        assert_eq!(
+            BridgeConfig::category_for_room("coord", "raw"),
+            ("Streams", 200, true)
+        );
+        assert_eq!(
+            BridgeConfig::category_for_room("catbird-ios", "summary"),
+            ("Topics", 300, false)
+        );
+
+        let mut pdids = std::collections::HashMap::new();
+        for kind in PersonaKind::ALL {
+            pdids.insert(kind, format!("did:plc:{}", kind.as_str()));
+        }
+        let member_specs = ws_cfg.workspace_member_specs(&pdids);
+        assert_eq!(member_specs.len(), 6);
+        assert_eq!(member_specs[0].role, "admin");
+        assert!(!member_specs[0].bot);
+        assert_eq!(member_specs[1].handle, "ctl.swan.place");
+        assert_eq!(member_specs[1].role, "admin");
+        assert!(member_specs[1].bot);
+        for spec in &member_specs[2..] {
+            assert_eq!(spec.role, "member");
+            assert!(spec.bot);
+        }
     }
 }

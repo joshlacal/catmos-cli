@@ -28,7 +28,7 @@ toml = "0.9.8"
 dirs = "7.0.0"
 uuid = { version = "1.29.0", features = ["v4"] }
 chrono = "0.4.45"
-rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
 async-trait = "0.1.92"
 
 [dev-dependencies]

@@ -184,6 +184,55 @@ impl RunningBridge {
         }
     }
 
+    async fn start_workspace(
+        ctl_sock: PathBuf,
+        workspace_did: &str,
+        workspace_bootstrap: bool,
+    ) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir for workspace bridge");
+        let state_db = dir.path().join("bridge_state.db");
+        let ipc_sock = dir.path().join("bridge.sock");
+
+        let cfg = BridgeConfig {
+            owner_did: OWNER_DID.to_string(),
+            workspace_did: Some(workspace_did.to_string()),
+            workspace_bootstrap,
+            workspace_host: Some("https://groups.swan.place".to_string()),
+            workspace_host_did: Some("did:web:groups.swan.place".to_string()),
+            ctl_socket: ctl_sock,
+            state_db: state_db.clone(),
+            ipc_socket: ipc_sock.clone(),
+            summary_wait_secs: 2,
+            burst_limit_per_min: 6,
+            ..Default::default()
+        };
+
+        let state = Arc::new(BridgeState::open(&state_db).expect("open bridge_state.db"));
+        let port = Arc::new(MockMlsBridgePort::new());
+        let runtime = BridgeRuntime::new(cfg, state.clone(), port.clone());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(async move { runtime.run(shutdown_rx).await });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !ipc_sock.exists() {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("bridge.sock did not appear at {}", ipc_sock.display());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        Self {
+            _dir: dir,
+            state_db,
+            ipc_sock,
+            state,
+            port,
+            shutdown_tx,
+            task,
+        }
+    }
+
     async fn stop(self) -> tempfile::TempDir {
         let _ = self.shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
@@ -890,10 +939,23 @@ async fn e2e_mls_dogfood_dedup_tasks_and_zero_error_loop() {
         .starts_with("[mls-dogfood] StaleCoordinates persona=corvid"));
 
     // Real `ctl` MUST contain EXACTLY ONE deduplicated task with the second occurrence in `notes`.
-    let tasks = cli
-        .call("bridge-e2e-harness", op_json("task_list", json!({})))
-        .await
-        .unwrap();
+    let mut tasks = json!([]);
+    let note_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < note_deadline {
+        tasks = cli
+            .call("bridge-e2e-harness", op_json("task_list", json!({})))
+            .await
+            .unwrap();
+        let has_note = tasks
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|t| t["notes"].as_str())
+            .is_some_and(|n| n.contains("StaleCoordinates"));
+        if has_note {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
     let tasks_arr = tasks.as_array().unwrap();
     assert_eq!(
         tasks_arr.len(),
@@ -1215,4 +1277,590 @@ async fn e2e_remote_peer_owl_federation_zero_echo_no_questions_and_dynamic_invit
     );
 
     bridge.stop().await;
+}
+
+/// Pinned Review Focus #5 E2E test (`W1-8`, Spec §4.3):
+/// Proves BOTH:
+/// 1. 100% flat-group fallback when `workspace_did` is `None` (zero workspace bootstrap, zero echo,
+///    `mls_inspect_convo` reports `null` workspace fields and `conversation_kind = "group"`).
+/// 2. Full Atmosphere Group workspace mode when `workspace_did` is `Some(...)`:
+///    - Categories `Core` (100: `#coord`, `#questions`), `Streams` (200: `#coord-raw` muted),
+///      and `Topics` (300: dynamic `#<topic>` channels in `channels/default` with `conversationKind = "channel"`
+///      and two-way `workspaceBinding`).
+///    - `@josh.uno` + `ctl.swan.place` as `admin` stewards; `wren`/`corvid`/`pipit`/`kestrel` as `member` (`bot: true`).
+///    - Excluded topics (`events`, `remote-exec`, `answers`, `mls-debug`, `[mls-dogfood]`),
+///      secret redaction, UUIDv4 outbox + rotated ID dedup, sole `ctl.swan.place` ingress with `owner_did` verification,
+///      and ZERO echo loops.
+///    - Read-only `catmos mcp` `mls_inspect_convo` surfaces `workspace_did`, `channel_space_uri`, `channel_rkey`,
+///      and `binding_status` both online (live IPC) and offline (SQLite WAL), with ZERO write tools.
+#[tokio::test]
+async fn test_bridge_workspace_mode_zero_echo_and_flat_fallback() {
+    // ── Part A: Flat Fallback (`workspace_did = None`) ──────────────────
+    {
+        let ctl = IsolatedCtlDaemon::start().await;
+        let bridge = RunningBridge::start(ctl.sock_path.clone()).await;
+        let cli = ctl.client();
+
+        assert!(
+            bridge.port.bootstrapped_workspaces().is_empty(),
+            "flat mode must never bootstrap a workspace"
+        );
+        assert!(
+            bridge.port.created_channels().is_empty(),
+            "flat mode must never create workspace channels"
+        );
+
+        // Dynamic topic in flat mode uses `create_group` (NOT `create_workspace_channel`).
+        let flat_post = cli
+            .call(
+                "corvid-mls",
+                op_json(
+                    "post",
+                    json!({"topic": "flat-topic", "body": "flat group message"}),
+                ),
+            )
+            .await
+            .unwrap();
+        let flat_msg_id = flat_post["id"].as_i64().unwrap();
+        cli.call(
+            "ctl-translate",
+            op_json(
+                "translation_put",
+                json!({"msg_id": flat_msg_id, "plain_text": "Flat group message."}),
+            ),
+        )
+        .await
+        .unwrap();
+
+        wait_until(Duration::from_secs(4), || {
+            bridge.port.created_groups().len() == 1
+        })
+        .await;
+        assert!(bridge.port.created_channels().is_empty());
+        let flat_convo_id = bridge.port.created_groups()[0].convo_id.clone();
+        wait_until(Duration::from_secs(4), || {
+            !bridge.port.sent_in_convo(&flat_convo_id).is_empty()
+        })
+        .await;
+
+        // iPhone reply in flat mode -> enters ctl and NEVER echoes back to MLS.
+        let coord_before = bridge.port.sent_in_convo("convo-coord").len();
+        bridge
+            .port
+            .emit_inbound(InboundMlsEvent::Message(InboundMlsMessage {
+                convo_id: "convo-coord".into(),
+                message_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+                sender_did: Some(OWNER_DID.into()),
+                plaintext: "flat mode zero echo check".into(),
+                epoch: 1,
+                seq: 1,
+            }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(bridge.port.sent_in_convo("convo-coord").len(), coord_before);
+
+        // `catmos mcp` in flat mode returns null workspace fields and refuses write tools.
+        let bin = env!("CARGO_BIN_EXE_catmos");
+        let mut child = TokioCommand::new(bin)
+            .args([
+                "mcp",
+                "--state-db",
+                bridge.state_db.to_str().unwrap(),
+                "--ipc-socket",
+                bridge.ipc_sock.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn catmos mcp (flat)");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+        let inspect_flat = send_mcp_rpc(
+            &mut stdin,
+            &mut lines,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "mls_inspect_convo", "arguments": {"convo": "#coord"}}}),
+        )
+        .await;
+        let flat_sc = &inspect_flat["result"]["structuredContent"];
+        assert_eq!(flat_sc["bridge_status"], "online");
+        assert_eq!(flat_sc["conversation_kind"], "group");
+        assert!(flat_sc["workspace_did"].is_null());
+        assert!(flat_sc["channel_space_uri"].is_null());
+        assert!(flat_sc["channel_rkey"].is_null());
+        assert!(flat_sc["binding_status"].is_null());
+
+        drop(stdin);
+        let _ = child.wait().await;
+        bridge.stop().await;
+    }
+
+    // ── Part B: Atmosphere Group Workspace Mode ─────────────────────────
+    const WORKSPACE_DID: &str = "did:plc:catbirdagentsws111";
+    let expected_space_uri = format!("at:space/{WORKSPACE_DID}/blue.catbird.chat.channels/default");
+
+    let ctl = IsolatedCtlDaemon::start().await;
+    let bridge = RunningBridge::start_workspace(ctl.sock_path.clone(), WORKSPACE_DID, true).await;
+    let cli = ctl.client();
+
+    // 1. Verify workspace bootstrap: Categories Core(100), Streams(200), Topics(300),
+    //    admin stewards (@josh.uno + ctl.swan.place), member bots (wren/corvid/pipit/kestrel),
+    //    and canonical channels `#coord`, `#questions`, `#coord-raw` (muted).
+    let bootstrapped = bridge.port.bootstrapped_workspaces();
+    assert_eq!(bootstrapped.len(), 1);
+    let ws = &bootstrapped[0];
+    assert_eq!(ws.workspace_did, WORKSPACE_DID);
+    let cat_triples: Vec<(&str, i64)> = ws
+        .categories
+        .iter()
+        .map(|c| (c.name.as_str(), c.order))
+        .collect();
+    assert_eq!(
+        cat_triples,
+        vec![("Core", 100), ("Streams", 200), ("Topics", 300)]
+    );
+
+    let owner_role = ws
+        .member_roles
+        .iter()
+        .find(|m| m.did == OWNER_DID)
+        .expect("owner role");
+    assert_eq!(owner_role.role, "admin");
+    assert!(!owner_role.bot);
+
+    let ctl_role = ws
+        .member_roles
+        .iter()
+        .find(|m| m.did == bridge.port.persona_did(PersonaKind::Ctl))
+        .expect("ctl role");
+    assert_eq!(ctl_role.role, "admin");
+    assert!(ctl_role.bot);
+
+    for bird in [
+        PersonaKind::Wren,
+        PersonaKind::Corvid,
+        PersonaKind::Pipit,
+        PersonaKind::Kestrel,
+    ] {
+        let role = ws
+            .member_roles
+            .iter()
+            .find(|m| m.did == bridge.port.persona_did(bird))
+            .expect("bird role");
+        assert_eq!(role.role, "member");
+        assert!(role.bot);
+    }
+
+    assert!(
+        bridge.port.created_groups().is_empty(),
+        "workspace mode must create Space-backed channels, not flat groups"
+    );
+    let initial_channels = bridge.port.created_channels();
+    assert_eq!(initial_channels.len(), 3);
+    let ch_coord = initial_channels
+        .iter()
+        .find(|c| c.name == "coord")
+        .expect("#coord channel")
+        .clone();
+    let ch_questions = initial_channels
+        .iter()
+        .find(|c| c.name == "questions")
+        .expect("#questions channel")
+        .clone();
+    let ch_raw = initial_channels
+        .iter()
+        .find(|c| c.name == "coord-raw")
+        .expect("#coord-raw channel")
+        .clone();
+
+    assert_eq!(ch_coord.category_name, "Core");
+    assert_eq!(ch_coord.channel_space_uri, expected_space_uri);
+    assert_eq!(ch_coord.conversation_kind, "channel");
+    assert_eq!(ch_coord.binding_status, "verified");
+    assert!(!ch_coord.muted);
+
+    assert_eq!(ch_questions.category_name, "Core");
+    assert_eq!(ch_questions.channel_space_uri, expected_space_uri);
+    assert!(!ch_questions.muted);
+
+    assert_eq!(ch_raw.category_name, "Streams");
+    assert_eq!(ch_raw.channel_space_uri, expected_space_uri);
+    assert!(ch_raw.muted, "#coord-raw must be muted by default");
+
+    // 2. Redaction + UUIDv4 outbox + rotated ID dedup + zero echo in workspace channels.
+    cli.call(
+        "claude-fleet-followup",
+        op_json(
+            "claim",
+            json!({"path": "/Users/josh/Developer/Catbird+Petrel/Catbird", "ttl_secs": 3600}),
+        ),
+    )
+    .await
+    .unwrap();
+    let rotated_id = uuid::Uuid::new_v4().hyphenated().to_string();
+    bridge.port.script_next_send_rotated_id(rotated_id.clone());
+
+    let coord_post = cli
+        .call(
+            "claude-fleet-followup",
+            op_json(
+                "post",
+                json!({
+                    "topic": "coord",
+                    "body": "workspace green ghp_1234567890abcdef1234567890abcdef1234"
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    let coord_msg_id = coord_post["id"].as_i64().unwrap();
+    wait_until(Duration::from_secs(4), || {
+        !bridge.port.sent_in_convo(&ch_raw.convo_id).is_empty()
+    })
+    .await;
+    let raw_sent = &bridge.port.sent_in_convo(&ch_raw.convo_id)[0];
+    assert_eq!(raw_sent.persona, PersonaKind::Wren);
+    assert!(!raw_sent.text.contains("ghp_1234"));
+    assert!(raw_sent.text.contains("[REDACTED]"));
+    assert_eq!(raw_sent.delivered_msg_id, rotated_id);
+    assert!(bridge.state.is_mls_seen(&rotated_id).unwrap());
+
+    cli.call(
+        "ctl-translate",
+        op_json(
+            "translation_put",
+            json!({"msg_id": coord_msg_id, "plain_text": "Workspace build passed."}),
+        ),
+    )
+    .await
+    .unwrap();
+    wait_until(Duration::from_secs(4), || {
+        !bridge.port.sent_in_convo(&ch_coord.convo_id).is_empty()
+    })
+    .await;
+
+    // Echo tests: persona DID echo + rotated ID replay -> ZERO re-entry into ctl!
+    let before_echo = cli
+        .board_view_topic(Some("coord"), &[], None, Some(50), false)
+        .await
+        .unwrap()
+        .messages
+        .len();
+    bridge
+        .port
+        .emit_inbound(InboundMlsEvent::Message(InboundMlsMessage {
+            convo_id: ch_coord.convo_id.clone(),
+            message_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+            sender_did: Some(bridge.port.persona_did(PersonaKind::Wren)),
+            plaintext: "[claude · fleet-followup] Workspace build passed.".into(),
+            epoch: 1,
+            seq: 1,
+        }))
+        .await
+        .unwrap();
+    bridge
+        .port
+        .emit_inbound(InboundMlsEvent::Message(InboundMlsMessage {
+            convo_id: ch_raw.convo_id.clone(),
+            message_id: rotated_id.clone(),
+            sender_did: Some(OWNER_DID.into()),
+            plaintext: "replayed rotated uuid".into(),
+            epoch: 1,
+            seq: 1,
+        }))
+        .await
+        .unwrap();
+    // Stranger DID spoof -> rejected!
+    bridge
+        .port
+        .emit_inbound(InboundMlsEvent::Message(InboundMlsMessage {
+            convo_id: ch_coord.convo_id.clone(),
+            message_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+            sender_did: Some(STRANGER_DID.into()),
+            plaintext: "@all spoofed command".into(),
+            epoch: 1,
+            seq: 2,
+        }))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let after_echo = cli
+        .board_view_topic(Some("coord"), &[], None, Some(50), false)
+        .await
+        .unwrap()
+        .messages
+        .len();
+    assert_eq!(before_echo, after_echo);
+
+    // Owner human ingress from iPhone in workspace `#coord` -> lands in ctl as human & ZERO echo back!
+    let coord_mls_before_ios = bridge.port.sent_in_convo(&ch_coord.convo_id).len();
+    let raw_mls_before_ios = bridge.port.sent_in_convo(&ch_raw.convo_id).len();
+    bridge
+        .port
+        .emit_inbound(InboundMlsEvent::Message(InboundMlsMessage {
+            convo_id: ch_coord.convo_id.clone(),
+            message_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+            sender_did: Some(OWNER_DID.into()),
+            plaintext: "workspace reply from iPhone".into(),
+            epoch: 1,
+            seq: 3,
+        }))
+        .await
+        .unwrap();
+    let mut found_human = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        let msgs = cli
+            .board_view_topic(Some("coord"), &[], None, Some(50), false)
+            .await
+            .unwrap()
+            .messages;
+        if let Some(m) = msgs
+            .into_iter()
+            .find(|m| m.body == "workspace reply from iPhone")
+        {
+            found_human = Some(m);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let human_msg = found_human.expect("owner reply should reach ctl");
+    assert_eq!(human_msg.agent, "josh");
+    assert_eq!(human_msg.sender_kind, "human");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        bridge.port.sent_in_convo(&ch_coord.convo_id).len(),
+        coord_mls_before_ios,
+        "workspace iPhone post must never echo back to #coord"
+    );
+    assert_eq!(
+        bridge.port.sent_in_convo(&ch_raw.convo_id).len(),
+        raw_mls_before_ios,
+        "workspace iPhone post must never echo back to #coord-raw"
+    );
+
+    // 3. Excluded topics (`events`, `remote-exec`, `answers`, `mls-debug`, `[mls-dogfood]`)
+    //    must NEVER create workspace channels or echo `[mls-dogfood]`!
+    let ask = cli
+        .call(
+            "corvid-mls",
+            op_json(
+                "ask",
+                json!({"question": "Enable workspace channels?", "default": "yes"}),
+            ),
+        )
+        .await
+        .unwrap();
+    let q_id = ask["id"].as_i64().unwrap();
+    wait_until(Duration::from_secs(4), || {
+        bridge
+            .port
+            .sent_in_convo(&ch_questions.convo_id)
+            .iter()
+            .any(|m| m.text.contains(&format!("q#{q_id}")))
+    })
+    .await;
+    bridge
+        .port
+        .emit_inbound(InboundMlsEvent::Message(InboundMlsMessage {
+            convo_id: ch_questions.convo_id.clone(),
+            message_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+            sender_did: Some(OWNER_DID.into()),
+            plaintext: "approve".into(),
+            epoch: 1,
+            seq: 4,
+        }))
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(4), || {
+        !bridge.port.reactions().is_empty()
+    })
+    .await;
+
+    for (topic, body) in [
+        ("remote-exec", "cmd run"),
+        ("mls-debug", "epoch mismatch"),
+        ("coord", "[mls-dogfood] suppressed diagnostic"),
+    ] {
+        cli.call(
+            "corvid-mls",
+            op_json("post", json!({"topic": topic, "body": body})),
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        bridge.port.created_channels().len(),
+        3,
+        "excluded topics must never create workspace channels"
+    );
+    assert!(bridge
+        .port
+        .sent_messages()
+        .iter()
+        .all(|m| !m.text.contains("[mls-dogfood]")));
+
+    // 4. Dynamic `#<topic>` creates a Space-backed channel in `Topics` (order 300) + `channels/default`.
+    let dyn_post = cli
+        .call(
+            "agy-ios",
+            op_json(
+                "post",
+                json!({"topic": "catbird-ios", "body": "wired workspace rail"}),
+            ),
+        )
+        .await
+        .unwrap();
+    let dyn_msg_id = dyn_post["id"].as_i64().unwrap();
+    cli.call(
+        "ctl-translate",
+        op_json(
+            "translation_put",
+            json!({"msg_id": dyn_msg_id, "plain_text": "Wired the workspace rail."}),
+        ),
+    )
+    .await
+    .unwrap();
+
+    wait_until(Duration::from_secs(4), || {
+        bridge.port.created_channels().len() == 4
+    })
+    .await;
+    assert!(bridge.port.created_groups().is_empty());
+    let ch_dyn = bridge.port.created_channels()[3].clone();
+    assert_eq!(ch_dyn.name, "catbird-ios");
+    assert_eq!(ch_dyn.category_name, "Topics");
+    assert_eq!(ch_dyn.category_rkey.as_deref(), Some("cat-topics"));
+    assert_eq!(ch_dyn.channel_space_uri, expected_space_uri);
+    assert_eq!(ch_dyn.conversation_kind, "channel");
+    assert_eq!(ch_dyn.binding_status, "verified");
+    assert!(!ch_dyn.muted);
+
+    // Owner joins `#catbird-ios` -> triggers one-time catch-up recap + refreshes telemetry snapshots.
+    bridge
+        .port
+        .emit_inbound(InboundMlsEvent::MemberJoined {
+            convo_id: ch_dyn.convo_id.clone(),
+            member_did: OWNER_DID.to_string(),
+        })
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(4), || {
+        bridge
+            .port
+            .sent_in_convo(&ch_dyn.convo_id)
+            .iter()
+            .any(|m| m.text.contains("Catch-up recap for #catbird-ios"))
+    })
+    .await;
+    wait_until(Duration::from_secs(4), || {
+        bridge
+            .state
+            .read_convo_snapshot("#catbird-ios")
+            .ok()
+            .flatten()
+            .is_some()
+    })
+    .await;
+
+    // 5. Read-only `catmos mcp` surfaces `workspace_did`, `channel_space_uri`, `channel_rkey`,
+    //    and `binding_status` both online (live IPC) and offline (SQLite WAL), with ZERO write tools.
+    let state_db = bridge.state_db.clone();
+    let ipc_sock = bridge.ipc_sock.clone();
+    let bin = env!("CARGO_BIN_EXE_catmos");
+    let mut child = TokioCommand::new(bin)
+        .args([
+            "mcp",
+            "--state-db",
+            state_db.to_str().unwrap(),
+            "--ipc-socket",
+            ipc_sock.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn catmos mcp (workspace)");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    let tools_resp = send_mcp_rpc(
+        &mut stdin,
+        &mut lines,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+    )
+    .await;
+    let tool_names: Vec<&str> = tools_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tool_names,
+        vec!["mls_health", "partridge_status", "mls_inspect_convo"]
+    );
+
+    let refused = send_mcp_rpc(
+        &mut stdin,
+        &mut lines,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mls_create_channel", "arguments": {"name": "forged"}}}),
+    )
+    .await;
+    assert_eq!(refused["error"]["code"], -32602);
+
+    let live_inspect_dyn = send_mcp_rpc(
+        &mut stdin,
+        &mut lines,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mls_inspect_convo", "arguments": {"convo": "#catbird-ios"}}}),
+    )
+    .await;
+    let dyn_sc = &live_inspect_dyn["result"]["structuredContent"];
+    assert_eq!(dyn_sc["bridge_status"], "online");
+    assert_eq!(dyn_sc["found"], true);
+    assert_eq!(dyn_sc["conversation_kind"], "channel");
+    assert_eq!(dyn_sc["workspace_did"], WORKSPACE_DID);
+    assert_eq!(dyn_sc["channel_space_uri"], expected_space_uri);
+    assert_eq!(dyn_sc["channel_rkey"], ch_dyn.channel_rkey);
+    assert_eq!(dyn_sc["binding_status"], "verified");
+    assert_eq!(dyn_sc["category_name"], "Topics");
+    assert_eq!(dyn_sc["muted"], false);
+
+    let live_inspect_raw = send_mcp_rpc(
+        &mut stdin,
+        &mut lines,
+        &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "mls_inspect_convo", "arguments": {"convo": "#coord-raw"}}}),
+    )
+    .await;
+    let raw_sc = &live_inspect_raw["result"]["structuredContent"];
+    assert_eq!(raw_sc["workspace_did"], WORKSPACE_DID);
+    assert_eq!(raw_sc["channel_space_uri"], expected_space_uri);
+    assert_eq!(raw_sc["channel_rkey"], ch_raw.channel_rkey);
+    assert_eq!(raw_sc["binding_status"], "verified");
+    assert_eq!(raw_sc["category_name"], "Streams");
+    assert_eq!(raw_sc["muted"], true);
+
+    // Stop bridge -> verify offline SQLite WAL fallback still returns workspace binding fields.
+    let _keep_dir = bridge.stop().await;
+    wait_until(Duration::from_secs(3), || !Path::new(&ipc_sock).exists()).await;
+
+    let offline_inspect_dyn = send_mcp_rpc(
+        &mut stdin,
+        &mut lines,
+        &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "mls_inspect_convo", "arguments": {"convo": "#catbird-ios"}}}),
+    )
+    .await;
+    let off_sc = &offline_inspect_dyn["result"]["structuredContent"];
+    assert_eq!(off_sc["bridge_status"], "bridge_offline");
+    assert_eq!(off_sc["source"], "sqlite_snapshot");
+    assert_eq!(off_sc["workspace_did"], WORKSPACE_DID);
+    assert_eq!(off_sc["channel_space_uri"], expected_space_uri);
+    assert_eq!(off_sc["channel_rkey"], ch_dyn.channel_rkey);
+    assert_eq!(off_sc["binding_status"], "verified");
+
+    drop(stdin);
+    let _ = child.wait().await;
 }
