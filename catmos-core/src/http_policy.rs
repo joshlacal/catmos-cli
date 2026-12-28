@@ -8,7 +8,7 @@
 //! - Bounded, UTF-8-safe error snippet truncation for `CatmosError::Xrpc`.
 //! - Strict `https://` scheme validation for remote endpoints, permitting
 //!   `http://` only for explicit loopback hosts (`127.0.0.1`, `::1`, `localhost`)
-//!   when loopback mode is explicitly enabled.
+//!   when loopback mode is enabled.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
@@ -173,11 +173,14 @@ pub(crate) fn truncate_error_snippet(body: &[u8], max_bytes: usize) -> String {
 }
 
 /// Default loopback HTTP allowance for transports that do not specify one
-/// explicitly: strictly disabled (`false`) in production builds, enabled in
-/// unit tests (`cfg!(test)`) so existing loopback test harnesses continue to
-/// work without weakening remote host validation.
+/// explicitly: permits `http://` ONLY for explicit loopback hosts
+/// (`127.0.0.1`, `::1`, `localhost`) so local gateways and release-binary
+/// qualification harnesses (e.g. `scripts/qualify-packaged-session.py`) work
+/// consistently with `GroupHostConfig::parse`, while strictly enforcing
+/// `https://` for all remote hosts. Transports with stricter requirements
+/// (such as `CabAuth`) explicitly pass `allow_loopback = false`.
 pub(crate) const fn default_allow_loopback() -> bool {
-    cfg!(test)
+    true
 }
 
 /// Return `true` only when `url` targets an explicit loopback host
