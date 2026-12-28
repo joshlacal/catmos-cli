@@ -1792,4 +1792,68 @@ mod tui_event_tests {
         html.push_str("</pre></body></html>");
         std::fs::write(out, html).expect("write synthetic terminal preview");
     }
+
+    #[tokio::test]
+    async fn sidebar_renders_avatar_via_render_inline_when_description_empty() {
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let suffix = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-avatar-test-{}-{suffix}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir test root");
+
+        let db = Arc::new(
+            Database::open(
+                &root.join("tui-avatar-test.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .expect("open db"),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: "did:plc:z72i7hdynmk6r22z27h6tvur".to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock-session".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+
+        let mut convo = sample_convo("avatar-room");
+        convo.description = None;
+        convo.avatar_bytes = Some(vec![0x89, b'P', b'N', b'G']);
+        convo.avatar_content_type = Some("image/png".to_string());
+
+        let expected = widgets::avatar::render_inline(
+            convo.avatar_bytes.as_deref(),
+            convo.avatar_content_type.as_deref(),
+        )
+        .expect("non-empty avatar bytes should render");
+
+        let mut app = App::new(service, true, false);
+        app.conversations = vec![convo];
+
+        let rendered = screen_text(&app);
+        if !expected.starts_with("\x1b_G") {
+            assert!(
+                rendered.contains(&expected),
+                "sidebar should render avatar::render_inline output {expected:?}, got:\n{rendered}"
+            );
+        }
+
+        // Empty avatar bytes should not render a stale placeholder.
+        app.conversations[0].avatar_bytes = Some(Vec::new());
+        let rendered_empty = screen_text(&app);
+        assert!(
+            !rendered_empty.contains("[avatar"),
+            "empty avatar bytes should not render placeholder"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

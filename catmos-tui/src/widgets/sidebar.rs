@@ -75,7 +75,10 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                     (Some(desc), _) if !desc.is_empty() => {
                         Some(truncate_for_sidebar(desc, area.width as usize))
                     }
-                    (_, true) => Some("[avatar]".to_string()),
+                    (_, true) => crate::widgets::avatar::render_inline(
+                        convo.avatar_bytes.as_deref(),
+                        convo.avatar_content_type.as_deref(),
+                    ),
                     _ => None,
                 };
                 if let Some(detail) = detail_text {

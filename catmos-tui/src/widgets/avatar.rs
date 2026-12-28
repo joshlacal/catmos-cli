@@ -19,8 +19,6 @@
 //! richer renderer (resizing, cell-aware placement) is a follow-up that
 //! can plug into the same gate without touching the storage layer.
 
-#![allow(dead_code)]
-
 /// Detected terminal image protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AvatarProtocol {
@@ -83,31 +81,7 @@ pub fn render_inline(bytes: Option<&[u8]>, content_type: Option<&str>) -> Option
 
     #[cfg(not(feature = "terminal-images"))]
     {
-        let _ = content_type;
         Some(placeholder_label(content_type))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn placeholder_label_contains_content_type() {
-        assert_eq!(placeholder_label(Some("image/png")), "[avatar image/png]");
-        assert_eq!(placeholder_label(None), "[avatar]");
-        assert_eq!(placeholder_label(Some("")), "[avatar]");
-    }
-
-    #[test]
-    fn render_inline_returns_none_for_empty_bytes() {
-        assert!(render_inline(None, None).is_none());
-        assert!(render_inline(Some(&[]), None).is_none());
-    }
-
-    #[test]
-    fn render_inline_returns_some_for_nonempty_bytes() {
-        assert!(render_inline(Some(&[1, 2, 3]), Some("image/png")).is_some());
     }
 }
 
@@ -144,4 +118,27 @@ fn render_kitty(bytes: &[u8], content_type: Option<&str>) -> String {
         i = end;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_label_contains_content_type() {
+        assert_eq!(placeholder_label(Some("image/png")), "[avatar image/png]");
+        assert_eq!(placeholder_label(None), "[avatar]");
+        assert_eq!(placeholder_label(Some("")), "[avatar]");
+    }
+
+    #[test]
+    fn render_inline_returns_none_for_empty_bytes() {
+        assert!(render_inline(None, None).is_none());
+        assert!(render_inline(Some(&[]), None).is_none());
+    }
+
+    #[test]
+    fn render_inline_returns_some_for_nonempty_bytes() {
+        assert!(render_inline(Some(&[1, 2, 3]), Some("image/png")).is_some());
+    }
 }
