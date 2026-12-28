@@ -3,8 +3,9 @@
 //! All live MLS group state, epoch progression, recovery, and Partridge sync
 //! execute inside `catbird_mls::client::CatbirdMlsClient` (`crate::unified_client`).
 
+#[cfg(any(test, feature = "fixture-storage"))]
 use sha2::{Digest, Sha256};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::error::{CatmosError, Result};
 
@@ -57,11 +58,12 @@ pub fn atproto_proxy_header_value() -> String {
 
 /// Get or create a 64-character hex encryption key for the local `catmos.db` SQLCipher store.
 ///
-/// Fails closed when the OS keyring is unavailable unless `CATMOS_TEST_KEYCHAIN_FALLBACK`
-/// is explicitly set in tests.
+/// Fails closed when the OS keyring is unavailable. In test and `fixture-storage`
+/// builds only, `CATMOS_TEST_KEYCHAIN_FALLBACK` selects a deterministic test key.
 pub fn get_or_create_db_key(did: &str) -> Result<String> {
+    #[cfg(any(test, feature = "fixture-storage"))]
     if std::env::var_os("CATMOS_TEST_KEYCHAIN_FALLBACK").is_some() {
-        warn!("CATMOS_TEST_KEYCHAIN_FALLBACK active, using deterministic test DB key");
+        tracing::warn!("CATMOS_TEST_KEYCHAIN_FALLBACK active, using deterministic test DB key");
         return Ok(derive_key_from_did(did));
     }
     let service = "catmos-mls-db";
@@ -97,6 +99,7 @@ fn generate_random_hex_key() -> String {
     hex::encode(bytes)
 }
 
+#[cfg(any(test, feature = "fixture-storage"))]
 fn derive_key_from_did(did: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(did.as_bytes());
