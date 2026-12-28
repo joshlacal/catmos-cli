@@ -1,0 +1,101 @@
+name: CI
+
+# Fast Linux verification and scheduled dependency audit for catmos-cli:
+#   1. Blocking `cargo-audit` against `.cargo/audit.toml` (also runs daily on schedule).
+#   2. Locked sibling checkout, formatting (`cargo fmt --check`), Clippy
+#      (`cargo clippy --locked --all-targets -- -D warnings`), and full unit tests
+#      (`cargo test --locked`).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '47 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit:
+    name: Dependency security audit (cargo-audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CARGO_AUDIT_VERSION: '0.23.0'
+      CARGO_AUDIT_SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install checksum-verified cargo-audit
+        run: |
+          set -euo pipefail
+          name="cargo-audit-x86_64-unknown-linux-musl-v$CARGO_AUDIT_VERSION"
+          curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/cargo-audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$CARGO_AUDIT_VERSION/$name.tgz"
+          echo "$CARGO_AUDIT_SHA256  $RUNNER_TEMP/cargo-audit.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
+      - name: Run cargo-audit against .cargo/audit.toml
+        run: cargo-audit audit --file Cargo.lock
+
+  verify:
+    name: Format, Clippy, and unit tests (Linux)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: catmos-cli
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: catmos-cli
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Check out and verify locked siblings
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/package-native.py checkout
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: catmos-cli
+          shared-key: ci-verify
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check Clippy lints
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run unit tests
+        # The two `golden_50_cli_conformance_*` tests require the unpublished
+        # sibling `../catbird-sim/fixtures/golden_50/` checkout, so skip only
+        # those two tests in public CI while running the full workspace suite.
+        run: cargo test --locked -- --skip golden_50_cli_conformance_
