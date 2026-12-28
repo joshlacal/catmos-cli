@@ -1,0 +1,2 @@
+# Pinned Python dependencies for CI verification scripts (e.g. scripts/qualify-packaged-session.py).
+cryptography==46.0.3
