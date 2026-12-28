@@ -1,10 +1,12 @@
 name: CI
 
-# Fast Linux verification and scheduled dependency audit for catmos-cli:
+# Dependency security audit and locked sibling checks for catmos-cli:
 #   1. Blocking `cargo-audit` against `.cargo/audit.toml` (also runs daily on schedule).
-#   2. Locked sibling checkout, formatting (`cargo fmt --check`), Clippy
-#      (`cargo clippy --locked --all-targets -- -D warnings`), and full unit tests
-#      (`cargo test --locked`).
+#   2. Locked sibling provenance/pin verification (`scripts/package-native.py checkout`
+#      and `scripts/check-canonical-sibling-deps.sh`).
+# Full Linux Rust verification (`cargo fmt`, `cargo clippy`, `cargo test`) and
+# native packaging/qualification are handled separately (coordinated with #30 and #31)
+# to avoid duplicating Linux verification jobs.
 
 on:
   push:
@@ -21,11 +23,6 @@ permissions:
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
-
-env:
-  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
-  CARGO_INCREMENTAL: '0'
-  CARGO_TERM_COLOR: always
 
 jobs:
   audit:
@@ -53,11 +50,11 @@ jobs:
       - name: Run cargo-audit against .cargo/audit.toml
         run: cargo-audit audit --file Cargo.lock
 
-  verify:
-    name: Format, Clippy, and unit tests (Linux)
+  locked-siblings:
+    name: Locked sibling checks
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: catmos-cli
@@ -76,26 +73,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/package-native.py checkout
 
-      - name: Install Rust toolchain
+      - name: Verify canonical sibling dependencies
         run: |
-          set -euo pipefail
-          rustup toolchain install
-          rustc --version
-          cargo --version
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: catmos-cli
-          shared-key: ci-verify
-
-      - name: Check formatting
-        run: cargo fmt --check
-
-      - name: Check Clippy lints
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Run unit tests
-        # The two `golden_50_cli_conformance_*` tests require the unpublished
-        # sibling `../catbird-sim/fixtures/golden_50/` checkout, so skip only
-        # those two tests in public CI while running the full workspace suite.
-        run: cargo test --locked -- --skip golden_50_cli_conformance_
+          bash scripts/check-canonical-sibling-deps.sh
+          bash scripts/test/check-canonical-sibling-deps-test.sh
