@@ -279,6 +279,8 @@ struct MockDsState {
     send_counters: std::collections::BTreeMap<(String, String, String, u64, u64), u64>,
     omit_next_control_receipt: bool,
     enrollment_requires_approval: bool,
+    fail_approve_device: bool,
+    approve_device_calls: Vec<String>,
     reject_diagnostic_reads: bool,
     receipt_sk: p256::ecdsa::SigningKey,
 }
@@ -298,6 +300,8 @@ impl MockDsState {
             send_counters: std::collections::BTreeMap::new(),
             omit_next_control_receipt: false,
             enrollment_requires_approval: false,
+            fail_approve_device: false,
+            approve_device_calls: Vec::new(),
             reject_diagnostic_reads: false,
             conversations: std::collections::BTreeMap::new(),
             receipt_sk,
@@ -492,12 +496,43 @@ impl CliPlatformTransport {
     }
 
     #[cfg(test)]
-    fn new_mock(supports_spaces: bool, offline_archive_for_test: bool) -> Self {
+    pub(crate) fn new_mock(supports_spaces: bool, offline_archive_for_test: bool) -> Self {
         let mut transport = Self::new();
         transport.offline_spaces_probe_override = Some(supports_spaces);
         transport.mock_space_store = Some(Mutex::new(MockDsState::new()));
         transport.offline_archive_for_test = offline_archive_for_test;
         transport
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mock_enrollment_requires_approval(&self, required: bool) {
+        self.mock_space_store
+            .as_ref()
+            .expect("mock state")
+            .lock()
+            .expect("mock state lock")
+            .enrollment_requires_approval = required;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mock_fail_approve_device(&self, fail: bool) {
+        self.mock_space_store
+            .as_ref()
+            .expect("mock state")
+            .lock()
+            .expect("mock state lock")
+            .fail_approve_device = fail;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_approve_device_calls(&self) -> Vec<String> {
+        self.mock_space_store
+            .as_ref()
+            .expect("mock state")
+            .lock()
+            .expect("mock state lock")
+            .approve_device_calls
+            .clone()
     }
 
     #[cfg(test)]
@@ -725,11 +760,16 @@ impl CliPlatformTransport {
             let did = decode_query_param(query, "did").unwrap_or_default();
             let col = decode_query_param(query, "collection").unwrap_or_default();
             let rkey = decode_query_param(query, "rkey").unwrap_or_default();
-            if let Some(val) = state
+            if state
                 .pds_records
-                .get(&(did.clone(), col.clone(), rkey.clone()))
+                .contains_key(&(did.clone(), col.clone(), rkey.clone()))
             {
-                let (_, dagcbor) = mock_record_cid_and_dagcbor(val)?;
+                let mut repo_records: Vec<(String, Vec<u8>)> = Vec::new();
+                for ((_, c, rk), val) in state.pds_records.iter().filter(|((r, _, _), _)| r == &did)
+                {
+                    let (_, dagcbor) = mock_record_cid_and_dagcbor(val)?;
+                    repo_records.push((format!("{c}/{rk}"), dagcbor));
+                }
                 let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
                     &mock_did_p256_secret(&did),
                     "#atproto",
@@ -737,7 +777,7 @@ impl CliPlatformTransport {
                 let (_, car_bytes) = catbird_mls::labyrinth::repo_proof::build_repo_proof_car_v1(
                     &did,
                     "3lb2zzzzzzzzz",
-                    &[(format!("{col}/{rkey}"), dagcbor)],
+                    &repo_records,
                     &signing_key,
                 )
                 .map_err(|e| MLSError::Internal(format!("build mock CARv1 proof: {e}")))?;
@@ -1153,13 +1193,36 @@ impl CliPlatformTransport {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
-            if let Some(dev) = state.enrolled_devices.get_mut(&(did, target)) {
-                dev["status"] = serde_json::json!("active");
+            state.approve_device_calls.push(target.clone());
+            if state.fail_approve_device {
+                return Ok(PlatformHttpResponse {
+                    status: 409,
+                    headers: Vec::new(),
+                    body: b"{\"error\":\"TargetKeyMismatch\"}".to_vec(),
+                });
             }
+            let device = if let Some(dev) = state.enrolled_devices.get_mut(&(did, target.clone())) {
+                dev["status"] = serde_json::json!("active");
+                dev["verificationTier"] = serde_json::json!("verified");
+                dev.clone()
+            } else {
+                serde_json::json!({
+                    "deviceId": target,
+                    "keyId": body["targetKeyId"],
+                    "signaturePublicKey": body["targetSignaturePublicKey"],
+                    "authGeneration": body["targetAuthGeneration"],
+                    "status": "active",
+                    "verificationTier": "verified",
+                })
+            };
             return Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: b"{\"status\":\"active\"}".to_vec(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "device": device,
+                    "status": "active",
+                }))
+                .unwrap_or_default(),
             });
         }
 
@@ -1985,6 +2048,23 @@ impl CliUnifiedMlsClient {
             "https://swan.place".to_string(),
             Arc::new(CliPlatformKeyStore::new_in_memory()),
             Arc::new(CliPlatformTransport::new_mock(pds_supports_spaces, false)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_for_testing_with_transport(
+        storage_root: PathBuf,
+        account_did: &str,
+        transport: Arc<CliPlatformTransport>,
+    ) -> anyhow::Result<Self> {
+        Self::open_inner(
+            storage_root,
+            account_did,
+            "did:web:chat.catbird.blue".to_string(),
+            "https://chat.catbird.blue".to_string(),
+            "https://swan.place".to_string(),
+            Arc::new(CliPlatformKeyStore::new_in_memory()),
+            transport,
         )
     }
 
