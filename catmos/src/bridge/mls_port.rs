@@ -16,14 +16,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, RwLock};
 
-use catbird_mls::metadata::{ChannelHistoryPolicy, ChannelPostPolicy};
+use catbird_mls::metadata::{
+    verify_two_way_workspace_binding, ChannelHistoryPolicy, ChannelPostPolicy,
+    WorkspaceBindingStatus, WorkspaceSpaceRecordObservation, WORKSPACE_CHANNELS_SPACE_TYPE,
+};
 use catbird_mls::workspaces::{
-    channels_space_uri, CreateChannelInput, EnableChannelsInput, JoinChannelInput,
+    channels_space_uri, CreateChannelInput, EnableChannelsInput, JoinChannelInput, WorkspaceClient,
     DEFAULT_CHANNELS_SKEY,
 };
 use catmos_core::auth::cab::CabAuth;
 use catmos_core::auth::AuthMethod;
 use catmos_core::chat::{ChatService, WsEvent};
+use catmos_core::groups::GroupHostConfig;
 use catmos_core::mls::{get_or_create_db_key_for, KEY_PACKAGE_TARGET, MLS_CIPHER_SUITE};
 use catmos_core::storage::aliases::AliasStore;
 use catmos_core::storage::config::{Config, ProfileContext};
@@ -288,6 +292,49 @@ struct LivePersonaSession {
     telemetry: Arc<Mutex<LivePersonaTelemetry>>,
 }
 
+/// Resolve an explicit `workspace_host` / `workspace_host_did` config override via
+/// [`GroupHostConfig::parse`], deriving `did:web:<host>` when `workspace_host` is supplied
+/// without an explicit `workspace_host_did`.
+pub fn resolve_workspace_host_override(
+    host_origin_override: Option<&str>,
+    host_did_override: Option<&str>,
+) -> Result<Option<(String, String)>> {
+    let explicit_origin = host_origin_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_did = host_did_override.map(str::trim).filter(|s| !s.is_empty());
+    let Some(raw_origin) = explicit_origin else {
+        return Ok(None);
+    };
+    let parsed = GroupHostConfig::parse(raw_origin, explicit_did)
+        .map_err(|e| anyhow!("invalid workspace_host `{raw_origin}`: {e}"))?;
+    Ok(Some((
+        parsed.origin.as_str().trim_end_matches('/').to_string(),
+        parsed.service_did,
+    )))
+}
+
+fn resolve_bridge_workspace_host(
+    ws_client: &WorkspaceClient,
+    ws_did: &str,
+    host_origin_override: Option<&str>,
+    host_did_override: Option<&str>,
+) -> Result<(String, String)> {
+    if let Some(pair) = resolve_workspace_host_override(host_origin_override, host_did_override)? {
+        return Ok(pair);
+    }
+    let resolved = ws_client
+        .host_transport()
+        .resolve_group_host(ws_did)
+        .map_err(|e| anyhow!("resolve workspace host for {ws_did}: {e}"))?;
+    let host_did = host_did_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(resolved.host_did);
+    Ok((resolved.host_origin, host_did))
+}
+
 /// Live single-process 5-persona MLS + Partridge host built on `catmos-core::ProfileContext`.
 pub struct LiveMlsBridgePort {
     sessions: HashMap<PersonaKind, Arc<LivePersonaSession>>,
@@ -506,56 +553,191 @@ impl MlsBridgePort for LiveMlsBridgePort {
         let host_origin_opt = host_origin_override.map(ToString::to_string);
         let host_did_opt = host_did_override.map(ToString::to_string);
         let desired_cats = desired_categories.to_vec();
+
+        // Hydrate known MLS conversation memberships from `ctl.swan.place` so fresh-DB
+        // workspace attach knows `owner_joined` accurately and never emits spurious recaps.
+        let mut known_convos = ctl_sess.service.conversations().await;
+        if known_convos.is_empty() {
+            if let Ok(fetched) = ctl_sess.service.fetch_conversations().await {
+                known_convos = fetched;
+            }
+        }
+        let members_by_convo: HashMap<String, Vec<String>> = known_convos
+            .into_iter()
+            .map(|c| {
+                (
+                    c.conversation_id,
+                    c.members.into_iter().map(|m| m.user_did).collect(),
+                )
+            })
+            .collect();
+
         let u = Arc::clone(&unified);
         let (host_origin, host_did, categories, existing_channels) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let ws_client = u.workspace_client();
-                let (host_origin, host_did) = match (host_origin_opt, host_did_opt) {
-                    (Some(origin), Some(did)) => (origin, did),
-                    _ => {
-                        let resolved = ws_client
-                            .host_transport()
-                            .resolve_group_host(&ws_did)
-                            .map_err(|e| anyhow!("resolve workspace host for {ws_did}: {e}"))?;
-                        (resolved.host_origin, resolved.host_did)
-                    }
-                };
+                let (host_origin, host_did) = resolve_bridge_workspace_host(
+                    &ws_client,
+                    &ws_did,
+                    host_origin_opt.as_deref(),
+                    host_did_opt.as_deref(),
+                )?;
                 let _ = u
                     .sdk()
                     .cache_workspace_host_hint(&ws_did, &host_origin, &host_did);
 
-                let existing_ws = ws_client
-                    .list_workspaces()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|w| w.group_did == ws_did);
+                // Query the resolved `(host_origin, host_did)` directly instead of
+                // `list_workspaces()` (which queries PDS `authParticipate` + `plc.directory`
+                // and would ignore local/BYO `workspace_host` overrides or swallow errors).
+                let ht = ws_client.host_transport();
+                let existing_cfg = ht
+                    .read_workspace_config(&host_origin, &host_did, &ws_did)
+                    .map_err(|e| {
+                        anyhow!(
+                            "read workspace config for {ws_did} on {host_origin}: {e}"
+                        )
+                    })?;
 
-                let ws_summary = match existing_ws {
-                    Some(ws) => ws,
-                    None if bootstrap_if_missing => ws_client
-                        .enable_channels_for_group(EnableChannelsInput {
-                            group_did: ws_did.clone(),
-                            host_origin: host_origin.clone(),
-                            host_did: host_did.clone(),
-                            default_sequencer_did: u.home_ds_did(),
-                            archive_indexer_did: None,
-                            default_history_visibility: Some(ChannelHistoryPolicy::Shared),
-                        })
-                        .map_err(|e| anyhow!("enable_channels_for_group for {ws_did}: {e}"))?,
+                let (mut resolved_categories, discovered_channels) = match existing_cfg {
+                    Some(cfg) => {
+                        let cats: Vec<BootstrappedWorkspaceCategory> = ht
+                            .read_categories(&host_origin, &host_did, &ws_did)
+                            .map_err(|e| {
+                                anyhow!(
+                                    "read workspace categories for {ws_did} on {host_origin}: {e}"
+                                )
+                            })?
+                            .into_iter()
+                            .map(|(rkey, c)| BootstrappedWorkspaceCategory {
+                                name: c.name,
+                                rkey,
+                                order: c.order,
+                            })
+                            .collect();
+
+                        let mut space_uris = std::collections::BTreeSet::new();
+                        space_uris.insert(cfg.default_channel_space.clone());
+                        if let Ok(group_resp) = ht.get_group(&host_origin, &host_did, &ws_did) {
+                            for sp in group_resp.spaces.unwrap_or_default() {
+                                if sp.space_type.as_str() == WORKSPACE_CHANNELS_SPACE_TYPE {
+                                    space_uris.insert(sp.uri.as_str().to_owned());
+                                }
+                            }
+                        }
+
+                        let local_seq_by_convo: HashMap<String, String> = u
+                            .sdk()
+                            .list_conversations(None, 2_000)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|c| {
+                                let seq_did = if c.sequencer_did.is_empty() {
+                                    u.home_ds_did()
+                                } else {
+                                    c.sequencer_did
+                                };
+                                (c.conversation_id, seq_did)
+                            })
+                            .collect();
+
+                        let mut channels = Vec::new();
+                        for space_uri in space_uris {
+                            let recs = ht
+                                .read_channels_in_space(
+                                    &host_origin,
+                                    &host_did,
+                                    &ws_did,
+                                    &space_uri,
+                                )
+                                .map_err(|e| {
+                                    anyhow!(
+                                        "read channels in {space_uri} on {host_origin}: {e}"
+                                    )
+                                })?;
+                            for (rkey, rec) in recs {
+                                if rec.archived.unwrap_or(false) {
+                                    continue;
+                                }
+                                let local_binding = u.workspace_binding_info(&rec.conversation_id);
+                                let status = match local_binding {
+                                    Some(ref binding) => {
+                                        let local_seq = local_seq_by_convo
+                                            .get(&rec.conversation_id)
+                                            .cloned()
+                                            .unwrap_or_else(|| u.home_ds_did());
+                                        verify_two_way_workspace_binding(
+                                            &rec.conversation_id,
+                                            &local_seq,
+                                            Some(binding),
+                                            Some("admin"),
+                                            WorkspaceSpaceRecordObservation::Found {
+                                                group_did: &ws_did,
+                                                channel_space_uri: &space_uri,
+                                                channel_rkey: &rkey,
+                                                record_conversation_id: &rec.conversation_id,
+                                                record_sequencer_did: &rec.sequencer_did,
+                                            },
+                                        )
+                                    }
+                                    None => WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
+                                        reason: "channel not yet joined locally; two-way binding pending join".into(),
+                                    },
+                                };
+                                channels.push((
+                                    rec.conversation_id,
+                                    space_uri.clone(),
+                                    rkey,
+                                    rec.category_rkey,
+                                    rec.name,
+                                    format_binding_status(&status),
+                                ));
+                            }
+                        }
+                        (cats, channels)
+                    }
+                    None if bootstrap_if_missing => {
+                        let ws_summary = ws_client
+                            .enable_channels_for_group(EnableChannelsInput {
+                                group_did: ws_did.clone(),
+                                host_origin: host_origin.clone(),
+                                host_did: host_did.clone(),
+                                default_sequencer_did: u.home_ds_did(),
+                                archive_indexer_did: None,
+                                default_history_visibility: Some(ChannelHistoryPolicy::Shared),
+                            })
+                            .map_err(|e| {
+                                anyhow!("enable_channels_for_group for {ws_did}: {e}")
+                            })?;
+                        let cats = ws_summary
+                            .categories
+                            .into_iter()
+                            .map(|c| BootstrappedWorkspaceCategory {
+                                name: c.name,
+                                rkey: c.rkey,
+                                order: c.order,
+                            })
+                            .collect();
+                        let chans = ws_summary
+                            .channels
+                            .into_iter()
+                            .filter(|ch| !ch.archived)
+                            .map(|ch| {
+                                (
+                                    ch.conversation_id,
+                                    ch.space_uri,
+                                    ch.rkey,
+                                    ch.category_rkey,
+                                    ch.name,
+                                    format_binding_status(&ch.binding_status),
+                                )
+                            })
+                            .collect();
+                        (cats, chans)
+                    }
                     None => bail!(
                         "workspace {ws_did} does not have `blue.catbird.chat.workspace/self` initialized (set `workspace_bootstrap = true` or run `catmos group workspace enable-channels`)"
                     ),
                 };
-
-                let mut resolved_categories: Vec<BootstrappedWorkspaceCategory> = ws_summary
-                    .categories
-                    .iter()
-                    .map(|c| BootstrappedWorkspaceCategory {
-                        name: c.name.clone(),
-                        rkey: c.rkey.clone(),
-                        order: c.order,
-                    })
-                    .collect();
 
                 if bootstrap_if_missing {
                     for spec in &desired_cats {
@@ -591,27 +773,34 @@ impl MlsBridgePort for LiveMlsBridgePort {
                     .iter()
                     .map(|c| (c.rkey.as_str(), c.name.as_str()))
                     .collect();
-                let existing_channels: Vec<BoundWorkspaceChannel> = ws_summary
-                    .channels
-                    .iter()
-                    .filter(|ch| !ch.archived)
-                    .map(|ch| BoundWorkspaceChannel {
-                        convo_id: ch.conversation_id.clone(),
-                        workspace_did: ws_did.clone(),
-                        channel_space_uri: ch.space_uri.clone(),
-                        channel_rkey: ch.rkey.clone(),
-                        category_rkey: ch.category_rkey.clone(),
-                        category_name: ch
-                            .category_rkey
-                            .as_deref()
-                            .and_then(|rk| cat_name_by_rkey.get(rk).copied())
-                            .map(ToString::to_string),
-                        name: ch.name.clone(),
-                        conversation_kind: "channel".to_string(),
-                        binding_status: format_binding_status(&ch.binding_status),
-                        muted: ch.name.eq_ignore_ascii_case("coord-raw"),
-                        members: Vec::new(),
-                    })
+                let existing_channels: Vec<BoundWorkspaceChannel> = discovered_channels
+                    .into_iter()
+                    .map(
+                        |(convo_id, space_uri, rkey, category_rkey, name, binding_status)| {
+                            let category_name = category_rkey
+                                .as_deref()
+                                .and_then(|rk| cat_name_by_rkey.get(rk).copied())
+                                .map(ToString::to_string);
+                            let muted = name.eq_ignore_ascii_case("coord-raw");
+                            let members = members_by_convo
+                                .get(&convo_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            BoundWorkspaceChannel {
+                                convo_id,
+                                workspace_did: ws_did.clone(),
+                                channel_space_uri: space_uri,
+                                channel_rkey: rkey,
+                                category_rkey,
+                                category_name,
+                                name,
+                                conversation_kind: "channel".to_string(),
+                                binding_status,
+                                muted,
+                                members,
+                            }
+                        },
+                    )
                     .collect();
 
                 Ok((host_origin, host_did, resolved_categories, existing_channels))
@@ -657,21 +846,12 @@ impl MlsBridgePort for LiveMlsBridgePort {
         let u = Arc::clone(&unified);
         let (dto, host_origin, host_did) = tokio::task::spawn_blocking(move || -> Result<_> {
             let ws_client = u.workspace_client();
-            let (host_origin, host_did) = match (req_cloned.host_origin, req_cloned.host_did) {
-                (Some(origin), Some(did)) => (origin, did),
-                _ => {
-                    let resolved = ws_client
-                        .host_transport()
-                        .resolve_group_host(&req_cloned.workspace_did)
-                        .map_err(|e| {
-                            anyhow!(
-                                "resolve workspace host for {}: {e}",
-                                req_cloned.workspace_did
-                            )
-                        })?;
-                    (resolved.host_origin, resolved.host_did)
-                }
-            };
+            let (host_origin, host_did) = resolve_bridge_workspace_host(
+                &ws_client,
+                &req_cloned.workspace_did,
+                req_cloned.host_origin.as_deref(),
+                req_cloned.host_did.as_deref(),
+            )?;
             let _ = u.sdk().cache_workspace_host_hint(
                 &req_cloned.workspace_did,
                 &host_origin,
@@ -987,7 +1167,10 @@ impl MlsBridgePort for LiveMlsBridgePort {
                             Some(binding.group_did),
                             Some(binding.channel_space_uri),
                             Some(binding.channel_rkey),
-                            Some("verified".to_string()),
+                            // Local `GroupMetadataV1.workspace_binding` alone is NOT two-way Space
+                            // verification; leave `None` so persisted Space-verified `room.binding_status`
+                            // (including `unverified`, `channel_unlinked`, `host_unreachable`) surfaces truthfully.
+                            None,
                         ),
                         None => (Some("group".to_string()), None, None, None, None),
                     }
@@ -1579,8 +1762,10 @@ impl MockMlsBridgePort {
         let mut g = self.inner.lock().unwrap();
         let display = format!("#{}", channel.name.trim_start_matches('#'));
         g.topic_by_convo.insert(channel.convo_id.clone(), display);
-        g.members_by_convo
-            .insert(channel.convo_id.clone(), channel.members.clone());
+        if !channel.members.is_empty() || !g.members_by_convo.contains_key(&channel.convo_id) {
+            g.members_by_convo
+                .insert(channel.convo_id.clone(), channel.members.clone());
+        }
         g.epoch_by_convo
             .entry(channel.convo_id.clone())
             .or_insert(1);
@@ -1590,6 +1775,40 @@ impl MockMlsBridgePort {
             .entry(channel.workspace_did.clone())
             .or_default()
             .push(channel);
+    }
+
+    /// Seed a live MLS snapshot whose local `GroupMetadataV1.workspace_binding` is populated
+    /// while `binding_status` is `None` (matching `LiveMlsBridgePort::collect_convo_snapshots`).
+    pub fn seed_convo_local_workspace_metadata_without_status(
+        &self,
+        convo_id: &str,
+        topic: &str,
+        workspace_did: &str,
+        channel_space_uri: &str,
+        channel_rkey: &str,
+        members: Vec<String>,
+    ) {
+        let mut g = self.inner.lock().unwrap();
+        g.topic_by_convo
+            .insert(convo_id.to_string(), topic.to_string());
+        g.members_by_convo.insert(convo_id.to_string(), members);
+        g.epoch_by_convo.entry(convo_id.to_string()).or_insert(1);
+        g.workspace_binding_by_convo.insert(
+            convo_id.to_string(),
+            BoundWorkspaceChannel {
+                convo_id: convo_id.to_string(),
+                workspace_did: workspace_did.to_string(),
+                channel_space_uri: channel_space_uri.to_string(),
+                channel_rkey: channel_rkey.to_string(),
+                category_rkey: None,
+                category_name: None,
+                name: topic.trim_start_matches('#').to_string(),
+                conversation_kind: "channel".to_string(),
+                binding_status: String::new(),
+                muted: false,
+                members: Vec::new(),
+            },
+        );
     }
 
     pub fn bootstrapped_workspaces(&self) -> Vec<BootstrappedWorkspaceInfo> {
@@ -1925,7 +2144,9 @@ impl MlsBridgePort for MockMlsBridgePort {
                 workspace_did: ws_binding.map(|b| b.workspace_did.clone()),
                 channel_space_uri: ws_binding.map(|b| b.channel_space_uri.clone()),
                 channel_rkey: ws_binding.map(|b| b.channel_rkey.clone()),
-                binding_status: ws_binding.map(|b| b.binding_status.clone()),
+                binding_status: ws_binding
+                    .map(|b| b.binding_status.clone())
+                    .filter(|s| !s.is_empty()),
             });
         }
         out
@@ -1938,5 +2159,48 @@ impl MlsBridgePort for MockMlsBridgePort {
             g.ingress_tx = Some(tx);
             rx
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_workspace_host_override_derives_did_web_and_respects_explicit_host_did() {
+        assert_eq!(resolve_workspace_host_override(None, None).unwrap(), None);
+        assert_eq!(
+            resolve_workspace_host_override(None, Some("did:web:ignored.without.host")).unwrap(),
+            None
+        );
+
+        // `workspace_host` set with `workspace_host_did` omitted -> derives `did:web:<host>`.
+        let (origin, did) =
+            resolve_workspace_host_override(Some("https://groups.swan.place/"), None)
+                .unwrap()
+                .expect("override");
+        assert_eq!(origin, "https://groups.swan.place");
+        assert_eq!(did, "did:web:groups.swan.place");
+
+        // Local BYO `group-host` on loopback HTTP derives percent-encoded port DID cleanly.
+        let (local_origin, local_did) =
+            resolve_workspace_host_override(Some("http://127.0.0.1:4100/"), None)
+                .unwrap()
+                .expect("loopback override");
+        assert_eq!(local_origin, "http://127.0.0.1:4100");
+        assert_eq!(local_did, "did:web:127.0.0.1%3A4100");
+
+        // Explicit `workspace_host_did` overrides derived DID.
+        let (custom_origin, custom_did) = resolve_workspace_host_override(
+            Some("https://groups.swan.place"),
+            Some("did:web:custom.groups.example"),
+        )
+        .unwrap()
+        .expect("explicit did");
+        assert_eq!(custom_origin, "https://groups.swan.place");
+        assert_eq!(custom_did, "did:web:custom.groups.example");
+
+        // Plaintext remote HTTP host fails closed.
+        assert!(resolve_workspace_host_override(Some("http://groups.swan.place"), None).is_err());
     }
 }

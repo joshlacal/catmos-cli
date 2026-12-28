@@ -120,6 +120,14 @@ impl BridgeRuntime {
             tracing::info!(ctl_cursor = head, "seeded initial ctl_cursor");
         }
 
+        // Snapshot current MLS memberships upfront so workspace attach cross-checks real
+        // local MLS members even if Space channel records omit member lists.
+        let initial_convos = self.port.collect_convo_snapshots().await;
+        let initial_members_by_convo: std::collections::HashMap<&str, &[String]> = initial_convos
+            .iter()
+            .map(|s| (s.convo_id.as_str(), s.members.as_slice()))
+            .collect();
+
         // When `workspace_did` is configured, bootstrap/attach Atmosphere Group workspace
         // Categories (`Core`, `Streams`, `Topics`), bind pre-existing channels, and (when
         // `workspace_bootstrap == true`) create canonical `#coord`, `#questions`, `#coord-raw`
@@ -162,7 +170,10 @@ impl BridgeRuntime {
                     {
                         continue;
                     }
-                    let owner_joined = ch.members.iter().any(|d| d == &self.config.owner_did);
+                    let owner_joined = ch.members.iter().any(|d| d == &self.config.owner_did)
+                        || initial_members_by_convo
+                            .get(ch.convo_id.as_str())
+                            .is_some_and(|ms| ms.iter().any(|d| d == &self.config.owner_did));
                     self.state
                         .upsert_room(&topic, lane, &ch.convo_id, owner_joined)?;
                     if owner_joined {
@@ -239,7 +250,7 @@ impl BridgeRuntime {
                             binding_status: snap
                                 .binding_status
                                 .clone()
-                                .unwrap_or_else(|| "verified".to_string()),
+                                .unwrap_or_else(|| "unverified".to_string()),
                             muted,
                         },
                     );
@@ -858,5 +869,160 @@ mod tests {
             .unwrap();
         assert_eq!(ios.convo_id, "convo-catbird-ios");
         assert!(ios.owner_joined && ios.owner_recapped);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_workspace_attach_hydrates_owner_joined_and_emits_zero_spurious_recap() {
+        use crate::bridge::mls_port::BoundWorkspaceChannel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner_did = "did:plc:joshowner111111111111111";
+        let ws_did = "did:plc:wsattach1111111111111111";
+        let cfg = BridgeConfig {
+            owner_did: owner_did.to_string(),
+            workspace_did: Some(ws_did.to_string()),
+            workspace_bootstrap: false,
+            workspace_host: Some("https://groups.swan.place".to_string()),
+            ctl_socket: dir.path().join("missing-ctl.sock"),
+            state_db: dir.path().join("bridge_state.db"),
+            ipc_socket: dir.path().join("bridge.sock"),
+            ..Default::default()
+        };
+
+        let state = Arc::new(BridgeState::open(&cfg.state_db).unwrap());
+        let port = Arc::new(MockMlsBridgePort::new());
+        // Seed live MLS conversation membership containing `owner_did` BEFORE seeding a
+        // workspace channel record whose Space DTO carries `members: Vec::new()`.
+        port.seed_convo(
+            "convo-existing-coord",
+            "#coord",
+            vec![owner_did.into(), port.persona_did(PersonaKind::Ctl)],
+        );
+        port.seed_workspace_channel(BoundWorkspaceChannel {
+            convo_id: "convo-existing-coord".to_string(),
+            workspace_did: ws_did.to_string(),
+            channel_space_uri: format!("at:space/{ws_did}/blue.catbird.chat.channels/default"),
+            channel_rkey: "3lchcoord01".to_string(),
+            category_rkey: Some("cat-core".to_string()),
+            category_name: Some("Core".to_string()),
+            name: "coord".to_string(),
+            conversation_kind: "channel".to_string(),
+            binding_status: "verified".to_string(),
+            muted: false,
+            members: Vec::new(),
+        });
+
+        let runtime = BridgeRuntime::new(cfg, state.clone(), port.clone());
+        runtime.bootstrap().await.unwrap();
+
+        let room = state
+            .room_by_convo_id("convo-existing-coord")
+            .unwrap()
+            .expect("attached coord room");
+        assert!(
+            room.owner_joined,
+            "fresh-DB workspace attach must cross-check live MLS members for owner_joined"
+        );
+        assert!(
+            room.owner_recapped,
+            "already-joined room on fresh-DB attach must mark owner_recapped immediately"
+        );
+        assert_eq!(
+            state.outbox_pending_count().unwrap(),
+            0,
+            "must never enqueue a spurious catch-up recap on attach"
+        );
+        assert!(port.sent_messages().is_empty());
+    }
+
+    #[tokio::test]
+    async fn inspect_convo_preserves_non_verified_binding_status_without_false_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner_did = "did:plc:joshowner111111111111111";
+        let ws_did = "did:plc:wsbindingcheck1111111111";
+        let space_uri = format!("at:space/{ws_did}/blue.catbird.chat.channels/default");
+        let cfg = BridgeConfig {
+            owner_did: owner_did.to_string(),
+            workspace_did: Some(ws_did.to_string()),
+            workspace_bootstrap: false,
+            ctl_socket: dir.path().join("missing-ctl.sock"),
+            state_db: dir.path().join("bridge_state.db"),
+            ipc_socket: dir.path().join("bridge.sock"),
+            ..Default::default()
+        };
+
+        let state = Arc::new(BridgeState::open(&cfg.state_db).unwrap());
+        let port = Arc::new(MockMlsBridgePort::new());
+
+        for (topic, convo_id, rkey, expected_status) in [
+            (
+                "unlinked-room",
+                "convo-unlinked",
+                "3lch01",
+                "channel_unlinked",
+            ),
+            (
+                "unreachable-room",
+                "convo-unreach",
+                "3lch02",
+                "host_unreachable",
+            ),
+            ("unverified-room", "convo-unver", "3lch03", "unverified"),
+        ] {
+            state.upsert_room(topic, "summary", convo_id, true).unwrap();
+            state
+                .set_room_workspace_binding(
+                    convo_id,
+                    &RoomWorkspaceBinding {
+                        workspace_did: ws_did.to_string(),
+                        channel_space_uri: space_uri.clone(),
+                        channel_rkey: rkey.to_string(),
+                        category_rkey: Some("cat-topics".to_string()),
+                        category_name: Some("Topics".to_string()),
+                        conversation_kind: "channel".to_string(),
+                        binding_status: expected_status.to_string(),
+                        muted: false,
+                    },
+                )
+                .unwrap();
+            // Simulate `LiveMlsBridgePort::collect_convo_snapshots` returning local
+            // `GroupMetadataV1.workspace_binding` with `binding_status: None`.
+            port.seed_convo_local_workspace_metadata_without_status(
+                convo_id,
+                &format!("#{topic}"),
+                ws_did,
+                &space_uri,
+                rkey,
+                vec![owner_did.to_string()],
+            );
+        }
+
+        // Also test an unmapped snapshot carrying local metadata with `binding_status: None`:
+        // bootstrap must persist `"unverified"`, never fabricate `"verified"`.
+        port.seed_convo_local_workspace_metadata_without_status(
+            "convo-local-only",
+            "#local-only",
+            ws_did,
+            &space_uri,
+            "3lch04",
+            vec![owner_did.to_string()],
+        );
+
+        let runtime = BridgeRuntime::new(cfg, state.clone(), port);
+        runtime.bootstrap().await.unwrap();
+
+        for (query, expected_status) in [
+            ("#unlinked-room", "channel_unlinked"),
+            ("#unreachable-room", "host_unreachable"),
+            ("#unverified-room", "unverified"),
+            ("#local-only", "unverified"),
+        ] {
+            let payload = runtime.build_inspect_convo_payload(query, 10).await;
+            assert_eq!(payload["found"], true, "expected found for {query}");
+            assert_eq!(
+                payload["binding_status"], expected_status,
+                "binding_status for {query} must surface truthfully without false 'verified'"
+            );
+        }
     }
 }

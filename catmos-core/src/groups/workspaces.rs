@@ -66,6 +66,7 @@ pub struct JoinedWorkspaceChannel {
 pub struct WorkspaceChannelService {
     client: WorkspaceClient,
     mls_client: Option<Arc<catbird_mls::CatbirdMlsClient>>,
+    default_sequencer_did: Option<String>,
 }
 
 impl WorkspaceChannelService {
@@ -75,6 +76,7 @@ impl WorkspaceChannelService {
         Self {
             client,
             mls_client: Some(mls_client),
+            default_sequencer_did: None,
         }
     }
 
@@ -84,7 +86,30 @@ impl WorkspaceChannelService {
         Self {
             client,
             mls_client: None,
+            default_sequencer_did: None,
         }
+    }
+
+    /// Override the fallback home delivery-service DID used when local conversation metadata omits
+    /// an explicit `sequencer_did`.
+    pub fn with_default_sequencer_did(mut self, did: impl Into<String>) -> Self {
+        let raw = did.into();
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            self.default_sequencer_did = Some(trimmed.to_owned());
+        }
+        self
+    }
+
+    fn default_sequencer_did(&self) -> String {
+        if let Some(ref did) = self.default_sequencer_did {
+            return did.clone();
+        }
+        std::env::var("CATMOS_MLS_DS_DID")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "did:web:chat.catbird.blue".to_owned())
     }
 
     pub fn workspace_client(&self) -> &WorkspaceClient {
@@ -538,12 +563,10 @@ impl WorkspaceChannelService {
             .put_space_record_as_group(&grant, &space_uri, CHANNEL_COLLECTION, &rkey, &val)
             .map_err(|e| CatmosError::Other(e.to_string()))?;
 
-        let dto = ChannelRecordDto::from_record(
-            rkey,
-            space_uri,
-            record,
-            WorkspaceBindingStatus::Verified,
-        );
+        let local_bindings = self.collect_local_bindings();
+        let binding_status =
+            verify_channel_binding_status(group_did, &space_uri, &rkey, &record, &local_bindings);
+        let dto = ChannelRecordDto::from_record(rkey, space_uri, record, binding_status);
         if let Some(database) = db {
             let _ = database
                 .sync_workspace_channel_cache(
@@ -673,24 +696,13 @@ impl WorkspaceChannelService {
                 .read_channels_in_space(host_origin, host_did, group_did, &space_uri)
                 .map_err(|e| CatmosError::Other(e.to_string()))?;
             for (rkey, rec) in recs {
-                let status = match local_bindings.get(&rec.conversation_id) {
-                    Some(local) => verify_two_way_workspace_binding(
-                        &rec.conversation_id,
-                        &local.sequencer_did,
-                        local.workspace_binding.as_ref(),
-                        local.role_at_origin.as_deref(),
-                        WorkspaceSpaceRecordObservation::Found {
-                            group_did,
-                            channel_space_uri: &space_uri,
-                            channel_rkey: &rkey,
-                            record_conversation_id: &rec.conversation_id,
-                            record_sequencer_did: &rec.sequencer_did,
-                        },
-                    ),
-                    None => WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
-                        reason: "channel not yet joined locally; two-way binding will be verified upon join".into(),
-                    },
-                };
+                let status = verify_channel_binding_status(
+                    group_did,
+                    &space_uri,
+                    &rkey,
+                    &rec,
+                    &local_bindings,
+                );
                 channels.push(ChannelRecordDto::from_record(
                     rkey,
                     space_uri.clone(),
@@ -775,7 +787,7 @@ impl WorkspaceChannelService {
                 });
             if binding.is_some() {
                 let seq_did = if convo.sequencer_did.is_empty() {
-                    "did:web:chat.catbird.blue".to_owned()
+                    self.default_sequencer_did()
                 } else {
                     convo.sequencer_did
                 };
@@ -790,6 +802,34 @@ impl WorkspaceChannelService {
             }
         }
         out
+    }
+}
+
+fn verify_channel_binding_status(
+    group_did: &str,
+    space_uri: &str,
+    rkey: &str,
+    rec: &ChannelRecord,
+    local_bindings: &BTreeMap<String, LocalChannelBindingInfo>,
+) -> WorkspaceBindingStatus {
+    match local_bindings.get(&rec.conversation_id) {
+        Some(local) => verify_two_way_workspace_binding(
+            &rec.conversation_id,
+            &local.sequencer_did,
+            local.workspace_binding.as_ref(),
+            local.role_at_origin.as_deref(),
+            WorkspaceSpaceRecordObservation::Found {
+                group_did,
+                channel_space_uri: space_uri,
+                channel_rkey: rkey,
+                record_conversation_id: &rec.conversation_id,
+                record_sequencer_did: &rec.sequencer_did,
+            },
+        ),
+        None => WorkspaceBindingStatus::UnverifiedWorkspaceBinding {
+            reason: "channel not yet joined locally; two-way binding will be verified upon join"
+                .into(),
+        },
     }
 }
 
@@ -1224,6 +1264,14 @@ mod tests {
             .await
             .unwrap();
         assert!(archived.archived);
+        assert!(
+            matches!(
+                archived.binding_status,
+                WorkspaceBindingStatus::UnverifiedWorkspaceBinding { .. }
+            ),
+            "unjoined standalone channel archive must not report fabricated Verified status: {:?}",
+            archived.binding_status
+        );
         let cached_after_archive = db.list_group_rooms(Some(TEST_GROUP_DID)).await.unwrap();
         assert!(cached_after_archive[0].archived);
 

@@ -1192,7 +1192,8 @@ async fn open_workspace_service(
         restored.auth.pds_endpoint().to_owned(),
     )?;
     unified.set_session_auth(&restored.auth);
-    let svc = WorkspaceChannelService::from_mls_client(Arc::clone(unified.sdk()));
+    let svc = WorkspaceChannelService::from_mls_client(Arc::clone(unified.sdk()))
+        .with_default_sequencer_did(unified.home_ds_did());
     Ok((db, unified, svc))
 }
 
