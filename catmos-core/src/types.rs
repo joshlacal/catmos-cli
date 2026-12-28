@@ -69,7 +69,7 @@ pub struct Message {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MessageContent {
     Text(String),
     Reaction {
@@ -77,11 +77,15 @@ pub enum MessageContent {
         emoji: String,
         action: ReactionAction,
     },
+    /// Locally-originated system notice (never constructed from peer-authored JSON).
     System(String),
+    /// Locally-recorded decryption failure / pre-join history boundary.
+    /// Cannot be constructed from peer-authored decrypted JSON payloads.
+    LocalDecryptionFailure,
     Unknown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReactionAction {
     Add,
     Remove,

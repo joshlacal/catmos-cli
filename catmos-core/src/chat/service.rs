@@ -280,21 +280,44 @@ impl ChatService {
             .await?;
         let sdk = Arc::clone(unified.sdk());
         let cid = canonical_id.clone();
-        let mut rows = tokio::task::spawn_blocking(move || sdk.list_messages(&cid, None, limit))
-            .await
-            .map_err(|e| CatmosError::Other(format!("join unified list_messages: {e}")))?
-            .map_err(|e| CatmosError::Other(e.to_string()))?;
+        let mut rows = tokio::task::spawn_blocking(move || {
+            let rows = sdk.list_messages(&cid, None, limit)?;
+            let undecryptable_flags = sdk.db().read_tx(|tx| {
+                let mut flags = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    let key = format!(
+                        "native.undecryptable:{}:{}",
+                        row.conversation_id, row.message_id
+                    );
+                    flags.push(tx.get_labyrinth_state(&key)?.is_some());
+                }
+                Ok::<_, catbird_mls::MLSError>(flags)
+            })?;
+            Ok::<_, catbird_mls::MLSError>(
+                rows.into_iter()
+                    .zip(undecryptable_flags)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await
+        .map_err(|e| CatmosError::Other(format!("join unified list_messages: {e}")))?
+        .map_err(|e| CatmosError::Other(e.to_string()))?;
         rows.reverse();
 
         let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
+        for (row, is_local_decrypt_failure) in rows {
             let created_at = chrono::DateTime::from_timestamp_millis(row.created_at_ms)
                 .unwrap_or_else(chrono::Utc::now);
+            let content = if is_local_decrypt_failure {
+                crate::types::MessageContent::LocalDecryptionFailure
+            } else {
+                super::messages::parse_message_content(&row.plaintext_json)
+            };
             let msg = crate::types::Message {
                 id: row.message_id,
                 convo_id: convo_id.to_string(),
                 sender_did: Some(row.sender_did),
-                content: super::messages::parse_message_content(&row.plaintext_json),
+                content,
                 epoch: row.epoch.max(0) as u64,
                 seq: row.seq.max(0) as u64,
                 created_at,

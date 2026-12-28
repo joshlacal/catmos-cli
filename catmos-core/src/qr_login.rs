@@ -33,11 +33,8 @@ pub fn generate_binding_nonce() -> Result<String> {
 
 /// Sanitize a display device label to valid UTF-8 printable characters within 128 bytes.
 pub fn sanitize_device_label(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|&c| c >= ' ' && c != '\x7f')
-        .collect();
+    let sanitized = crate::sanitize::sanitize_single_line(raw);
+    let cleaned = sanitized.trim();
     if cleaned.is_empty() {
         return "catmos-cli".to_string();
     }
@@ -243,12 +240,34 @@ impl QrLinkResponderSession {
         &self.responder.offer
     }
 
-    pub fn device_label(&self) -> Option<&str> {
-        self.responder.offer.device_label.as_deref()
+    /// Sanitized single-line device label for safe terminal display.
+    /// Use [`Self::offer`] if the raw protocol value is needed.
+    pub fn device_label(&self) -> Option<String> {
+        self.responder
+            .offer
+            .device_label
+            .as_deref()
+            .map(|raw| {
+                crate::sanitize::sanitize_single_line(raw)
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
     }
 
-    pub fn client_id(&self) -> Option<&str> {
-        self.responder.offer.client_id.as_deref()
+    /// Sanitized single-line client ID for safe terminal display.
+    /// Use [`Self::offer`] if the raw protocol value is needed.
+    pub fn client_id(&self) -> Option<String> {
+        self.responder
+            .offer
+            .client_id
+            .as_deref()
+            .map(|raw| {
+                crate::sanitize::sanitize_single_line(raw)
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
     }
 
     pub fn jkt_new(&self) -> &str {
@@ -639,7 +658,7 @@ mod tests {
         // Existing device scans QR JSON, verifies `k`, and posts Stage-2 `kem_accept`.
         let responder = QrLinkResponderSession::accept_qr_payload(relay.as_ref(), &offer.qr_json)
             .expect("responder accept QR payload");
-        assert_eq!(responder.device_label(), Some("MacBook Pro CLI"));
+        assert_eq!(responder.device_label().as_deref(), Some("MacBook Pro CLI"));
         assert_eq!(responder.jkt_new(), binding_nonce);
 
         // New device polls Stage-2 `kem_accept` and derives identical 2-digit check code.
@@ -767,5 +786,63 @@ mod tests {
             .await
             .expect_err("new device must see cancelled/deleted channel");
         assert!(wait_err.to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn sanitize_device_label_strips_ansi_c1_and_bidi_controls() {
+        assert_eq!(
+            sanitize_device_label(
+                "  \x1b[31mMacBook\x1b[0m \x1b]52;c;cHduZWQ=\x07\u{009B}32mPro\u{202E}CLI  "
+            ),
+            "MacBook ProCLI"
+        );
+        assert_eq!(
+            sanitize_device_label("\x1b[31m\u{202E}\u{0090}x\u{009C}"),
+            "catmos-cli"
+        );
+        assert_eq!(
+            sanitize_device_label("開発用 Laptop 🚀"),
+            "開発用 Laptop 🚀"
+        );
+    }
+
+    #[test]
+    fn responder_getters_sanitize_malicious_relay_offer_fields() {
+        let relay = MockRelayTransport::new("https://relay.catmos.test");
+        let binding_nonce = generate_binding_nonce().unwrap();
+        // Bypass initiator-side sanitize_device_label by building a raw protocol offer directly
+        // (simulating an untrusted peer/relay supplying malicious Stage-1 fields).
+        let malicious_label =
+            "\x1b[31mEvil\x1b]8;;https://phish.test\x07Laptop\x1b]8;;\x07\u{202E}\u{009B}2J";
+        let malicious_client_id = "https://evil.test/\x1b]52;c;cHduZWQ=\x07client\r\nspoof";
+        let initiator = QrRendezvousInitiator::start(
+            &binding_nonce,
+            Some(malicious_client_id),
+            Some(malicious_label),
+        )
+        .unwrap();
+        let channel = relay_http::post_rendezvous_offer(
+            &relay,
+            "https://relay.catmos.test",
+            &initiator.offer_bytes,
+        )
+        .unwrap();
+        let qr_json = initiator
+            .qr_payload(&channel.url)
+            .unwrap()
+            .to_qr_json()
+            .unwrap();
+
+        let responder = QrLinkResponderSession::accept_qr_payload(&relay, &qr_json).unwrap();
+        assert_eq!(responder.device_label().as_deref(), Some("EvilLaptop"));
+        assert_eq!(
+            responder.client_id().as_deref(),
+            Some("https://evil.test/client spoof")
+        );
+        // Canonical raw offer remains untouched.
+        assert_eq!(
+            responder.offer().device_label.as_deref(),
+            Some(malicious_label)
+        );
     }
 }

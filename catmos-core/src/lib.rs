@@ -9,6 +9,7 @@ mod native_keyring;
 pub mod qr;
 pub mod qr_login;
 pub mod recovery;
+pub mod sanitize;
 pub mod storage;
 pub mod types;
 pub mod unified_client;

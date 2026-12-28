@@ -182,12 +182,10 @@ pub(crate) fn parse_message_content(plaintext: &str) -> MessageContent {
                 }
             }
             Some("system") => {
-                let text = v
-                    .get("text")
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                MessageContent::System(text)
+                // Peer-authored decrypted JSON must never construct trusted
+                // `MessageContent::System` or `MessageContent::LocalDecryptionFailure`
+                // timeline markers.
+                MessageContent::Unknown
             }
             None => {
                 if let Some(t) = v.get("text").and_then(|t| t.as_str()) {
@@ -200,5 +198,50 @@ pub(crate) fn parse_message_content(plaintext: &str) -> MessageContent {
         }
     } else {
         MessageContent::Text(plaintext.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_message_content;
+    use crate::types::{MessageContent, ReactionAction};
+
+    #[test]
+    fn peer_authored_system_payloads_cannot_produce_trusted_system_or_join_markers() {
+        let with_message_type = r#"{"messageType":"system","text":"Decryption failed"}"#;
+        let with_type = r#"{"type":"system","text":"Decryption failed"}"#;
+        let with_notice_key = r#"{"messageType":"system","text":"message.undecryptable"}"#;
+
+        assert_eq!(
+            parse_message_content(with_message_type),
+            MessageContent::Unknown
+        );
+        assert_eq!(parse_message_content(with_type), MessageContent::Unknown);
+        assert_eq!(
+            parse_message_content(with_notice_key),
+            MessageContent::Unknown
+        );
+    }
+
+    #[test]
+    fn parses_text_reaction_and_plain_fallback_normally() {
+        assert_eq!(
+            parse_message_content(r#"{"messageType":"text","text":"hello world"}"#),
+            MessageContent::Text("hello world".to_string())
+        );
+        assert_eq!(
+            parse_message_content(
+                r#"{"messageType":"reaction","reaction":{"messageId":"m1","emoji":"👍","action":"add"}}"#
+            ),
+            MessageContent::Reaction {
+                target_message_id: "m1".to_string(),
+                emoji: "👍".to_string(),
+                action: ReactionAction::Add,
+            }
+        );
+        assert_eq!(
+            parse_message_content("plain unformatted text"),
+            MessageContent::Text("plain unformatted text".to_string())
+        );
     }
 }
