@@ -17,7 +17,7 @@ use catmos_core::chat::ChatService;
 use catmos_core::mls::MLS_CIPHER_SUITE;
 use catmos_core::qr::{format_otc_pairing_uri, parse_otc_pairing_uri, render_terminal_qr};
 use catmos_core::qr_login::{
-    apply_partridge_app_handoff, build_handoff_bundle, build_partridge_app_handoff,
+    apply_partridge_app_handoff, approve_and_build_partridge_app_handoff, build_handoff_bundle,
     default_device_label, generate_binding_nonce, sanitize_device_label, QrLinkResponderSession,
     QrLoginOfferState,
 };
@@ -1809,10 +1809,11 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         );
                     }
 
-                    // Build PartridgeAppHandoff ONLY when `--target-device-id` was explicitly
-                    // specified and confirmed above (never auto-approve an unconfirmed pending device).
+                    // Approve target device on DS and build PartridgeAppHandoff ONLY when
+                    // `--target-device-id` was explicitly specified and confirmed above
+                    // (never auto-approve an unconfirmed pending device).
                     let app_handoff = if let Some(ref target) = explicit_target {
-                        match build_partridge_app_handoff(
+                        match approve_and_build_partridge_app_handoff(
                             &client,
                             &target.device_id,
                             &target.signature_public_key,
@@ -1831,7 +1832,11 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
 
                     let bundle = build_handoff_bundle(&did, app_handoff);
                     session.confirm_and_send_handoff(&transport, &entered_code, &bundle)?;
-                    println!("Sent encrypted handoff bundle to the new device.");
+                    if explicit_target.is_some() {
+                        println!("Approved target device and sent encrypted handoff bundle to the new device.");
+                    } else {
+                        println!("Sent encrypted handoff bundle to the new device.");
+                    }
                 }
                 PartridgeCommands::Reindex { convo } => {
                     let client = open_unified_for_did(&config, &did).await?;
