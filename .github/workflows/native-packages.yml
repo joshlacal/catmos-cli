@@ -4,10 +4,6 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled]
-    paths-ignore:
-      - 'AGENTS.md'
-      - 'CLAUDE.md'
-      - 'docs/**'
   push:
     branches: [main]
     tags:
@@ -57,6 +53,8 @@ jobs:
         run: |
           bash scripts/check-canonical-sibling-provenance.sh
           bash scripts/test/check-canonical-sibling-provenance-test.sh
+      - name: Verify GitHub ruleset definition
+        run: ./scripts/test-github-ruleset.sh
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
