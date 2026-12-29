@@ -22,6 +22,12 @@ pub enum AppEvent {
     ConvoListUpdated(Vec<Conversation>),
     /// Chat-enabled Atmosphere Group workspaces were refreshed (`W1-8`).
     WorkspacesUpdated(Vec<catbird_mls::WorkspaceSummary>),
+    /// Per-channel Wave 2 scaling state (push notification mode + non-blocking `D-1` progress).
+    ChannelScalingUpdated {
+        convo_id: String,
+        notification_mode: Option<catbird_mls::ChannelNotificationMode>,
+        verification_progress: Option<catbird_mls::ChannelVerificationProgress>,
+    },
     /// The MLS tree diverged for a conversation — needs silent repair.
     TreeDiverged { convo_id: String },
     /// The MLS group was reset by an admin — rejoin with new group ID.

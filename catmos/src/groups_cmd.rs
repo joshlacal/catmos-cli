@@ -15,8 +15,9 @@ use petrel_core::Did;
 
 use catmos_core::auth::{restore_saved_auth, AuthMethod};
 use catmos_core::groups::{
-    parse_history_policy, parse_post_policy, CatmosGroupService, GroupHostConfig, GroupJoinPolicy,
-    GroupRoomDirectory, WorkspaceChannelService, DEFAULT_WORKSPACE_HOST_URL,
+    parse_history_policy, parse_notification_mode, parse_post_policy, CatmosGroupService,
+    GroupHostConfig, GroupJoinPolicy, GroupRoomDirectory, WorkspaceChannelService,
+    DEFAULT_WORKSPACE_HOST_URL,
 };
 use catmos_core::storage::config::Config;
 use catmos_core::storage::db::Database;
@@ -406,6 +407,98 @@ pub enum ChannelCommands {
         /// Optional ejected member DID for cross-channel §5.5 Check (b) removal + link rotation
         #[arg(long)]
         ejected_did: Option<String>,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch a paginated channel member & device-leaf roster (`blue.catbird.chat.getConversationRoster`)
+    Roster {
+        /// Channel conversation ID (UUID), or workspace group DID/handle when `channel` is also given
+        target: String,
+        /// Optional channel `#name`, `rkey`, or conversation ID when `target` is a workspace group
+        channel: Option<String>,
+        /// Pagination cursor from a previous `roster` page
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Page size (1..=100)
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+        /// Pin snapshot `rosterVersion` across pages (restarts from page 1 on 409 SnapshotChanged)
+        #[arg(long)]
+        roster_version: Option<i64>,
+        /// Fetch all pages to completion and verify canonical `O8` `rosterHash`
+        #[arg(long)]
+        all: bool,
+        /// Show only 60-day dormant device leaves
+        #[arg(long)]
+        dormant_only: bool,
+        /// Optional explicit channel Space URI
+        #[arg(long)]
+        space: Option<String>,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Get or set this device's per-channel push notification level (`all`, `mentions`, or `muted`)
+    PushLevel {
+        /// Notification level (`all|mentions|muted`) with `--convo`/`--group`, OR conversation ID / workspace group
+        first: String,
+        /// Optional level (`all|mentions|muted`) when `first` is a convo ID, or `#channel` when `first` is a group
+        second: Option<String>,
+        /// Optional level (`all|mentions|muted`) when `first` is a group and `second` is a `#channel`
+        third: Option<String>,
+        /// Channel conversation ID (UUID) when passing `<all|mentions|muted>` as the positional argument
+        #[arg(long)]
+        convo: Option<String>,
+        /// Workspace group DID/handle (paired with `--channel`)
+        #[arg(long)]
+        group: Option<String>,
+        /// Channel `#name`, `rkey`, or conversation ID (paired with `--group`)
+        #[arg(long)]
+        channel: Option<String>,
+        /// Read local cached/default push level only without calling `getConversationPushLevel`
+        #[arg(long)]
+        local: bool,
+        /// Optional explicit channel Space URI
+        #[arg(long)]
+        space: Option<String>,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect (or advance) non-blocking background `D-1` device-key verification progress for a channel
+    VerifyStatus {
+        /// Channel conversation ID (UUID), or workspace group DID/handle when `channel` is also given
+        target: String,
+        /// Optional channel `#name`, `rkey`, or conversation ID when `target` is a workspace group
+        channel: Option<String>,
+        /// Advance the bounded 5-way background `D-1` verification backlog before reporting status
+        #[arg(long)]
+        advance: bool,
+        /// Maximum number of peer DIDs to verify when `--advance` is set (default 5)
+        #[arg(long)]
+        max_dids: Option<u32>,
+        /// Optional explicit channel Space URI
+        #[arg(long)]
+        space: Option<String>,
         /// Group host URL (dynamically resolved from DID document when omitted)
         #[arg(long)]
         host: Option<String>,
@@ -1130,7 +1223,269 @@ async fn handle_channel_command(cmd: ChannelCommands) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        ChannelCommands::Roster {
+            target,
+            channel,
+            cursor,
+            limit,
+            roster_version,
+            all,
+            dormant_only,
+            space,
+            host,
+            host_did,
+            json,
+        } => {
+            let (db, _unified, ws_svc) = open_workspace_service().await?;
+            let convo_id = resolve_channel_target_arg(
+                &ws_svc,
+                &db,
+                &target,
+                channel.as_deref(),
+                space.as_deref(),
+                host.as_deref(),
+                host_did.as_deref(),
+            )
+            .await?;
+            let out = ws_svc.fetch_channel_roster(
+                &convo_id,
+                cursor.as_deref(),
+                Some(limit),
+                roster_version,
+                all,
+                dormant_only,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "Channel roster {} (version={}, members={}, leaves={}, dormant={}{})",
+                    out.page.conversation_id,
+                    out.page.roster_version,
+                    out.page.member_count,
+                    out.page.leaf_count,
+                    out.dormant_leaf_count,
+                    if out.snapshot_restarted {
+                        ", restarted on 409 SnapshotChanged"
+                    } else {
+                        ""
+                    }
+                );
+                let mut dormant_by_did: std::collections::HashMap<&str, usize> =
+                    std::collections::HashMap::new();
+                for leaf in &out.page.leaves {
+                    if leaf.is_dormant || leaf.device_status.eq_ignore_ascii_case("dormant") {
+                        *dormant_by_did.entry(leaf.user_did.as_str()).or_insert(0) += 1;
+                    }
+                }
+                for p in &out.page.participants {
+                    let dormant_tag = match dormant_by_did.get(p.user_did.as_str()).copied() {
+                        Some(n) if n > 0 => format!(" [dormant:{n}]"),
+                        _ => String::new(),
+                    };
+                    println!(
+                        "  {} [{}] status={} leaves={}{dormant_tag}",
+                        p.user_did, p.role, p.status, p.leaf_count
+                    );
+                }
+                if let Some(ref next) = out.page.next_cursor {
+                    println!(
+                        "Next page: --cursor {next} --roster-version {}",
+                        out.page.roster_version
+                    );
+                }
+            }
+            Ok(())
+        }
+        ChannelCommands::PushLevel {
+            first,
+            second,
+            third,
+            convo,
+            group,
+            channel,
+            local,
+            space,
+            host,
+            host_did,
+            json,
+        } => {
+            let (group_arg, channel_or_convo, mode) = resolve_push_level_args(
+                &first,
+                second.as_deref(),
+                third.as_deref(),
+                convo.as_deref(),
+                group.as_deref(),
+                channel.as_deref(),
+            )?;
+            let (db, _unified, ws_svc) = open_workspace_service().await?;
+            let convo_id = match group_arg {
+                Some(g) => {
+                    resolve_channel_target_arg(
+                        &ws_svc,
+                        &db,
+                        &g,
+                        Some(&channel_or_convo),
+                        space.as_deref(),
+                        host.as_deref(),
+                        host_did.as_deref(),
+                    )
+                    .await?
+                }
+                None => channel_or_convo,
+            };
+            let out = ws_svc.channel_push_level(&convo_id, mode, local)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "Channel {} push level: {} (source={})",
+                    out.conversation_id,
+                    out.level.as_wire_str(),
+                    out.source
+                );
+            }
+            Ok(())
+        }
+        ChannelCommands::VerifyStatus {
+            target,
+            channel,
+            advance,
+            max_dids,
+            space,
+            host,
+            host_did,
+            json,
+        } => {
+            let (db, _unified, ws_svc) = open_workspace_service().await?;
+            let convo_id = resolve_channel_target_arg(
+                &ws_svc,
+                &db,
+                &target,
+                channel.as_deref(),
+                space.as_deref(),
+                host.as_deref(),
+                host_did.as_deref(),
+            )
+            .await?;
+            let out = ws_svc.channel_verify_status(&convo_id, advance, max_dids)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                let p = &out.progress;
+                let state = if p.failed_leaves > 0 || !out.quarantined_entries.is_empty() {
+                    "ALERT"
+                } else if p.fully_verified && p.pending_leaves == 0 {
+                    "VERIFIED"
+                } else {
+                    "VERIFYING"
+                };
+                println!(
+                    "Channel {} D-1 verification: {state} (verified={}/{}, pending={}, failed={}, quarantined={})",
+                    p.conversation_id,
+                    p.verified_leaves,
+                    p.total_leaves,
+                    p.pending_leaves,
+                    p.failed_leaves,
+                    out.quarantined_entries
+                        .len()
+                        .max(p.quarantined_leaf_identities.len()),
+                );
+                for leaf_id in &p.quarantined_leaf_identities {
+                    println!("  quarantined leaf: {leaf_id}");
+                }
+                for q in &out.quarantined_entries {
+                    println!(
+                        "  quarantined seq={} sender={}#{}: {}",
+                        q.seq, q.claimed_sender_did, q.claimed_device_id, q.reason
+                    );
+                }
+            }
+            Ok(())
+        }
     }
+}
+
+async fn resolve_channel_target_arg(
+    ws_svc: &WorkspaceChannelService,
+    db: &Database,
+    target: &str,
+    channel: Option<&str>,
+    space: Option<&str>,
+    host: Option<&str>,
+    host_did: Option<&str>,
+) -> anyhow::Result<String> {
+    if let Some(ch_ref) = channel {
+        let group_did = resolve_group_did_arg(target, host, host_did).await?;
+        let cid = ws_svc
+            .resolve_channel_conversation_id(
+                Some(&group_did),
+                host,
+                host_did,
+                ch_ref,
+                space,
+                Some(db),
+            )
+            .await?;
+        return Ok(cid);
+    }
+    Ok(target.trim().to_owned())
+}
+
+fn resolve_push_level_args(
+    first: &str,
+    second: Option<&str>,
+    third: Option<&str>,
+    convo_flag: Option<&str>,
+    group_flag: Option<&str>,
+    channel_flag: Option<&str>,
+) -> anyhow::Result<(
+    Option<String>,
+    String,
+    Option<catbird_mls::ChannelNotificationMode>,
+)> {
+    // Pattern 1: `push-level <all|mentions|muted> --convo <uuid>` or `--group <g> --channel <ch>`
+    if let Ok(mode) = parse_notification_mode(first) {
+        if let Some(cid) = convo_flag.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok((None, cid.to_owned(), Some(mode)));
+        }
+        if let (Some(g), Some(ch)) = (
+            group_flag.map(str::trim).filter(|s| !s.is_empty()),
+            channel_flag.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            return Ok((Some(g.to_owned()), ch.to_owned(), Some(mode)));
+        }
+        if let Some(s) = second.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(t) = third.map(str::trim).filter(|s| !s.is_empty()) {
+                return Ok((Some(s.to_owned()), t.to_owned(), Some(mode)));
+            }
+            return Ok((None, s.to_owned(), Some(mode)));
+        }
+        anyhow::bail!(
+            "specify --convo <conversation_id> or --group <group> --channel <#channel> with push-level `{first}`"
+        );
+    }
+
+    // Pattern 2: `push-level <group> <channel> [<all|mentions|muted>]`
+    if let Some(t) = third.map(str::trim).filter(|s| !s.is_empty()) {
+        let mode = parse_notification_mode(t)?;
+        let ch = second
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("missing channel argument"))?;
+        return Ok((Some(first.trim().to_owned()), ch.to_owned(), Some(mode)));
+    }
+
+    // Pattern 3: `push-level <convo> <all|mentions|muted>` OR `push-level <group> <channel>` (GET)
+    if let Some(s) = second.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(mode) = parse_notification_mode(s) {
+            return Ok((None, first.trim().to_owned(), Some(mode)));
+        }
+        return Ok((Some(first.trim().to_owned()), s.to_owned(), None));
+    }
+
+    // Pattern 4: `push-level <convo>` (GET)
+    Ok((None, first.trim().to_owned(), None))
 }
 
 async fn resolve_group_did_arg(

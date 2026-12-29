@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use catbird_mls::client::{ChannelNotificationMode, ChannelVerificationProgress};
 use catbird_mls::metadata::{ChannelPostPolicy, WorkspaceBindingStatus};
 use catbird_mls::workspaces::{WorkspaceSummary, DEFAULT_CHANNELS_SKEY};
 use catmos_core::chat::service::ChatService;
@@ -88,6 +89,7 @@ pub struct WorkspaceChannelItem {
     pub unlisted: bool,
     pub archived: bool,
     pub muted: bool,
+    pub notification_mode: Option<ChannelNotificationMode>,
     pub binding_status: WorkspaceBindingStatus,
     pub joined: bool,
 }
@@ -99,6 +101,7 @@ pub struct WorkspacePaneState {
     pub handle: String,
     pub display_name: String,
     pub host_origin: String,
+    pub member_count: u64,
     pub categories: Vec<WorkspaceCategoryItem>,
     pub channels: Vec<WorkspaceChannelItem>,
     pub host_unreachable: bool,
@@ -180,6 +183,15 @@ pub struct App {
 
     /// Explicit rail visibility toggle (rail also auto-shows whenever `workspaces` is non-empty).
     pub workspace_rail_visible: bool,
+
+    /// Per-channel push notification modes (`all | mentions | muted`, `W2-4`, Spec §6.5).
+    pub channel_notification_modes: HashMap<String, ChannelNotificationMode>,
+
+    /// Per-channel non-blocking `D-1` background verification progress (`W2-4`, Spec §6.4 #4).
+    pub channel_verification_progress: HashMap<String, ChannelVerificationProgress>,
+
+    /// Per-channel DIDs with one or more 60-day dormant device leaves (`W2-4`, Spec §6.4 #2).
+    pub channel_dormant_dids: HashMap<String, HashSet<String>>,
 }
 
 impl App {
@@ -214,6 +226,9 @@ impl App {
             workspaces: Vec::new(),
             active_scope: ActiveWorkspaceScope::DirectMessages,
             workspace_rail_visible: false,
+            channel_notification_modes: HashMap::new(),
+            channel_verification_progress: HashMap::new(),
+            channel_dormant_dids: HashMap::new(),
         }
     }
 
@@ -579,7 +594,15 @@ impl App {
                 .into_iter()
                 .map(|ch| {
                     let unlisted = !ch.space_uri.ends_with(&format!("/{DEFAULT_CHANNELS_SKEY}"));
-                    let muted = ch.name.eq_ignore_ascii_case("coord-raw");
+                    let cached_mode = self
+                        .channel_notification_modes
+                        .get(&ch.conversation_id)
+                        .copied();
+                    let default_muted = ch.name.eq_ignore_ascii_case("coord-raw");
+                    let notification_mode =
+                        cached_mode.or(default_muted.then_some(ChannelNotificationMode::Muted));
+                    let muted = notification_mode == Some(ChannelNotificationMode::Muted)
+                        || (notification_mode.is_none() && default_muted);
                     let joined = joined_ids.contains(ch.conversation_id.as_str());
                     WorkspaceChannelItem {
                         rkey: ch.rkey,
@@ -593,6 +616,7 @@ impl App {
                         unlisted,
                         archived: ch.archived,
                         muted,
+                        notification_mode,
                         binding_status: ch.binding_status,
                         joined,
                     }
@@ -605,6 +629,7 @@ impl App {
                 handle: ws.handle,
                 display_name: ws.display_name,
                 host_origin: ws.host_origin,
+                member_count: ws.member_count,
                 categories,
                 channels,
                 host_unreachable: false,
@@ -664,6 +689,89 @@ impl App {
             }
         }
         None
+    }
+
+    /// Update per-channel push notification mode and keep workspace sidebar mute state synced.
+    pub fn set_channel_notification_mode(
+        &mut self,
+        convo_id: String,
+        mode: ChannelNotificationMode,
+    ) {
+        for ws in &mut self.workspaces {
+            for ch in &mut ws.channels {
+                if ch.conversation_id == convo_id {
+                    ch.notification_mode = Some(mode);
+                    ch.muted = mode == ChannelNotificationMode::Muted;
+                }
+            }
+        }
+        self.channel_notification_modes.insert(convo_id, mode);
+    }
+
+    /// Resolve effective per-channel push mode (`all | mentions | muted`), defaulting to
+    /// `mentions` when member count exceeds 50 (`Spec §6.5`).
+    pub fn effective_channel_notification_mode(&self, convo_id: &str) -> ChannelNotificationMode {
+        if let Some(&mode) = self.channel_notification_modes.get(convo_id) {
+            return mode;
+        }
+        let mut member_hint: u64 = self
+            .conversations
+            .iter()
+            .find(|c| c.conversation_id == convo_id)
+            .map(|c| c.members.len() as u64)
+            .unwrap_or(0);
+        for ws in &self.workspaces {
+            if let Some(ch) = ws.channels.iter().find(|c| c.conversation_id == convo_id) {
+                if let Some(mode) = ch.notification_mode {
+                    return mode;
+                }
+                if ch.muted {
+                    return ChannelNotificationMode::Muted;
+                }
+                member_hint = member_hint.max(ws.member_count);
+            }
+        }
+        let count = u32::try_from(member_hint).unwrap_or(u32::MAX);
+        ChannelNotificationMode::default_for_channel_member_count(count)
+    }
+
+    /// Update non-blocking background `D-1` verification progress for a channel.
+    pub fn set_channel_verification_progress(
+        &mut self,
+        convo_id: String,
+        progress: ChannelVerificationProgress,
+    ) {
+        self.channel_verification_progress
+            .insert(convo_id, progress);
+    }
+
+    /// Return `D-1` verification progress for the active conversation, if tracked.
+    pub fn active_channel_verification_progress(&self) -> Option<&ChannelVerificationProgress> {
+        let cid = self.active_conversation()?.conversation_id.as_str();
+        self.channel_verification_progress.get(cid)
+    }
+
+    /// Record DIDs with 60-day dormant leaves for the active member panel.
+    pub fn set_channel_dormant_dids(&mut self, convo_id: String, dids: HashSet<String>) {
+        if dids.is_empty() {
+            self.channel_dormant_dids.remove(&convo_id);
+        } else {
+            self.channel_dormant_dids.insert(convo_id, dids);
+        }
+    }
+
+    /// Returns `true` when `user_did` has a 60-day dormant leaf in the active conversation.
+    pub fn is_member_dormant_in_active_convo(&self, user_did: &str) -> bool {
+        let Some(cid) = self
+            .active_conversation()
+            .map(|c| c.conversation_id.as_str())
+        else {
+            return false;
+        };
+        let bare = user_did.split('#').next().unwrap_or(user_did);
+        self.channel_dormant_dids
+            .get(cid)
+            .is_some_and(|set| set.contains(user_did) || set.contains(bare))
     }
 
     /// Indices into `self.conversations` that belong to DMs & private groups (excluding

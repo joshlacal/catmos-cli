@@ -11,7 +11,8 @@
 pub mod workspaces;
 
 pub use workspaces::{
-    parse_history_policy, parse_post_policy, resolve_workspace_handle, JoinedWorkspaceChannel,
+    parse_history_policy, parse_notification_mode, parse_post_policy, resolve_workspace_handle,
+    ChannelPushLevelOutput, ChannelRosterOutput, ChannelVerifyStatusOutput, JoinedWorkspaceChannel,
     ListedWorkspaceChannels, WorkspaceChannelService, DEFAULT_WORKSPACE_HOST_URL,
 };
 

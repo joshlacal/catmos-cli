@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use catbird_mls::client::ChannelNotificationMode;
 use catbird_mls::metadata::ChannelPostPolicy;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -206,11 +207,23 @@ fn render_channel_item(
         "#"
     };
 
+    let mode = app.effective_channel_notification_mode(&ch.conversation_id);
+    let is_muted = ch.muted || mode == ChannelNotificationMode::Muted;
+
     let mut suffix = String::new();
     if ch.archived {
         suffix.push_str(" [arch]");
-    } else if ch.muted {
+    } else if is_muted {
         suffix.push_str(" [muted]");
+    } else if mode == ChannelNotificationMode::Mentions {
+        suffix.push_str(" [@]");
+    }
+    if let Some(progress) = app.channel_verification_progress.get(&ch.conversation_id) {
+        if progress.failed_leaves > 0 || !progress.quarantined_leaf_identities.is_empty() {
+            suffix.push_str(" [D1!]");
+        } else if !progress.fully_verified && progress.pending_leaves > 0 {
+            suffix.push_str(" [D1~]");
+        }
     }
     if !ch.joined {
         suffix.push_str(" [+]");
@@ -220,9 +233,9 @@ fn render_channel_item(
         Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD)
-    } else if ch.archived || ch.muted {
+    } else if ch.archived || is_muted {
         Style::default().fg(Color::DarkGray)
-    } else if unread > 0 {
+    } else if unread > 0 && mode == ChannelNotificationMode::All {
         Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD)
@@ -232,21 +245,21 @@ fn render_channel_item(
 
     let marker = if is_active {
         Span::styled(" \u{25b8}", Style::default().fg(Color::Cyan))
-    } else if unread > 0 && !ch.muted {
+    } else if unread > 0 && !is_muted && mode == ChannelNotificationMode::All {
         Span::styled(" \u{25cf}", Style::default().fg(Color::Green))
     } else {
         Span::raw("  ")
     };
 
-    let label = format!("{icon}{}{suffix}", ch.name.trim_start_matches('#'));
-    let clipped = truncate_for_sidebar(&label, width);
+    let base = format!("{icon}{}", ch.name.trim_start_matches('#'));
+    let clipped = format_channel_label_preserving_suffix(&base, &suffix, width);
     ListItem::new(Line::from(vec![marker, Span::styled(clipped, style)]))
 }
 
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
-    use super::truncate_for_sidebar;
+    use super::{format_channel_label_preserving_suffix, truncate_for_sidebar};
 
     #[test]
     fn truncate_returns_empty_when_width_below_padding() {
@@ -267,6 +280,46 @@ mod tests {
         // budget = 10 - 4 = 6; output must be at most 6 chars including ellipsis.
         assert!(out.chars().count() <= 6);
     }
+
+    #[test]
+    fn channel_label_preserves_status_suffix_when_name_is_long() {
+        let out = format_channel_label_preserving_suffix("#engineering", " [@] [D1~]", 24);
+        assert!(out.ends_with(" [@] [D1~]"), "unexpected label: {out}");
+        assert!(out.chars().count() <= 20, "exceeded budget: {out}");
+
+        let exact = format_channel_label_preserving_suffix("#engineering", " [muted]", 24);
+        assert_eq!(exact, "#engineering [muted]");
+    }
+}
+
+/// Format a channel label for the sidebar, truncating the channel name before
+/// any status suffix (`[@]`, `[muted]`, `[D1~]`, `[D1!]`) so push-mode and D-1
+/// indicators remain visible at standard sidebar widths.
+fn format_channel_label_preserving_suffix(base: &str, suffix: &str, width: usize) -> String {
+    let budget = width.saturating_sub(4);
+    if budget == 0 {
+        return String::new();
+    }
+    let suffix_len = suffix.chars().count();
+    if suffix_len == 0 {
+        return truncate_for_sidebar(base, width);
+    }
+    if base.chars().count() + suffix_len <= budget {
+        return format!("{base}{suffix}");
+    }
+    if budget <= suffix_len + 2 {
+        return truncate_for_sidebar(&format!("{base}{suffix}"), width);
+    }
+    let name_budget = budget - suffix_len;
+    let mut clipped_name = String::with_capacity(name_budget);
+    for (taken, ch) in base.chars().enumerate() {
+        if taken + 1 >= name_budget {
+            clipped_name.push('\u{2026}');
+            break;
+        }
+        clipped_name.push(ch);
+    }
+    format!("{clipped_name}{suffix}")
 }
 
 /// Trim `s` to fit roughly within the sidebar's width, accounting for the

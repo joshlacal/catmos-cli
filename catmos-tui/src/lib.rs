@@ -492,6 +492,10 @@ pub(crate) async fn dispatch_app_event(
         }
         AppEvent::WorkspacesUpdated(workspaces) => {
             let ws_count = workspaces.len();
+            let channel_ids: Vec<String> = workspaces
+                .iter()
+                .flat_map(|ws| ws.channels.iter().map(|ch| ch.conversation_id.clone()))
+                .collect();
             app.set_workspaces(workspaces);
             if ws_count > 0 {
                 app.set_status(format!(
@@ -500,6 +504,21 @@ pub(crate) async fn dispatch_app_event(
                     ws_count,
                     if ws_count == 1 { "" } else { "s" }
                 ));
+            }
+            if !channel_ids.is_empty() {
+                spawn_channels_scaling_refresh(Arc::clone(&app.service), channel_ids, event_tx);
+            }
+        }
+        AppEvent::ChannelScalingUpdated {
+            convo_id,
+            notification_mode,
+            verification_progress,
+        } => {
+            if let Some(mode) = notification_mode {
+                app.set_channel_notification_mode(convo_id.clone(), mode);
+            }
+            if let Some(progress) = verification_progress {
+                app.set_channel_verification_progress(convo_id, progress);
             }
         }
         AppEvent::GroupReset {
@@ -717,18 +736,22 @@ async fn handle_chat_key(
         Action::NextConvo | Action::NextChannel => {
             app.next_conversation();
             reload_messages(app).await;
+            spawn_active_channel_scaling_refresh(app, event_tx);
         }
         Action::PrevConvo | Action::PrevChannel => {
             app.prev_conversation();
             reload_messages(app).await;
+            spawn_active_channel_scaling_refresh(app, event_tx);
         }
         Action::NextWorkspace => {
             app.next_workspace();
             reload_messages(app).await;
+            spawn_active_channel_scaling_refresh(app, event_tx);
         }
         Action::PrevWorkspace => {
             app.prev_workspace();
             reload_messages(app).await;
+            spawn_active_channel_scaling_refresh(app, event_tx);
         }
         Action::SelectDmScope => {
             app.select_dm_scope();
@@ -737,6 +760,7 @@ async fn handle_chat_key(
         Action::SelectWorkspaceIndex(idx) => {
             app.select_workspace(idx);
             reload_messages(app).await;
+            spawn_active_channel_scaling_refresh(app, event_tx);
         }
         Action::SendMessage => {
             let text = app.take_input();
@@ -796,6 +820,85 @@ async fn handle_chat_key(
 
 /// Refresh from disk even when network sync is suspended. Keep network read
 /// receipts and status messages tied to explicit user or conversation events.
+fn spawn_channels_scaling_refresh(
+    service: Arc<ChatService>,
+    channel_ids: Vec<String>,
+    event_tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
+) {
+    let tx = event_tx.clone();
+    tokio::spawn(async move {
+        let Some(unified) = service.unified_client().await else {
+            return;
+        };
+        let u = Arc::clone(&unified);
+        let updates = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::with_capacity(channel_ids.len());
+            for cid in channel_ids {
+                let mode = u.get_channel_notification_mode(&cid).ok();
+                let progress = u.get_channel_verification_progress(&cid).ok();
+                if mode.is_some() || progress.is_some() {
+                    out.push((cid, mode, progress));
+                }
+            }
+            out
+        })
+        .await;
+        if let Ok(rows) = updates {
+            for (convo_id, notification_mode, verification_progress) in rows {
+                let _ = tx.send(AppEvent::ChannelScalingUpdated {
+                    convo_id,
+                    notification_mode,
+                    verification_progress,
+                });
+            }
+        }
+    });
+}
+
+fn spawn_active_channel_scaling_refresh(
+    app: &App,
+    event_tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
+) {
+    let Some((_, ch)) = app.active_channel_context() else {
+        return;
+    };
+    let cid = ch.conversation_id.clone();
+    let service = Arc::clone(&app.service);
+    let tx = event_tx.clone();
+    tokio::spawn(async move {
+        let Some(unified) = service.unified_client().await else {
+            return;
+        };
+        let u = Arc::clone(&unified);
+        let cid_for_task = cid.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mode = u
+                .fetch_channel_notification_mode(&cid_for_task)
+                .or_else(|_| u.get_channel_notification_mode(&cid_for_task))
+                .ok();
+            let progress = match u.get_channel_verification_progress(&cid_for_task) {
+                Ok(p) if p.pending_leaves > 0 => u
+                    .advance_channel_d1_verification_backlog(&cid_for_task, None)
+                    .ok()
+                    .or(Some(p)),
+                Ok(p) => Some(p),
+                Err(_) => None,
+            };
+            (mode, progress)
+        })
+        .await;
+        if let Ok((notification_mode, verification_progress)) = outcome {
+            if notification_mode.is_some() || verification_progress.is_some() {
+                let _ = tx.send(AppEvent::ChannelScalingUpdated {
+                    convo_id: cid,
+                    notification_mode,
+                    verification_progress,
+                });
+            }
+        }
+    });
+}
+
 async fn refresh_visible_messages(app: &mut App) {
     if let Some(convo) = app.active_conversation() {
         let cid = convo.conversation_id.clone();
@@ -1883,6 +1986,204 @@ mod tui_event_tests {
         // Narrow terminal renders cleanly without panic when workspace rail auto-hides.
         let mut narrow = ratatui::Terminal::new(TestBackend::new(44, 16)).unwrap();
         narrow.draw(|frame| widgets::render(frame, &app)).unwrap();
+
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn tui_renders_channel_push_mode_and_d1_verification_indicators() {
+        use catbird_mls::client::{ChannelNotificationMode, ChannelVerificationProgress};
+        use catbird_mls::groups::lifecycle::MemberRole;
+        use catbird_mls::metadata::{
+            ChannelHistoryPolicy, ChannelPostPolicy, WorkspaceBindingStatus,
+        };
+        use catbird_mls::workspaces::{
+            ChannelRecordDto, WorkspaceConfigDto, WorkspaceSummary, DEFAULT_CHANNELS_SKEY,
+        };
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use std::collections::HashSet;
+
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-w2-scaling-test-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Arc::new(
+            Database::open(&root.join("catmos.db"), "test-key")
+                .await
+                .unwrap(),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: "did:plc:self".to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+        let mut app = App::new(service, true, true);
+
+        let mut ch_large = sample_convo("convo-large");
+        ch_large.name = Some("#engineering".to_string());
+        ch_large.members = vec![catmos_core::types::Member {
+            did: "did:plc:dormantbob0001#dev1".to_string(),
+            user_did: "did:plc:dormantbob0001".to_string(),
+            device_id: Some("dev1".to_string()),
+            device_name: Some("Bob's Mac".to_string()),
+            is_admin: false,
+            is_moderator: true,
+            joined_at: chrono::Utc::now(),
+        }];
+        app.handle_cache.insert(
+            "did:plc:dormantbob0001".to_string(),
+            "bob.bsky.social".to_string(),
+        );
+        app.conversations = vec![ch_large];
+        app.select_conversation(0);
+
+        let ws_did = "did:plc:largews000000000000001";
+        let default_space =
+            format!("at:space/{ws_did}/blue.catbird.chat.channels/{DEFAULT_CHANNELS_SKEY}");
+        let created_at = "2026-12-28T12:00:00.000Z".to_string();
+        let summary = WorkspaceSummary {
+            group_did: ws_did.to_string(),
+            handle: "big.groups.catbird.blue".to_string(),
+            display_name: "Large Org".to_string(),
+            description: None,
+            host_origin: "https://groups.catbird.blue".to_string(),
+            host_did: "did:web:groups.catbird.blue".to_string(),
+            member_count: 120,
+            viewer_roles: vec!["member".to_string()],
+            viewer_mls_role: MemberRole::Member,
+            config: WorkspaceConfigDto {
+                default_sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                archive_indexer_did: None,
+                default_channel_space: default_space.clone(),
+                default_channel_id: Some("convo-large".to_string()),
+                default_history_visibility: Some("shared".to_string()),
+                created_at: created_at.clone(),
+            },
+            categories: Vec::new(),
+            channels: vec![ChannelRecordDto {
+                rkey: "ch-eng".to_string(),
+                space_uri: default_space,
+                channel_mode: "mls".to_string(),
+                conversation_id: "convo-large".to_string(),
+                sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                category_rkey: None,
+                name: "engineering".to_string(),
+                topic: None,
+                order: 100,
+                history_policy: ChannelHistoryPolicy::Shared,
+                rolling_days: None,
+                post_policy: ChannelPostPolicy::AllMembers,
+                invite_link_id: None,
+                invite_secret: None,
+                invite_mode: None,
+                archived: false,
+                created_at,
+                binding_status: WorkspaceBindingStatus::Verified,
+            }],
+        };
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        dispatch_app_event(&mut app, AppEvent::WorkspacesUpdated(vec![summary]), &tx).await;
+        dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::Char('1'), KeyModifiers::ALT),
+            &tx,
+        )
+        .await;
+
+        // 1. >50 members defaults push mode to `mentions` -> sidebar `[@]` & status bar `[push:mentions]`.
+        assert_eq!(
+            app.effective_channel_notification_mode("convo-large"),
+            ChannelNotificationMode::Mentions
+        );
+        let default_screen = screen_text(&app);
+        assert!(default_screen.contains("[@]"));
+        assert!(default_screen.contains("[push:mentions]"));
+
+        // 2. Non-blocking pending D-1 progress + dormant member badge render cleanly.
+        app.set_channel_dormant_dids(
+            "convo-large".to_string(),
+            HashSet::from(["did:plc:dormantbob0001".to_string()]),
+        );
+        dispatch_app_event(
+            &mut app,
+            AppEvent::ChannelScalingUpdated {
+                convo_id: "convo-large".to_string(),
+                notification_mode: None,
+                verification_progress: Some(ChannelVerificationProgress {
+                    conversation_id: "convo-large".to_string(),
+                    total_leaves: 20,
+                    verified_leaves: 5,
+                    pending_leaves: 15,
+                    failed_leaves: 0,
+                    fully_verified: false,
+                    quarantined_leaf_identities: Vec::new(),
+                }),
+            },
+            &tx,
+        )
+        .await;
+        let pending_screen = screen_text(&app);
+        assert!(pending_screen.contains("[D-1:5/20]"));
+        assert!(pending_screen.contains("[D1~]"));
+        assert!(pending_screen.contains("[dormant]"));
+
+        // 3. Updating push mode to Muted + completing D-1 updates sidebar & status bar.
+        dispatch_app_event(
+            &mut app,
+            AppEvent::ChannelScalingUpdated {
+                convo_id: "convo-large".to_string(),
+                notification_mode: Some(ChannelNotificationMode::Muted),
+                verification_progress: Some(ChannelVerificationProgress {
+                    conversation_id: "convo-large".to_string(),
+                    total_leaves: 20,
+                    verified_leaves: 20,
+                    pending_leaves: 0,
+                    failed_leaves: 0,
+                    fully_verified: true,
+                    quarantined_leaf_identities: Vec::new(),
+                }),
+            },
+            &tx,
+        )
+        .await;
+        let verified_screen = screen_text(&app);
+        assert!(verified_screen.contains("[push:muted]"));
+        assert!(verified_screen.contains("[muted]"));
+        assert!(verified_screen.contains("[D-1:\u{2713}]"));
+
+        // 4. Failed D-1 leaves surface alert in sidebar (`[D1!]`) and status bar (`[D-1:! ...]`).
+        dispatch_app_event(
+            &mut app,
+            AppEvent::ChannelScalingUpdated {
+                convo_id: "convo-large".to_string(),
+                notification_mode: Some(ChannelNotificationMode::All),
+                verification_progress: Some(ChannelVerificationProgress {
+                    conversation_id: "convo-large".to_string(),
+                    total_leaves: 20,
+                    verified_leaves: 18,
+                    pending_leaves: 1,
+                    failed_leaves: 1,
+                    fully_verified: false,
+                    quarantined_leaf_identities: vec!["did:plc:rogue#dev1".to_string()],
+                }),
+            },
+            &tx,
+        )
+        .await;
+        let alert_screen = screen_text(&app);
+        assert!(alert_screen.contains("[push:all]"));
+        assert!(alert_screen.contains("[D1!]"));
+        assert!(alert_screen.contains("[D-1:! 18/20 (1 failed)]"));
 
         db.close().await;
         let _ = std::fs::remove_dir_all(&root);

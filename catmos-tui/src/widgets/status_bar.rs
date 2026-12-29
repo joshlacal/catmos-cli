@@ -1,3 +1,4 @@
+use catbird_mls::client::ChannelNotificationMode;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -42,6 +43,16 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         if ch.archived {
             parts.push(Span::styled(" [archived]", bg.fg(Color::Gray)));
         }
+        let push_mode = app.effective_channel_notification_mode(&ch.conversation_id);
+        let push_style = match push_mode {
+            ChannelNotificationMode::All => bg.fg(Color::Cyan),
+            ChannelNotificationMode::Mentions => bg.fg(Color::Yellow),
+            ChannelNotificationMode::Muted => bg.fg(Color::Gray),
+        };
+        parts.push(Span::styled(
+            format!(" [push:{}]", push_mode.as_wire_str()),
+            push_style,
+        ));
     } else if let Some(convo) = app.active_conversation() {
         let name = convo
             .alias
@@ -59,6 +70,30 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
             ),
             bg,
         ));
+    }
+
+    if let Some(progress) = app.active_channel_verification_progress() {
+        let (d1_text, d1_color) =
+            if progress.failed_leaves > 0 || !progress.quarantined_leaf_identities.is_empty() {
+                (
+                    format!(
+                        " [D-1:! {}/{} ({} failed)]",
+                        progress.verified_leaves, progress.total_leaves, progress.failed_leaves
+                    ),
+                    Color::LightRed,
+                )
+            } else if progress.fully_verified && progress.pending_leaves == 0 {
+                (" [D-1:\u{2713}]".to_string(), Color::LightGreen)
+            } else {
+                (
+                    format!(
+                        " [D-1:{}/{}]",
+                        progress.verified_leaves, progress.total_leaves
+                    ),
+                    Color::Yellow,
+                )
+            };
+        parts.push(Span::styled(d1_text, bg.fg(d1_color)));
     }
 
     parts.push(Span::styled(" · ", bg));

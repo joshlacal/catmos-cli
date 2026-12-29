@@ -2490,6 +2490,100 @@ impl CliUnifiedMlsClient {
     ) -> anyhow::Result<LabyrinthRevocationOutcome> {
         Ok(self.sdk.revoke_labyrinth_device(target_device_id)?)
     }
+
+    // -----------------------------------------------------------------------
+    // Wave 2 Scalable MLS Channels (`Task W2-4`)
+    // -----------------------------------------------------------------------
+
+    /// Fetch a single snapshot-committed page from `blue.catbird.chat.getConversationRoster`.
+    pub fn get_conversation_roster_page(
+        &self,
+        conversation_id: &str,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+        roster_version: Option<i64>,
+    ) -> anyhow::Result<catbird_mls::PaginatedRosterPage> {
+        Ok(self
+            .sdk
+            .get_conversation_roster_page(conversation_id, cursor, limit, roster_version)?)
+    }
+
+    /// Paginate `blue.catbird.chat.getConversationRoster` to completion with automatic
+    /// `409 SnapshotChanged` restarts and canonical `O8` `rosterHash` verification.
+    pub fn fetch_complete_conversation_roster(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<catbird_mls::PaginatedRosterPage> {
+        Ok(self
+            .sdk
+            .fetch_complete_conversation_roster(conversation_id)?)
+    }
+
+    /// Read non-blocking background `D-1` device-key verification progress for a channel.
+    pub fn get_channel_verification_progress(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<catbird_mls::ChannelVerificationProgress> {
+        Ok(self
+            .sdk
+            .get_channel_verification_progress(conversation_id)?)
+    }
+
+    /// Advance the bounded 5-way background `D-1` verification backlog for a channel.
+    pub fn advance_channel_d1_verification_backlog(
+        &self,
+        conversation_id: &str,
+        max_dids: Option<u32>,
+    ) -> anyhow::Result<catbird_mls::ChannelVerificationProgress> {
+        Ok(self
+            .sdk
+            .advance_channel_d1_verification_backlog(conversation_id, max_dids)?)
+    }
+
+    /// List `O12` quarantined inbound channel entries whose sender leaf failed `D-1` verification.
+    pub fn list_channel_d1_quarantined_entries(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<Vec<catbird_mls::ChannelD1QuarantineRecord>> {
+        Ok(self
+            .sdk
+            .list_channel_d1_quarantined_entries(conversation_id)?)
+    }
+
+    /// Read cached or default per-channel push notification mode (`all | mentions | muted`).
+    pub fn get_channel_notification_mode(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<catbird_mls::ChannelNotificationMode> {
+        Ok(self.sdk.get_channel_notification_mode(conversation_id)?)
+    }
+
+    /// Fetch this device's push notification mode from `GET /xrpc/blue.catbird.chat.getConversationPushLevel`.
+    pub fn fetch_channel_notification_mode(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<catbird_mls::ChannelNotificationMode> {
+        Ok(self.sdk.fetch_channel_notification_mode(conversation_id)?)
+    }
+
+    /// Set this device's push notification mode via `POST /xrpc/blue.catbird.chat.setConversationPushLevel`.
+    pub fn set_channel_notification_mode(
+        &self,
+        conversation_id: &str,
+        mode: catbird_mls::ChannelNotificationMode,
+    ) -> anyhow::Result<catbird_mls::ChannelNotificationMode> {
+        Ok(self
+            .sdk
+            .set_channel_notification_mode(conversation_id, mode)?)
+    }
+
+    /// List 60-day dormant leaves flagged in `getConversationRoster` for a channel.
+    pub fn list_dormant_channel_leaves(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<Vec<catbird_mls::ChannelRosterLeaf>> {
+        Ok(self.sdk.list_dormant_channel_leaves(conversation_id)?)
+    }
 }
 
 #[cfg(test)]
