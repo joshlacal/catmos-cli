@@ -19,8 +19,6 @@
 //! richer renderer (resizing, cell-aware placement) is a follow-up that
 //! can plug into the same gate without touching the storage layer.
 
-#![allow(dead_code)]
-
 /// Detected terminal image protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AvatarProtocol {
@@ -60,10 +58,24 @@ pub fn placeholder_label(content_type: Option<&str>) -> String {
     }
 }
 
-/// Render an avatar to a string fragment that the caller can embed in a
-/// `Span` / `Line`. With the `terminal-images` feature enabled and a
-/// supported terminal, the returned string contains escape sequences
-/// that decode inline; otherwise this is the placeholder label.
+/// Build a short printable placeholder for text-only ratatui widgets
+/// (such as `Span` / `Line` in the sidebar) that strip terminal control
+/// characters. Returns `None` when `bytes` is missing or empty.
+pub fn render_placeholder(bytes: Option<&[u8]>, content_type: Option<&str>) -> Option<String> {
+    let bytes = bytes?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(placeholder_label(content_type))
+}
+
+/// Render an avatar to a raw terminal string fragment. With the
+/// `terminal-images` feature enabled and a Kitty-compatible terminal,
+/// the returned string contains raw Kitty graphics escape sequences
+/// (`ESC _G ... ESC \`) and must only be written via a graphics-aware
+/// path — do NOT pass this to ratatui `Span` / `Line`, which strip
+/// control characters and would display the command text and base64
+/// payload verbatim. Use [`render_placeholder`] for text-only widgets.
 ///
 /// Returns `None` when `bytes` is empty.
 pub fn render_inline(bytes: Option<&[u8]>, content_type: Option<&str>) -> Option<String> {
@@ -85,36 +97,7 @@ pub fn render_inline(bytes: Option<&[u8]>, content_type: Option<&str>) -> Option
 
     #[cfg(not(feature = "terminal-images"))]
     {
-        let _ = content_type;
         Some(placeholder_label(content_type))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn placeholder_label_contains_content_type() {
-        assert_eq!(placeholder_label(Some("image/png")), "[avatar image/png]");
-        assert_eq!(placeholder_label(None), "[avatar]");
-        assert_eq!(placeholder_label(Some("")), "[avatar]");
-        assert_eq!(
-            placeholder_label(Some("\x1b[31mimage/png\x1b[0m\u{202E}")),
-            "[avatar image/png]"
-        );
-        assert_eq!(placeholder_label(Some("\x1b[31m\u{202E}")), "[avatar]");
-    }
-
-    #[test]
-    fn render_inline_returns_none_for_empty_bytes() {
-        assert!(render_inline(None, None).is_none());
-        assert!(render_inline(Some(&[]), None).is_none());
-    }
-
-    #[test]
-    fn render_inline_returns_some_for_nonempty_bytes() {
-        assert!(render_inline(Some(&[1, 2, 3]), Some("image/png")).is_some());
     }
 }
 
@@ -151,4 +134,46 @@ fn render_kitty(bytes: &[u8], content_type: Option<&str>) -> String {
         i = end;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_label_contains_content_type() {
+        assert_eq!(placeholder_label(Some("image/png")), "[avatar image/png]");
+        assert_eq!(placeholder_label(None), "[avatar]");
+        assert_eq!(placeholder_label(Some("")), "[avatar]");
+        assert_eq!(
+            placeholder_label(Some("\x1b[31mimage/png\x1b[0m\u{202E}")),
+            "[avatar image/png]"
+        );
+        assert_eq!(placeholder_label(Some("\x1b[31m\u{202E}")), "[avatar]");
+    }
+
+    #[test]
+    fn render_inline_returns_none_for_empty_bytes() {
+        assert!(render_inline(None, None).is_none());
+        assert!(render_inline(Some(&[]), None).is_none());
+    }
+
+    #[test]
+    fn render_inline_returns_some_for_nonempty_bytes() {
+        assert!(render_inline(Some(&[1, 2, 3]), Some("image/png")).is_some());
+    }
+
+    #[test]
+    fn render_placeholder_returns_printable_label_or_none() {
+        assert_eq!(render_placeholder(None, Some("image/png")), None);
+        assert_eq!(render_placeholder(Some(&[]), Some("image/png")), None);
+        assert_eq!(
+            render_placeholder(Some(&[1, 2, 3]), Some("image/png")).as_deref(),
+            Some("[avatar image/png]")
+        );
+        assert_eq!(
+            render_placeholder(Some(&[1, 2, 3]), None).as_deref(),
+            Some("[avatar]")
+        );
+    }
 }

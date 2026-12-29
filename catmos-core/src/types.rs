@@ -1,17 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// Canonical sequence owns confirmed display order. Zero represents an
-/// unconfirmed or legacy row, retained at the end in timestamp/ID order.
-#[allow(dead_code)]
-pub(crate) fn message_order_key<'a>(
-    sequence: u64,
-    timestamp: &'a DateTime<Utc>,
-    id: &'a str,
-) -> (bool, u64, &'a DateTime<Utc>, &'a str) {
-    (sequence == 0, sequence, timestamp, id)
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
     pub conversation_id: String,
@@ -58,7 +47,7 @@ pub struct Member {
     pub joined_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
     pub convo_id: String,

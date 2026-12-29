@@ -77,10 +77,13 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                     .as_deref()
                     .map(sanitize_single_line)
                     .filter(|d| !d.trim().is_empty());
-                let detail_text = match (clean_desc.as_deref(), convo.avatar_bytes.is_some()) {
+                let detail_text = match (clean_desc.as_deref(), convo.avatar_bytes.as_deref()) {
                     (Some(desc), _) => Some(truncate_for_sidebar(desc, area.width as usize)),
-                    (None, true) => Some("[avatar]".to_string()),
-                    _ => None,
+                    (None, avatar_bytes) => crate::widgets::avatar::render_placeholder(
+                        avatar_bytes,
+                        convo.avatar_content_type.as_deref(),
+                    )
+                    .map(|label| truncate_for_sidebar(&label, area.width as usize)),
                 };
                 if let Some(detail) = detail_text {
                     lines.push(Line::from(vec![Span::raw("  "), Span::styled(detail, dim)]));

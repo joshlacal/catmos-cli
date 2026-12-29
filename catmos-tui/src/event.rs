@@ -2,7 +2,7 @@ use crossterm::event::{self, Event, KeyEvent};
 use tokio::sync::mpsc;
 use tracing::error;
 
-use catmos_core::types::Conversation;
+use catmos_core::types::{Conversation, Message};
 use catmos_core::unified_client::{
     PeerRepinProposalInfo, PlatformChangeEvent, RegisteredDeviceInfo,
 };
@@ -14,6 +14,15 @@ pub enum AppEvent {
     Key(KeyEvent),
     /// Periodic tick for UI refresh.
     Tick,
+    /// Terminal was resized and needs a redraw.
+    Resize,
+    /// Local messages loaded asynchronously from SQLCipher for a conversation.
+    MessagesLoaded {
+        convo_id: String,
+        generation: u64,
+        advance_read_state: bool,
+        result: Result<Vec<Message>, String>,
+    },
     /// An incoming chat message (from WebSocket).
     ChatMessage { convo_id: String },
     /// The MLS epoch advanced for a conversation — re-fetch messages.
@@ -96,6 +105,11 @@ impl EventLoop {
                     match read_result {
                         Ok(Ok(Event::Key(key))) => {
                             if event_tx.send(AppEvent::Key(key)).is_err() {
+                                return; // receiver dropped
+                            }
+                        }
+                        Ok(Ok(Event::Resize(_, _))) => {
+                            if event_tx.send(AppEvent::Resize).is_err() {
                                 return; // receiver dropped
                             }
                         }
