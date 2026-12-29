@@ -45,6 +45,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python scripts/package-native.py checkout
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: catmos-cli
+          shared-key: catmos-cli-verify
+          key: ${{ hashFiles('catmos-cli/scripts/canonical-sibling-provenance.env') }}
       - name: Verify canonical sibling dependencies
         run: |
           bash scripts/check-canonical-sibling-deps.sh
@@ -66,6 +71,7 @@ jobs:
           cargo test --workspace --locked --features catmos-core/vendored-openssl -- --skip golden_50_cli_conformance_
 
   package:
+    needs: verify
     if: >-
       github.event_name != 'pull_request' ||
       (github.event.action == 'labeled' && github.event.label.name == 'ci:full-matrix') ||
