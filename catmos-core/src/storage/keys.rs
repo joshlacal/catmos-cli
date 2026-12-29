@@ -68,11 +68,10 @@ pub fn load_or_create_content_root_key(config_dir: &Path, user_did: &str) -> Res
     Ok(buf)
 }
 
-/// Remove the content-root key file for `user_did`, if present. Reserved for
-/// the eventual "wipe this account from this device" flow; not yet wired
-/// into `logout` (which only clears the in-memory key so re-login on the
-/// same machine resumes the same HMAC chain seed).
-#[allow(dead_code)]
+/// Remove the content-root key file for `user_did`, if present.
+///
+/// Called during `catmos logout` (`catmos/src/main.rs`) when clearing local
+/// session material for an account.
 pub fn delete_content_root_key(config_dir: &Path, user_did: &str) -> Result<()> {
     let path = config_dir
         .join("mls-content-root")

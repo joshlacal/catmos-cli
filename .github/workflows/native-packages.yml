@@ -4,10 +4,6 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled]
-    paths-ignore:
-      - 'AGENTS.md'
-      - 'CLAUDE.md'
-      - 'docs/**'
   push:
     branches: [main]
     tags:
@@ -49,6 +45,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python scripts/package-native.py checkout
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: catmos-cli
+          shared-key: catmos-cli-verify
+          key: ${{ hashFiles('catmos-cli/scripts/canonical-sibling-provenance.env') }}
       - name: Verify canonical sibling dependencies
         run: |
           bash scripts/check-canonical-sibling-deps.sh
@@ -57,6 +58,8 @@ jobs:
         run: |
           bash scripts/check-canonical-sibling-provenance.sh
           bash scripts/test/check-canonical-sibling-provenance-test.sh
+      - name: Verify GitHub ruleset definition
+        run: ./scripts/test-github-ruleset.sh
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
@@ -68,6 +71,7 @@ jobs:
           cargo test --workspace --locked --features catmos-core/vendored-openssl -- --skip golden_50_cli_conformance_
 
   package:
+    needs: verify
     if: >-
       github.event_name != 'pull_request' ||
       (github.event.action == 'labeled' && github.event.label.name == 'ci:full-matrix') ||
