@@ -7,6 +7,93 @@ static PROFILE: OnceLock<Option<String>> = OnceLock::new();
 
 use crate::error::{CatmosError, Result};
 
+/// Explicit per-profile storage and keyring context so one process can host
+/// multiple independent profiles concurrently without colliding on the
+/// process-global `PROFILE` `OnceLock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileContext {
+    name: Option<String>,
+    config_base: PathBuf,
+    data_base: PathBuf,
+}
+
+impl ProfileContext {
+    /// Construct a profile context rooted under the platform's default
+    /// `catmos-cli` config and data directories.
+    pub fn new(profile: Option<&str>) -> Result<Self> {
+        let name = profile
+            .map(validate_profile)
+            .transpose()?
+            .map(str::to_owned);
+        let config_base = dirs::config_dir()
+            .ok_or_else(|| CatmosError::Config("Cannot determine config directory".into()))?
+            .join("catmos-cli");
+        let data_base = dirs::data_dir()
+            .ok_or_else(|| CatmosError::Config("Cannot determine data directory".into()))?
+            .join("catmos-cli");
+        Ok(Self {
+            name,
+            config_base,
+            data_base,
+        })
+    }
+
+    /// Construct a profile context rooted under explicit base directories (primarily for tests).
+    pub fn new_at(profile: Option<&str>, config_base: PathBuf, data_base: PathBuf) -> Result<Self> {
+        let name = profile
+            .map(validate_profile)
+            .transpose()?
+            .map(str::to_owned);
+        Ok(Self {
+            name,
+            config_base,
+            data_base,
+        })
+    }
+
+    /// Construct the un-profiled default CLI context preserving legacy paths and keychain names.
+    pub fn default_cli() -> Result<Self> {
+        Self::new(None)
+    }
+
+    /// Construct a context reflecting the process-global profile initialized via
+    /// `Config::initialize_profile`.
+    pub fn current() -> Result<Self> {
+        Self::new(Config::profile())
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    pub fn config_dir(&self) -> Result<PathBuf> {
+        let dir = profile_directory(self.config_base.clone(), self.name.as_deref());
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    pub fn data_dir(&self) -> Result<PathBuf> {
+        let dir = profile_directory(self.data_base.clone(), self.name.as_deref());
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// Keep the SDK's artifact cleanup inside this profile's own data directory.
+    pub fn native_storage_root(&self) -> Result<PathBuf> {
+        native_storage_root_at(&self.data_dir()?)
+    }
+
+    /// Per-account data directory inside this profile's data directory.
+    pub fn account_data_dir(&self, did: &str) -> Result<PathBuf> {
+        Config::account_data_dir_at(&self.data_dir()?, did)
+    }
+
+    /// Preserve default keychain services; named profiles always use independent entries.
+    pub fn keychain_service(&self, base: &str) -> String {
+        profile_keychain_service(base, self.name.as_deref())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedAccountInfo {
     pub did: String,
@@ -93,33 +180,28 @@ impl Config {
     }
 
     pub fn config_dir() -> Result<PathBuf> {
-        let base = dirs::config_dir()
-            .ok_or_else(|| CatmosError::Config("Cannot determine config directory".into()))?
-            .join("catmos-cli");
-        let dir = profile_directory(base, Self::profile());
-        std::fs::create_dir_all(&dir)?;
-        Ok(dir)
+        ProfileContext::current()?.config_dir()
     }
 
     pub fn data_dir() -> Result<PathBuf> {
-        let base = dirs::data_dir()
-            .ok_or_else(|| CatmosError::Config("Cannot determine data directory".into()))?
-            .join("catmos-cli");
-        let dir = profile_directory(base, Self::profile());
-        std::fs::create_dir_all(&dir)?;
-        Ok(dir)
+        ProfileContext::current()?.data_dir()
     }
 
     /// Refuse legacy profiles before commands can modify configuration, sessions or keys.
-    pub fn prepare_native_profile() -> Result<()> {
-        let root = native_storage_root_at(&Self::data_dir()?)?;
+    pub fn prepare_native_profile_for(ctx: &ProfileContext) -> Result<()> {
+        let root = ctx.native_storage_root()?;
         std::fs::create_dir_all(root)?;
         Ok(())
     }
 
+    /// Refuse legacy profiles before commands can modify configuration, sessions or keys.
+    pub fn prepare_native_profile() -> Result<()> {
+        Self::prepare_native_profile_for(&ProfileContext::current()?)
+    }
+
     /// Keep the SDK's artifact cleanup inside its own data directory.
     pub fn native_storage_root() -> Result<PathBuf> {
-        native_storage_root_at(&Self::data_dir()?)
+        ProfileContext::current()?.native_storage_root()
     }
 
     /// Compute the 16-hex-char directory key used under `{data_dir}/accounts/`.
@@ -134,7 +216,7 @@ impl Config {
 
     /// Per-account data directory, using SHA-256 hash prefix of DID for the directory name.
     pub fn account_data_dir(did: &str) -> Result<PathBuf> {
-        Self::account_data_dir_at(&Self::data_dir()?, did)
+        ProfileContext::current()?.account_data_dir(did)
     }
 
     /// Per-account data directory rooted at an explicit `data_dir`.
@@ -146,10 +228,20 @@ impl Config {
     }
 
     /// Persist `{did, handle}` metadata inside `{data_dir}/accounts/{16-hex}/account.json` (`0o600` on Unix)
+    /// for an explicit profile context.
+    pub fn save_account_metadata_for(
+        ctx: &ProfileContext,
+        did: &str,
+        handle: Option<&str>,
+    ) -> Result<()> {
+        let data_dir = ctx.data_dir()?;
+        Self::save_account_metadata_at(&data_dir, did, handle)
+    }
+
+    /// Persist `{did, handle}` metadata inside `{data_dir}/accounts/{16-hex}/account.json` (`0o600` on Unix)
     /// so `catmos accounts` and `catmos switch <handle>` can resolve saved accounts without opening SQLCipher.
     pub fn save_account_metadata(did: &str, handle: Option<&str>) -> Result<()> {
-        let data_dir = Self::data_dir()?;
-        Self::save_account_metadata_at(&data_dir, did, handle)
+        Self::save_account_metadata_for(&ProfileContext::current()?, did, handle)
     }
 
     pub fn canonicalize_did_input(raw: &str) -> Result<String> {
@@ -338,26 +430,36 @@ impl Config {
         )))
     }
 
-    /// Load config from disk, falling back to defaults.
-    pub fn load() -> Result<Self> {
-        let path = Self::config_dir()?.join("config.toml");
+    /// Load config from disk for an explicit profile context, falling back to defaults.
+    pub fn load_for(ctx: &ProfileContext) -> Result<Self> {
+        let path = ctx.config_dir()?.join("config.toml");
         if path.exists() {
             let contents = std::fs::read_to_string(&path)?;
             toml::from_str(&contents).map_err(|e| CatmosError::Config(e.to_string()))
         } else {
             let config = Self::default();
-            config.save()?;
+            config.save_for(ctx)?;
             Ok(config)
         }
     }
 
-    /// Persist config to disk.
-    pub fn save(&self) -> Result<()> {
-        let path = Self::config_dir()?.join("config.toml");
+    /// Load config from disk, falling back to defaults.
+    pub fn load() -> Result<Self> {
+        Self::load_for(&ProfileContext::current()?)
+    }
+
+    /// Persist config to disk for an explicit profile context.
+    pub fn save_for(&self, ctx: &ProfileContext) -> Result<()> {
+        let path = ctx.config_dir()?.join("config.toml");
         let contents =
             toml::to_string_pretty(self).map_err(|e| CatmosError::Config(e.to_string()))?;
         std::fs::write(&path, contents)?;
         Ok(())
+    }
+
+    /// Persist config to disk.
+    pub fn save(&self) -> Result<()> {
+        self.save_for(&ProfileContext::current()?)
     }
 }
 
@@ -551,5 +653,135 @@ mod profile_tests {
                 profile_keychain_service(service, Some("device-b"))
             );
         }
+    }
+
+    #[test]
+    fn multiple_profile_contexts_isolate_paths_and_keychain_services_in_one_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_base = tmp.path().join("cfg");
+        let data_base = tmp.path().join("data");
+
+        let default_ctx =
+            ProfileContext::new_at(None, cfg_base.clone(), data_base.clone()).unwrap();
+        let wren =
+            ProfileContext::new_at(Some("wren"), cfg_base.clone(), data_base.clone()).unwrap();
+        let corvid = ProfileContext::new_at(Some("corvid"), cfg_base, data_base).unwrap();
+
+        assert_eq!(default_ctx.name(), None);
+        assert_eq!(wren.name(), Some("wren"));
+        assert_eq!(corvid.name(), Some("corvid"));
+
+        // Invalid profile names cannot construct a ProfileContext.
+        assert!(ProfileContext::new_at(
+            Some("../escape"),
+            tmp.path().join("c"),
+            tmp.path().join("d")
+        )
+        .is_err());
+        assert!(
+            ProfileContext::new_at(Some(""), tmp.path().join("c"), tmp.path().join("d")).is_err()
+        );
+
+        // Default profile preserves un-suffixed legacy keychain services and base paths verbatim.
+        let default_cli = ProfileContext::default_cli().unwrap();
+        assert_eq!(default_cli.name(), None);
+        assert_eq!(
+            default_cli.config_base,
+            dirs::config_dir().unwrap().join("catmos-cli")
+        );
+        assert_eq!(
+            default_cli.data_base,
+            dirs::data_dir().unwrap().join("catmos-cli")
+        );
+        for service in [
+            "catmos-mls-db",
+            "catmos-cli-cab",
+            "blue.catbird.catmos-cli.clean-slate",
+        ] {
+            assert_eq!(default_ctx.keychain_service(service), service);
+            assert_eq!(default_cli.keychain_service(service), service);
+            assert_eq!(
+                wren.keychain_service(service),
+                format!("{service}.profile.wren")
+            );
+            assert_eq!(
+                corvid.keychain_service(service),
+                format!("{service}.profile.corvid")
+            );
+            assert_ne!(
+                wren.keychain_service(service),
+                corvid.keychain_service(service)
+            );
+        }
+
+        // Directories, native storage roots, and per-account dirs are completely isolated.
+        assert_eq!(default_ctx.config_dir().unwrap(), tmp.path().join("cfg"));
+        assert_eq!(default_ctx.data_dir().unwrap(), tmp.path().join("data"));
+        assert_ne!(wren.config_dir().unwrap(), corvid.config_dir().unwrap());
+        assert_ne!(wren.data_dir().unwrap(), corvid.data_dir().unwrap());
+        assert_ne!(
+            wren.native_storage_root().unwrap(),
+            corvid.native_storage_root().unwrap()
+        );
+        let shared_did = "did:plc:shared1234567890abcdef";
+        assert_ne!(
+            wren.account_data_dir(shared_did).unwrap(),
+            corvid.account_data_dir(shared_did).unwrap()
+        );
+
+        // Config::prepare_native_profile_for, load_for, and save_for stay isolated per profile.
+        Config::prepare_native_profile_for(&wren).unwrap();
+        Config::prepare_native_profile_for(&corvid).unwrap();
+        assert!(wren.native_storage_root().unwrap().is_dir());
+        assert!(corvid.native_storage_root().unwrap().is_dir());
+
+        let mut wren_cfg = Config::load_for(&wren).unwrap();
+        wren_cfg.default_account = Some("did:plc:wren0000000000000000".into());
+        wren_cfg.save_for(&wren).unwrap();
+
+        let mut corvid_cfg = Config::load_for(&corvid).unwrap();
+        assert_eq!(corvid_cfg.default_account, None);
+        corvid_cfg.default_account = Some("did:plc:corvid00000000000000".into());
+        corvid_cfg.save_for(&corvid).unwrap();
+
+        assert_eq!(
+            Config::load_for(&wren).unwrap().default_account.as_deref(),
+            Some("did:plc:wren0000000000000000")
+        );
+        assert_eq!(
+            Config::load_for(&corvid)
+                .unwrap()
+                .default_account
+                .as_deref(),
+            Some("did:plc:corvid00000000000000")
+        );
+
+        // AliasStore::load_for and save_for isolate aliases.json per profile.
+        let mut wren_aliases = crate::storage::aliases::AliasStore::load_for(&wren).unwrap();
+        wren_aliases
+            .set_for(&wren, "coord".into(), "convo-wren".into())
+            .unwrap();
+        let corvid_aliases = crate::storage::aliases::AliasStore::load_for(&corvid).unwrap();
+        assert_eq!(corvid_aliases.get("coord"), None);
+        assert_eq!(
+            crate::storage::aliases::AliasStore::load_for(&wren)
+                .unwrap()
+                .get("coord")
+                .map(String::as_str),
+            Some("convo-wren")
+        );
+
+        // mls-content-root keys live under each profile's config_dir and never collide.
+        let wren_root_key = crate::storage::keys::load_or_create_content_root_key(
+            &wren.config_dir().unwrap(),
+            shared_did,
+        )
+        .unwrap();
+        let corvid_root_key = crate::storage::keys::load_or_create_content_root_key(
+            &corvid.config_dir().unwrap(),
+            shared_did,
+        )
+        .unwrap();
+        assert_ne!(wren_root_key, corvid_root_key);
     }
 }

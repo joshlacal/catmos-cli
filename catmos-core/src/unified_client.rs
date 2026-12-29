@@ -24,10 +24,12 @@ pub use catbird_mls::client::{
 use catbird_mls::MLSError;
 use rand::Rng as _;
 
+use crate::storage::config::ProfileContext;
+
 const CLI_KEYRING_SERVICE: &str = "blue.catbird.catmos-cli.clean-slate";
 
 enum CliKeyStoreBackend {
-    OsKeyring,
+    OsKeyring(Option<ProfileContext>),
     #[cfg(any(test, feature = "fixture-storage"))]
     InMemory(Mutex<HashMap<String, Vec<u8>>>),
     #[cfg(test)]
@@ -40,13 +42,39 @@ pub struct CliPlatformKeyStore {
 }
 
 impl CliPlatformKeyStore {
+    /// Production OS-keyring-backed store bound to an explicit `ProfileContext`.
+    /// Fails closed (`Err(MLSError::Internal)`) whenever the platform keyring is
+    /// locked or unavailable — never falls back to an in-memory map (`B9`).
+    pub fn new_os_keyring_for(ctx: ProfileContext) -> Self {
+        Self {
+            backend: CliKeyStoreBackend::OsKeyring(Some(ctx)),
+            dpop: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// Production OS-keyring-backed store. Fails closed (`Err(MLSError::Internal)`)
     /// whenever the platform keyring is locked or unavailable — never falls back
     /// to an in-memory map (`B9`).
     pub fn new_os_keyring() -> Self {
         Self {
-            backend: CliKeyStoreBackend::OsKeyring,
+            backend: CliKeyStoreBackend::OsKeyring(None),
             dpop: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Keychain service identifier used by OS-keyring-backed stores.
+    pub fn keychain_service(&self) -> Option<String> {
+        match &self.backend {
+            CliKeyStoreBackend::OsKeyring(Some(ctx)) => {
+                Some(ctx.keychain_service(CLI_KEYRING_SERVICE))
+            }
+            CliKeyStoreBackend::OsKeyring(None) => Some(
+                crate::storage::config::Config::keychain_service(CLI_KEYRING_SERVICE),
+            ),
+            #[cfg(any(test, feature = "fixture-storage"))]
+            CliKeyStoreBackend::InMemory(_) => None,
+            #[cfg(test)]
+            CliKeyStoreBackend::SimulatedUnavailable(_) => None,
         }
     }
 
@@ -66,15 +94,25 @@ impl CliPlatformKeyStore {
         }
     }
 
+    fn keyring_entry(
+        ctx: &Option<ProfileContext>,
+        label: &str,
+    ) -> Result<keyring::Entry, MLSError> {
+        let entry = match ctx {
+            Some(ctx) => crate::native_keyring::entry_for(ctx, CLI_KEYRING_SERVICE, label),
+            None => crate::native_keyring::entry(CLI_KEYRING_SERVICE, label),
+        };
+        entry.map_err(|e| {
+            MLSError::Internal(format!(
+                "OS keyring unavailable for `{label}` (fail-closed): {e}"
+            ))
+        })
+    }
+
     fn read_secret(&self, label: &str) -> Result<Option<Vec<u8>>, MLSError> {
         match &self.backend {
-            CliKeyStoreBackend::OsKeyring => {
-                let entry =
-                    crate::native_keyring::entry(CLI_KEYRING_SERVICE, label).map_err(|e| {
-                        MLSError::Internal(format!(
-                            "OS keyring unavailable for `{label}` (fail-closed): {e}"
-                        ))
-                    })?;
+            CliKeyStoreBackend::OsKeyring(ctx) => {
+                let entry = Self::keyring_entry(ctx, label)?;
                 match entry.get_password() {
                     Ok(b64) => {
                         let bytes = BASE64_STANDARD.decode(b64.trim()).map_err(|e| {
@@ -104,13 +142,8 @@ impl CliPlatformKeyStore {
 
     fn write_secret(&self, label: &str, bytes: &[u8]) -> Result<(), MLSError> {
         match &self.backend {
-            CliKeyStoreBackend::OsKeyring => {
-                let entry =
-                    crate::native_keyring::entry(CLI_KEYRING_SERVICE, label).map_err(|e| {
-                        MLSError::Internal(format!(
-                            "OS keyring unavailable for `{label}` (fail-closed): {e}"
-                        ))
-                    })?;
+            CliKeyStoreBackend::OsKeyring(ctx) => {
+                let entry = Self::keyring_entry(ctx, label)?;
                 let encoded = BASE64_STANDARD.encode(bytes);
                 entry.set_password(&encoded).map_err(|e| {
                     MLSError::Internal(format!(
@@ -135,13 +168,8 @@ impl CliPlatformKeyStore {
 
     fn delete_secret(&self, label: &str) -> Result<(), MLSError> {
         match &self.backend {
-            CliKeyStoreBackend::OsKeyring => {
-                let entry =
-                    crate::native_keyring::entry(CLI_KEYRING_SERVICE, label).map_err(|e| {
-                        MLSError::Internal(format!(
-                            "OS keyring unavailable for `{label}` (fail-closed): {e}"
-                        ))
-                    })?;
+            CliKeyStoreBackend::OsKeyring(ctx) => {
+                let entry = Self::keyring_entry(ctx, label)?;
                 match entry.delete_credential() {
                     Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
                     Err(e) => Err(MLSError::Internal(format!(
@@ -1922,7 +1950,8 @@ impl CliUnifiedMlsClient {
         Ok(())
     }
 
-    pub fn open_desktop(
+    pub fn open_desktop_for(
+        ctx: ProfileContext,
         storage_root: PathBuf,
         account_did: &str,
         home_ds_did: String,
@@ -1935,8 +1964,25 @@ impl CliUnifiedMlsClient {
             home_ds_did,
             home_ds_endpoint,
             pds_endpoint,
-            Arc::new(CliPlatformKeyStore::new_os_keyring()),
+            Arc::new(CliPlatformKeyStore::new_os_keyring_for(ctx)),
             Arc::new(CliPlatformTransport::new()),
+        )
+    }
+
+    pub fn open_desktop(
+        storage_root: PathBuf,
+        account_did: &str,
+        home_ds_did: String,
+        home_ds_endpoint: String,
+        pds_endpoint: String,
+    ) -> anyhow::Result<Self> {
+        Self::open_desktop_for(
+            ProfileContext::current()?,
+            storage_root,
+            account_did,
+            home_ds_did,
+            home_ds_endpoint,
+            pds_endpoint,
         )
     }
 
@@ -2851,5 +2897,45 @@ mod tests {
         assert!(store
             .delete_account_keys("0123456789abcdef".to_string())
             .is_err());
+    }
+
+    #[test]
+    fn cli_keystore_for_profile_context_isolates_keychain_services() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default_ctx =
+            ProfileContext::new_at(None, tmp.path().join("cfg"), tmp.path().join("data")).unwrap();
+        let wren_ctx = ProfileContext::new_at(
+            Some("wren"),
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+        )
+        .unwrap();
+        let corvid_ctx = ProfileContext::new_at(
+            Some("corvid"),
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+        )
+        .unwrap();
+
+        let default_store = CliPlatformKeyStore::new_os_keyring_for(default_ctx);
+        let wren_store = CliPlatformKeyStore::new_os_keyring_for(wren_ctx);
+        let corvid_store = CliPlatformKeyStore::new_os_keyring_for(corvid_ctx);
+
+        assert_eq!(
+            default_store.keychain_service().as_deref(),
+            Some(CLI_KEYRING_SERVICE)
+        );
+        assert_eq!(
+            wren_store.keychain_service().as_deref(),
+            Some("blue.catbird.catmos-cli.clean-slate.profile.wren")
+        );
+        assert_eq!(
+            corvid_store.keychain_service().as_deref(),
+            Some("blue.catbird.catmos-cli.clean-slate.profile.corvid")
+        );
+        assert_ne!(
+            wren_store.keychain_service(),
+            corvid_store.keychain_service()
+        );
     }
 }

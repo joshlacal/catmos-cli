@@ -128,6 +128,24 @@ enum Commands {
     /// Manage Atmosphere Groups (`org.atgrp.*`) community front-doors and local MLS room links.
     #[command(subcommand)]
     Group(groups_cmd::GroupCommands),
+    /// Run the strictly read-only diagnostic MCP stdio server (`mls_health`, `partridge_status`, `mls_inspect_convo`).
+    Mcp {
+        /// Path to bridge_state.db (defaults to ~/.config/catmos/bridge_state.db)
+        #[arg(long)]
+        state_db: Option<std::path::PathBuf>,
+        /// Path to read-only bridge.sock IPC socket (defaults to ~/.config/catmos/bridge.sock)
+        #[arg(long)]
+        ipc_socket: Option<std::path::PathBuf>,
+    },
+    /// Run the two-way `ctl <-> Catbird MLS + Partridge` 5-persona bridge daemon.
+    Bridge {
+        /// Path to bridge.toml (defaults to ~/.config/catmos/bridge.toml)
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+        /// Override local `ctl` Unix socket path (defaults to bridge.toml / ~/.ctl/ctl.sock)
+        #[arg(long)]
+        ctl_socket: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -1884,6 +1902,14 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             groups_cmd::handle_group_command(sub).await?;
         }
 
+        Commands::Mcp { .. } => {
+            unreachable!("handled in main");
+        }
+
+        Commands::Bridge { .. } => {
+            unreachable!("handled in main");
+        }
+
         Commands::Chat => {
             unreachable!("handled in main");
         }
@@ -1910,6 +1936,34 @@ fn normalize_login_handle(raw: &str) -> anyhow::Result<String> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Some(Commands::Mcp {
+        state_db,
+        ipc_socket,
+    }) = cli.command
+    {
+        // Strictly read-only diagnostic MCP server: never initializes profile dirs,
+        // Keychain entries, OAuth stores, or SQLCipher databases.
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,catmos=warn"));
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+        return catmos::mcp::run_mcp(state_db, ipc_socket).await;
+    }
+    if let Some(Commands::Bridge { config, ctl_socket }) = cli.command {
+        // Multi-persona bridge hosts 5 isolated ProfileContext instances without
+        // touching the process-global single-profile OnceLock.
+        let default_filter = "warn,catmos=info,catmos_core=info,openmls=off,openmls_rust_crypto=off,openmls_memory_storage=off";
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+        tracing_log::LogTracer::init().ok();
+        return catmos::bridge::run_bridge_cli(config, ctl_socket).await;
+    }
     let env_profile = std::env::var("CATMOS_PROFILE").ok();
     Config::initialize_profile(cli.profile.as_deref().or(env_profile.as_deref()))?;
     Config::prepare_native_profile()?;
@@ -2153,6 +2207,61 @@ mod tests {
         ] {
             let parsed = Cli::try_parse_from(args).expect("parse group subcommand");
             assert!(matches!(parsed.command, Some(Commands::Group(_))));
+        }
+    }
+
+    #[test]
+    fn cli_parses_mcp_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "catmos",
+            "mcp",
+            "--state-db",
+            "/tmp/bridge_state.db",
+            "--ipc-socket",
+            "/tmp/bridge.sock",
+        ])
+        .expect("parse mcp subcommand");
+        match parsed.command {
+            Some(Commands::Mcp {
+                state_db,
+                ipc_socket,
+            }) => {
+                assert_eq!(
+                    state_db.as_deref(),
+                    Some(std::path::Path::new("/tmp/bridge_state.db"))
+                );
+                assert_eq!(
+                    ipc_socket.as_deref(),
+                    Some(std::path::Path::new("/tmp/bridge.sock"))
+                );
+            }
+            _ => panic!("expected Commands::Mcp"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_bridge_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "catmos",
+            "bridge",
+            "--config",
+            "/tmp/bridge.toml",
+            "--ctl-socket",
+            "/tmp/ctl.sock",
+        ])
+        .expect("parse bridge subcommand");
+        match parsed.command {
+            Some(Commands::Bridge { config, ctl_socket }) => {
+                assert_eq!(
+                    config.as_deref(),
+                    Some(std::path::Path::new("/tmp/bridge.toml"))
+                );
+                assert_eq!(
+                    ctl_socket.as_deref(),
+                    Some(std::path::Path::new("/tmp/ctl.sock"))
+                );
+            }
+            _ => panic!("expected Commands::Bridge"),
         }
     }
 

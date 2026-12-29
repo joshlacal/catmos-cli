@@ -6,8 +6,10 @@
 use keyring::api::CredentialStoreApi;
 use keyring::{Entry, Result};
 
-pub(crate) fn entry(service: &str, user: &str) -> Result<Entry> {
-    let scoped = crate::storage::config::Config::keychain_service(service);
+use crate::storage::config::ProfileContext;
+
+pub(crate) fn entry_for(ctx: &ProfileContext, service: &str, user: &str) -> Result<Entry> {
+    let scoped = ctx.keychain_service(service);
     let service = scoped.as_str();
     #[cfg(target_os = "macos")]
     {
@@ -28,4 +30,10 @@ pub(crate) fn entry(service: &str, user: &str) -> Result<Entry> {
         let _ = (service, user);
         Err(keyring::Error::NoDefaultStore)
     }
+}
+
+pub(crate) fn entry(service: &str, user: &str) -> Result<Entry> {
+    let ctx =
+        ProfileContext::current().map_err(|err| keyring::Error::PlatformFailure(Box::new(err)))?;
+    entry_for(&ctx, service, user)
 }

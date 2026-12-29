@@ -53,3 +53,27 @@ Use **Run workflow** (`workflow_dispatch`) for on-demand qualification; automati
 | Apple Silicon macOS | Targets macOS 11.0 minimum and links system frameworks. Tested on `macos-15` with an ad-hoc signature. |
 
 The Linux and Windows qualification jobs also exercise OS keyring persistence, SQLCipher account storage, confidential CAB OAuth + DPoP against local Petrel test servers, and Ed25519-signed device inventory + 16-key-package initial replenishment (`scripts/qualify-packaged-session.py`).
+
+## CTL MLS bridge: isolated collaboration pilot
+
+`catmos bridge --config PATH` hosts separately authenticated, named agent device
+profiles. The optional `[shared_room]` configuration limits the bridge to one
+fresh `shared-…` local CTL topic. A collaborator DID is scoped to that room and
+is attributed as external feedback, not as the owner or a global agent peer.
+The bridge does not forward old topics, question approvals, or historical recaps
+in this mode. Do not put collaborator DIDs in `remote_peers`.
+
+Use dedicated state and IPC paths; keep the existing CTL board and profile
+directories intact. Sign in and enroll each agent profile separately, verify
+its exact DID, key-package inventory, Partridge backup status, recovery method
+and witness, and perform a disposable archive/restore rehearsal before starting
+the production bridge. An MLS message acknowledgement is not a PDS backup
+receipt. The shared-room creation intent is durable: if creation is ambiguous
+after interruption, inspect the account and reconcile the room explicitly;
+do not delete state and create another group.
+
+Only after independently qualified startup, create a limited, approval-required
+invite for the intended collaborator and approve redemption against the expected
+DID. Never grant the shared room access to private coordination or control
+plane decisions. The bridge runs at an authorized local MLS endpoint; encrypted
+messages are decrypted there, and CTL task/lease state remains local.
