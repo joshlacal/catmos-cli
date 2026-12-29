@@ -1794,8 +1794,31 @@ mod tui_event_tests {
     }
 
     #[tokio::test]
-    async fn sidebar_renders_avatar_via_render_inline_when_description_empty() {
+    async fn sidebar_renders_printable_avatar_placeholder_on_kitty_terminal() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl EnvGuard {
+            fn set(key: &'static str, val: &str) -> Self {
+                let prev = std::env::var_os(key);
+                std::env::set_var(key, val);
+                Self { key, prev }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
         std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let _term_guard = EnvGuard::set("TERM", "xterm-kitty");
+        let _kitty_guard = EnvGuard::set("KITTY_WINDOW_ID", "1");
+
         let suffix = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
             "catmos-tui-avatar-test-{}-{suffix}",
@@ -1826,25 +1849,46 @@ mod tui_event_tests {
 
         let mut convo = sample_convo("avatar-room");
         convo.description = None;
-        convo.avatar_bytes = Some(vec![0x89, b'P', b'N', b'G']);
+        // Synthetic PNG header bytes -> base64 "iVBORw0KGgo=".
+        convo.avatar_bytes = Some(vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
         convo.avatar_content_type = Some("image/png".to_string());
 
-        let expected = widgets::avatar::render_inline(
-            convo.avatar_bytes.as_deref(),
-            convo.avatar_content_type.as_deref(),
-        )
-        .expect("non-empty avatar bytes should render");
+        #[cfg(feature = "terminal-images")]
+        {
+            assert_eq!(
+                widgets::avatar::detect_protocol(),
+                widgets::avatar::AvatarProtocol::Kitty
+            );
+            let raw_inline = widgets::avatar::render_inline(
+                convo.avatar_bytes.as_deref(),
+                convo.avatar_content_type.as_deref(),
+            )
+            .expect("render_inline should emit Kitty command in Kitty environment");
+            assert!(
+                raw_inline.starts_with("\x1b_Ga=T,f=100,m=0;"),
+                "expected Kitty graphics command from render_inline, got: {raw_inline:?}"
+            );
+            assert!(
+                raw_inline.contains("iVBORw0KGgo="),
+                "expected base64 payload in render_inline output"
+            );
+        }
 
         let mut app = App::new(service, true, false);
         app.conversations = vec![convo];
 
         let rendered = screen_text(&app);
-        if !expected.starts_with("\x1b_G") {
-            assert!(
-                rendered.contains(&expected),
-                "sidebar should render avatar::render_inline output {expected:?}, got:\n{rendered}"
-            );
-        }
+        assert!(
+            rendered.contains("[avatar image/png]"),
+            "sidebar should render legible printable placeholder, got:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("\x1b_G")
+                && !rendered.contains("_Ga=T")
+                && !rendered.contains("a=T,f=100")
+                && !rendered.contains("iVBORw0KGgo="),
+            "sidebar must not leak Kitty graphics commands or base64 bytes, got:\n{rendered}"
+        );
 
         // Empty avatar bytes should not render a stale placeholder.
         app.conversations[0].avatar_bytes = Some(Vec::new());

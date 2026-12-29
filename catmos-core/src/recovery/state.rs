@@ -1,7 +1,8 @@
-//! Persisted recovery and quarantine flag types (spec §8.1).
+//! `RecoveryState` — the spec §8.1 conversation recovery state machine.
 //!
 //! Persisted states are derived from boolean+payload columns on `conversations`
-//! (see `catmos-core/src/storage/db.rs`).
+//! (see `catmos-core/src/storage/db.rs`); transient states (`Recovering`,
+//! `GroupMissing`) live in-memory only.
 
 use serde::{Deserialize, Serialize};
 
@@ -77,4 +78,48 @@ pub struct ResetPendingPayload {
     pub new_group_id: String,
     pub reset_generation: i64,
     pub notified_at_ms: i64,
+}
+
+/// Spec §8.1 conversation states + Layer 3 quarantine.
+#[derive(Debug, Clone)]
+pub enum RecoveryState {
+    Healthy,
+    GroupMissing,
+    Recovering,
+    NeedsRejoin,
+    UnrecoverableLocal,
+    ResetPending(ResetPendingPayload),
+    Quarantined(QuarantinePayload),
+}
+
+impl RecoveryState {
+    pub fn from_flags(flags: &PersistedRecoveryFlags) -> Self {
+        if let Some(ref payload) = flags.reset {
+            return RecoveryState::ResetPending(payload.clone());
+        }
+        if let Some(ref q) = flags.quarantine {
+            return RecoveryState::Quarantined(q.clone());
+        }
+        if flags.unrecoverable_local {
+            return RecoveryState::UnrecoverableLocal;
+        }
+        if flags.needs_rejoin {
+            return RecoveryState::NeedsRejoin;
+        }
+        RecoveryState::Healthy
+    }
+
+    pub fn is_persisted(&self) -> bool {
+        matches!(
+            self,
+            RecoveryState::NeedsRejoin
+                | RecoveryState::UnrecoverableLocal
+                | RecoveryState::ResetPending(_)
+                | RecoveryState::Quarantined(_)
+        )
+    }
+
+    pub fn is_quarantined(&self) -> bool {
+        matches!(self, RecoveryState::Quarantined(_))
+    }
 }

@@ -745,6 +745,32 @@ impl Database {
         })
     }
 
+    /// Persist a quarantine payload (Layer 3, mirrors
+    /// `MLSStorageBackend::mark_quarantined` from catbird-mls f363fd1).
+    pub async fn mark_quarantined(
+        &self,
+        convo_id: &str,
+        reason: QuarantineReason,
+        since_ms: i64,
+        suspected_dids: &[String],
+    ) -> Result<()> {
+        let dids_json = serde_json::to_string(suspected_dids).unwrap_or_else(|_| "[]".to_string());
+        sqlx::query(
+            "UPDATE conversations
+             SET quarantine_reason_tag = ?1,
+                 quarantine_since_ms = ?2,
+                 quarantine_suspected_dids = ?3
+             WHERE conversation_id = ?4",
+        )
+        .bind(reason.tag())
+        .bind(since_ms)
+        .bind(dids_json)
+        .bind(convo_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Clear the persisted quarantine state. Mirrors
     /// `MLSStorageBackend::clear_quarantine`.
     pub async fn clear_quarantine(&self, convo_id: &str) -> Result<()> {
@@ -771,6 +797,55 @@ impl Database {
         Ok(())
     }
 
+    /// Clear the `NEEDS_REJOIN` flag (called on successful rejoin).
+    pub async fn clear_needs_rejoin(&self, convo_id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE conversations
+             SET needs_rejoin = 0,
+                 recovery_attempt_count = 0,
+                 last_rejoin_attempt_ms = NULL
+             WHERE conversation_id = ?1",
+        )
+        .bind(convo_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Persist an attempt counter bump and timestamp after a failed rejoin.
+    pub async fn record_rejoin_attempt(
+        &self,
+        convo_id: &str,
+        attempt_count: u32,
+        attempt_ms: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE conversations
+             SET recovery_attempt_count = ?1,
+                 last_rejoin_attempt_ms = ?2
+             WHERE conversation_id = ?3",
+        )
+        .bind(attempt_count as i64)
+        .bind(attempt_ms)
+        .bind(convo_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Mark a conversation as locally unrecoverable (max attempts hit, §8.2).
+    pub async fn mark_unrecoverable_local(&self, convo_id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE conversations
+             SET unrecoverable_local = 1, needs_rejoin = 0
+             WHERE conversation_id = ?1",
+        )
+        .bind(convo_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Clear the `UNRECOVERABLE_LOCAL` flag (e.g. after server reset
     /// `GroupResetEvent` rescues us).
     pub async fn clear_unrecoverable_local(&self, convo_id: &str) -> Result<()> {
@@ -787,11 +862,13 @@ impl Database {
     /// The same statement also clears any persisted quarantine. A server
     /// reset is a documented quarantine exit (ruling 2a, 2026-08-15), so the
     /// payload and the quarantine clear are one commit — not a commit
-    /// followed by a separate clear. Callers still invoke `exit_quarantine`
-    /// afterwards as a backstop rather than the only thing standing between a
-    /// crash and a row that is simultaneously reset-pending and quarantined.
-    /// Such a row rehydrates quarantined forever, because a replayed reset
-    /// event resolves to the same generation and never re-clears it.
+    /// followed by a separate clear. The callers still invoke
+    /// `exit_quarantine` afterwards for the in-memory tracker and the
+    /// `QuarantineEvent::Cleared` notification, but that call is now a
+    /// backstop rather than the only thing standing between a crash and a row
+    /// that is simultaneously reset-pending and quarantined. Such a row
+    /// rehydrates quarantined forever, because a replayed reset event resolves
+    /// to the same generation and never re-clears it.
     pub async fn mark_reset_pending(
         &self,
         convo_id: &str,
@@ -1253,18 +1330,12 @@ mod reset_pending_tests {
             .await
             .unwrap();
 
-        sqlx::query(
-            "UPDATE conversations
-             SET quarantine_reason_tag = ?1,
-                 quarantine_since_ms = ?2,
-                 quarantine_suspected_dids = ?3
-             WHERE conversation_id = ?4",
+        db.mark_quarantined(
+            convo_id,
+            QuarantineReason::PeerBadCommit,
+            1_000,
+            &["did:plc:suspect".to_string()],
         )
-        .bind(QuarantineReason::PeerBadCommit.tag())
-        .bind(1_000i64)
-        .bind(r#"["did:plc:suspect"]"#)
-        .bind(convo_id)
-        .execute(&db.pool)
         .await
         .unwrap();
         assert!(
@@ -1328,6 +1399,45 @@ mod reset_pending_tests {
         assert_eq!(payload.new_group_id, "fresh-group");
         assert_eq!(payload.reset_generation, 4);
         assert_eq!(payload.notified_at_ms, 2_000_000);
+    }
+
+    /// Regression guard for the §8.6 External Commit exhaustion path
+    /// (`ChatService::transition_unrecoverable_local`). The platform layer
+    /// fires `reportRecoveryFailure` only after `mark_unrecoverable_local`
+    /// flips the row, so the persisted invariants matter:
+    /// - `unrecoverable_local` becomes `true`
+    /// - `needs_rejoin` is cleared (otherwise the deferred-recovery loop
+    ///   would keep retrying a convo we just declared dead)
+    #[tokio::test]
+    async fn mark_unrecoverable_local_sets_flag_and_clears_needs_rejoin() {
+        let path =
+            std::env::temp_dir().join(format!("catmos-core-test-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open_unencrypted(&path).await.unwrap();
+
+        let convo_id = "convo-exhausted";
+        db.store_conversation(&fixture_convo(convo_id, "group-hex"))
+            .await
+            .unwrap();
+        db.mark_needs_rejoin(convo_id).await.unwrap();
+
+        let pre = db.get_recovery_flags(convo_id).await.unwrap();
+        assert!(
+            pre.needs_rejoin,
+            "needs_rejoin must be set before exhaustion"
+        );
+        assert!(!pre.unrecoverable_local);
+
+        db.mark_unrecoverable_local(convo_id).await.unwrap();
+
+        let post = db.get_recovery_flags(convo_id).await.unwrap();
+        assert!(
+            post.unrecoverable_local,
+            "mark_unrecoverable_local must set unrecoverable_local=true"
+        );
+        assert!(
+            !post.needs_rejoin,
+            "mark_unrecoverable_local must clear needs_rejoin so deferred recovery stops"
+        );
     }
 
     /// Hydration-order safety for the MLS metadata cutover: after the
@@ -1508,19 +1618,12 @@ mod reset_pending_tests {
             db.store_conversation(&fixture_convo(convo_id, "group-q"))
                 .await
                 .unwrap();
-            let dids_json = serde_json::to_string(&suspected).unwrap();
-            sqlx::query(
-                "UPDATE conversations
-                 SET quarantine_reason_tag = ?1,
-                     quarantine_since_ms = ?2,
-                     quarantine_suspected_dids = ?3
-                 WHERE conversation_id = ?4",
+            db.mark_quarantined(
+                convo_id,
+                QuarantineReason::MultiPeerBadCommits,
+                1_700_000_000_000,
+                &suspected,
             )
-            .bind(QuarantineReason::MultiPeerBadCommits.tag())
-            .bind(1_700_000_000_000i64)
-            .bind(dids_json)
-            .bind(convo_id)
-            .execute(&db.pool)
             .await
             .unwrap();
         } // db dropped here — pool flushed.

@@ -12,11 +12,25 @@ use tracing::{info, warn};
 use crate::auth::{AuthMethod, TokenSession};
 use crate::error::{CatmosError, Result};
 use crate::mls::{KEY_PACKAGE_LOW_THRESHOLD, KEY_PACKAGE_TARGET, MLS_CIPHER_SUITE};
-use crate::recovery::QuarantineExitReason;
+use crate::recovery::{QuarantineExitReason, QuarantineReason};
 use crate::storage::aliases::AliasStore;
 use crate::storage::config::Config;
 use crate::storage::db::Database;
 use crate::types::{BlobUsage, Conversation, Device, KeyPackageStatus};
+
+#[derive(Debug, Clone)]
+pub enum QuarantineEvent {
+    Entered {
+        convo_id: String,
+        reason: QuarantineReason,
+        suspected_dids: Vec<String>,
+        since_ms: i64,
+    },
+    Cleared {
+        convo_id: String,
+        via: QuarantineExitReason,
+    },
+}
 
 /// Return true if the response status and body indicate an ExpiredToken error.
 pub(crate) fn is_expired_token_response(status: StatusCode, body: &[u8]) -> bool {
@@ -54,6 +68,7 @@ pub struct ChatService {
     pub(crate) aliases: Arc<RwLock<AliasStore>>,
     pub(crate) conversations: Arc<RwLock<Vec<Conversation>>>,
     pub(crate) handle_cache: Arc<RwLock<HashMap<String, String>>>,
+    pub(crate) quarantine_events: tokio::sync::broadcast::Sender<QuarantineEvent>,
     pub(crate) platform_events:
         tokio::sync::broadcast::Sender<crate::unified_client::PlatformChangeEvent>,
     pub(crate) unified_client: Arc<RwLock<Option<Arc<crate::CliUnifiedMlsClient>>>>,
@@ -78,6 +93,7 @@ impl ChatService {
             aliases,
             conversations: Arc::new(RwLock::new(Vec::new())),
             handle_cache: Arc::new(RwLock::new(HashMap::new())),
+            quarantine_events: tokio::sync::broadcast::channel(32).0,
             platform_events: tokio::sync::broadcast::channel(128).0,
             unified_client: Arc::new(RwLock::new(None)),
             last_advanced_read_seq: Arc::new(Mutex::new(HashMap::new())),
@@ -88,6 +104,10 @@ impl ChatService {
     pub async fn conversations(&self) -> Vec<Conversation> {
         let guard = self.conversations.read().await;
         guard.clone()
+    }
+
+    pub fn subscribe_quarantine_events(&self) -> tokio::sync::broadcast::Receiver<QuarantineEvent> {
+        self.quarantine_events.subscribe()
     }
 
     pub fn subscribe_platform_events(
@@ -288,8 +308,21 @@ impl ChatService {
             .is_some()
     }
 
-    pub(crate) async fn exit_quarantine(&self, convo_id: &str, _via: QuarantineExitReason) {
+    pub(crate) async fn exit_quarantine(&self, convo_id: &str, via: QuarantineExitReason) {
+        let was_persisted = self
+            .db
+            .get_recovery_flags(convo_id)
+            .await
+            .ok()
+            .and_then(|flags| flags.quarantine)
+            .is_some();
         let _ = self.db.clear_quarantine(convo_id).await;
+        if was_persisted {
+            let _ = self.quarantine_events.send(QuarantineEvent::Cleared {
+                convo_id: convo_id.to_string(),
+                via,
+            });
+        }
     }
 
     pub async fn flag_needs_rejoin(&self, convo_id: &str) {
