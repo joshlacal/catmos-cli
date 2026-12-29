@@ -12,9 +12,7 @@ use tracing::{info, warn};
 use crate::auth::{AuthMethod, TokenSession};
 use crate::error::{CatmosError, Result};
 use crate::mls::{KEY_PACKAGE_LOW_THRESHOLD, KEY_PACKAGE_TARGET, MLS_CIPHER_SUITE};
-use crate::recovery::{
-    GroupInfo404Tracker, QuarantineExitReason, QuarantineReason, RecoveryTracker,
-};
+use crate::recovery::{QuarantineExitReason, QuarantineReason};
 use crate::storage::aliases::AliasStore;
 use crate::storage::config::Config;
 use crate::storage::db::Database;
@@ -70,15 +68,14 @@ pub struct ChatService {
     pub(crate) aliases: Arc<RwLock<AliasStore>>,
     pub(crate) conversations: Arc<RwLock<Vec<Conversation>>>,
     pub(crate) handle_cache: Arc<RwLock<HashMap<String, String>>>,
-    pub(crate) recovery_tracker: Arc<Mutex<RecoveryTracker>>,
-    #[allow(dead_code)]
-    pub(crate) groupinfo_404_tracker: Arc<Mutex<GroupInfo404Tracker>>,
     pub(crate) quarantine_events: tokio::sync::broadcast::Sender<QuarantineEvent>,
     pub(crate) platform_events:
         tokio::sync::broadcast::Sender<crate::unified_client::PlatformChangeEvent>,
     pub(crate) unified_client: Arc<RwLock<Option<Arc<crate::CliUnifiedMlsClient>>>>,
     pub(crate) last_advanced_read_seq: Arc<Mutex<HashMap<String, u64>>>,
     pub(crate) read_state_override: Arc<Mutex<Option<Arc<ReadStateOverrideFn>>>>,
+    #[cfg(test)]
+    pub(crate) resolve_list_conversations_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ChatService {
@@ -98,13 +95,13 @@ impl ChatService {
             aliases,
             conversations: Arc::new(RwLock::new(Vec::new())),
             handle_cache: Arc::new(RwLock::new(HashMap::new())),
-            recovery_tracker: Arc::new(Mutex::new(RecoveryTracker::new())),
-            groupinfo_404_tracker: Arc::new(Mutex::new(GroupInfo404Tracker::new())),
             quarantine_events: tokio::sync::broadcast::channel(32).0,
             platform_events: tokio::sync::broadcast::channel(128).0,
             unified_client: Arc::new(RwLock::new(None)),
             last_advanced_read_seq: Arc::new(Mutex::new(HashMap::new())),
             read_state_override: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            resolve_list_conversations_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -162,12 +159,30 @@ impl ChatService {
         }
     }
 
+    async fn resolve_cached_conversation_id(&self, trimmed: &str) -> Option<String> {
+        let guard = self.conversations.read().await;
+        for convo in guard.iter() {
+            if convo.conversation_id.eq_ignore_ascii_case(trimmed)
+                || convo.group_id.eq_ignore_ascii_case(trimmed)
+            {
+                return Some(convo.conversation_id.clone());
+            }
+        }
+        None
+    }
+
     pub(crate) async fn resolve_unified_conversation_id(
         &self,
         unified: &Arc<crate::CliUnifiedMlsClient>,
         input: &str,
     ) -> Result<String> {
         let trimmed = input.trim().to_string();
+        if let Some(canonical) = self.resolve_cached_conversation_id(&trimmed).await {
+            return Ok(canonical);
+        }
+        #[cfg(test)]
+        self.resolve_list_conversations_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let sdk = Arc::clone(unified.sdk());
         let rows = tokio::task::spawn_blocking(move || sdk.list_conversations(None, 200))
             .await
@@ -307,9 +322,6 @@ impl ChatService {
     // ── Canonical recovery event hooks (delegated to unified CatbirdMlsClient; zero External Commit) ──
 
     pub(crate) async fn is_quarantined(&self, convo_id: &str) -> bool {
-        if self.recovery_tracker.lock().await.is_quarantined(convo_id) {
-            return true;
-        }
         self.db
             .get_recovery_flags(convo_id)
             .await
@@ -326,13 +338,8 @@ impl ChatService {
             .ok()
             .and_then(|flags| flags.quarantine)
             .is_some();
-        let was_quarantined = self
-            .recovery_tracker
-            .lock()
-            .await
-            .clear_quarantine(convo_id);
         let _ = self.db.clear_quarantine(convo_id).await;
-        if was_quarantined || was_persisted {
+        if was_persisted {
             let _ = self.quarantine_events.send(QuarantineEvent::Cleared {
                 convo_id: convo_id.to_string(),
                 via,
@@ -1357,7 +1364,10 @@ impl ChatService {
         }
 
         if let Some(hook) = self.read_state_override.lock().await.clone() {
-            let record = hook(&target_convo_id, candidate_seq)?;
+            let target_for_hook = target_convo_id.clone();
+            let record = tokio::task::spawn_blocking(move || hook(&target_for_hook, candidate_seq))
+                .await
+                .map_err(|e| CatmosError::Other(format!("join read_state_override: {e}")))??;
             let effective = record.read_through_seq.max(candidate_seq);
             self.last_advanced_read_seq
                 .lock()
@@ -1919,5 +1929,120 @@ mod tests {
             &[("convo-1".to_string(), 9)]
         );
         service.db.close().await;
+    }
+
+    #[tokio::test]
+    async fn resolve_unified_conversation_id_uses_in_memory_cache_fast_path() {
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let root = std::env::temp_dir().join(format!(
+            "catmos-resolve-cache-fast-path-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir test root");
+
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let db = Arc::new(
+            Database::open(
+                &root.join("resolve-cache.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .expect("open db"),
+        );
+        let service = ChatService::new(
+            AuthMethod::OAuth {
+                did: did.to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock".to_string(),
+            },
+            None,
+            db,
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        );
+
+        let (client, native) =
+            crate::CliUnifiedMlsClient::open_local_fixture(&root.join("native"), did)
+                .expect("open native fixture");
+        native
+            .write_tx(|tx| {
+                tx.upsert_conversation(&catbird_mls::storage::ConversationRow {
+                    conversation_id: "convo-uncached".to_string(),
+                    group_id: vec![0xab, 0xcd],
+                    epoch: 1,
+                    generation: 0,
+                    last_seq: 0,
+                    sequencer_did: "did:web:localhost".into(),
+                    title: None,
+                    space_uri: None,
+                    unread_count: 0,
+                    updated_at_ms: 1,
+                })
+            })
+            .expect("seed uncached convo");
+        let unified = Arc::new(client);
+
+        *service.conversations.write().await = vec![Conversation {
+            conversation_id: "convo-cached-canonical".to_string(),
+            group_id: "01020304".to_string(),
+            name: Some("Cached".to_string()),
+            description: None,
+            creator: did.to_string(),
+            epoch: 1,
+            cipher_suite: MLS_CIPHER_SUITE.to_string(),
+            members: Vec::new(),
+            created_at: chrono::Utc::now(),
+            last_message_at: None,
+            unread_count: 0,
+            alias: None,
+            metadata_version: None,
+            metadata_blob_locator: None,
+            avatar_blob_locator: None,
+            avatar_bytes: None,
+            avatar_content_type: None,
+        }];
+
+        // Fast path by canonical conversation ID (including case-insensitive + whitespace).
+        let by_id = service
+            .resolve_unified_conversation_id(&unified, "  CONVO-CACHED-CANONICAL ")
+            .await
+            .expect("resolve cached id");
+        assert_eq!(by_id, "convo-cached-canonical");
+        assert_eq!(
+            service
+                .resolve_list_conversations_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Fast path by cached group_id hex.
+        let by_gid = service
+            .resolve_unified_conversation_id(&unified, "01020304")
+            .await
+            .expect("resolve cached group_id");
+        assert_eq!(by_gid, "convo-cached-canonical");
+        assert_eq!(
+            service
+                .resolve_list_conversations_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Uncached group_id falls back to sdk.list_conversations.
+        let uncached = service
+            .resolve_unified_conversation_id(&unified, "abcd")
+            .await
+            .expect("resolve uncached group_id");
+        assert_eq!(uncached, "convo-uncached");
+        assert_eq!(
+            service
+                .resolve_list_conversations_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        service.db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

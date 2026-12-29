@@ -57,10 +57,12 @@ tree_of() {
 }
 
 # verify_sibling <label> <dir-key> <default-dir> <commit-key> <package>...
-# The sibling's working copy must be an empty change whose parent is the
-# recorded commit, and Cargo must resolve every named package inside it. The
-# empty working-copy commit id is not pinned because jj rewrites it whenever
-# the sibling is snapshotted; its parent commit and tree are stable.
+# The sibling's working copy must be clean at the recorded commit (for jj
+# workspaces, an empty working-copy change whose parent is the recorded commit;
+# for plain Git checkouts such as CI, a clean HEAD at the recorded commit), and
+# Cargo must resolve every named package inside it. In jj workspaces, the empty
+# working-copy commit id is not pinned because jj rewrites it whenever the
+# sibling is snapshotted; its parent commit and tree are stable.
 verified=()
 last_tree=
 verify_sibling() {
@@ -88,22 +90,44 @@ verify_sibling() {
     fi
   done
 
-  status_output=$(cd "$root" && jj st)
-  if ! grep -Fq 'The working copy has no changes.' <<<"$status_output"; then
-    printf '%s sibling is dirty or conflicted: %s\n%s\n' "$label" "$root" "$status_output" >&2
-    exit 1
-  fi
-  actual_parent=$(cd "$root" && jj --ignore-working-copy log -r '@-' --no-graph -T 'commit_id')
-  if [[ "$actual_parent" != "$expected_commit" ]]; then
-    printf '%s provenance mismatch\nexpected commit: %s\nactual @-:       %s\n' \
-      "$label" "$expected_commit" "$actual_parent" >&2
-    exit 1
-  fi
-  parent_tree=$(tree_of "$root" "$expected_commit")
-  child_tree=$(tree_of "$root" '@')
-  if [[ -z "$parent_tree" || "$parent_tree" != "$child_tree" ]]; then
-    printf '%s working-copy tree %s differs from recorded commit tree %s\n' \
-      "$label" "$child_tree" "$parent_tree" >&2
+  if [[ -d "$root/.jj" ]]; then
+    status_output=$(cd "$root" && jj st)
+    if ! grep -Fq 'The working copy has no changes.' <<<"$status_output"; then
+      printf '%s sibling is dirty or conflicted: %s\n%s\n' "$label" "$root" "$status_output" >&2
+      exit 1
+    fi
+    actual_parent=$(cd "$root" && jj --ignore-working-copy log -r '@-' --no-graph -T 'commit_id')
+    if [[ "$actual_parent" != "$expected_commit" ]]; then
+      printf '%s provenance mismatch\nexpected commit: %s\nactual @-:       %s\n' \
+        "$label" "$expected_commit" "$actual_parent" >&2
+      exit 1
+    fi
+    parent_tree=$(tree_of "$root" "$expected_commit")
+    child_tree=$(tree_of "$root" '@')
+    if [[ -z "$parent_tree" || "$parent_tree" != "$child_tree" ]]; then
+      printf '%s working-copy tree %s differs from recorded commit tree %s\n' \
+        "$label" "$child_tree" "$parent_tree" >&2
+      exit 1
+    fi
+  elif [[ -d "$root/.git" || -f "$root/.git" ]]; then
+    status_output=$(cd "$root" && git status --porcelain)
+    if [[ -n "$status_output" ]]; then
+      printf '%s sibling is dirty or conflicted: %s\n%s\n' "$label" "$root" "$status_output" >&2
+      exit 1
+    fi
+    actual_parent=$(cd "$root" && git rev-parse HEAD)
+    if [[ "$actual_parent" != "$expected_commit" ]]; then
+      printf '%s provenance mismatch\nexpected commit: %s\nactual HEAD:     %s\n' \
+        "$label" "$expected_commit" "$actual_parent" >&2
+      exit 1
+    fi
+    parent_tree=$(cd "$root" && git rev-parse "${expected_commit}^{tree}")
+    if [[ -z "$parent_tree" ]]; then
+      printf '%s failed to resolve recorded commit tree for %s\n' "$label" "$expected_commit" >&2
+      exit 1
+    fi
+  else
+    printf '%s sibling has neither .jj nor .git metadata: %s\n' "$label" "$root" >&2
     exit 1
   fi
   verified+=("$label commit=$expected_commit tree=$parent_tree manifest_root=$root")

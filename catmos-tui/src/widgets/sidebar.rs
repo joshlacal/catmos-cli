@@ -70,14 +70,17 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 // groups without metadata don't get a stray blank row.
                 let mut lines = vec![Line::from(title_spans)];
                 let dim = Style::default().fg(Color::DarkGray);
-                let detail_text = match (convo.description.as_deref(), convo.avatar_bytes.is_some())
-                {
-                    (Some(desc), _) if !desc.is_empty() => {
-                        Some(truncate_for_sidebar(desc, area.width as usize))
-                    }
-                    (_, true) => Some("[avatar]".to_string()),
-                    _ => None,
-                };
+                let detail_text =
+                    match (convo.description.as_deref(), convo.avatar_bytes.as_deref()) {
+                        (Some(desc), _) if !desc.is_empty() => {
+                            Some(truncate_for_sidebar(desc, area.width as usize))
+                        }
+                        (_, avatar_bytes) => crate::widgets::avatar::render_placeholder(
+                            avatar_bytes,
+                            convo.avatar_content_type.as_deref(),
+                        )
+                        .map(|label| truncate_for_sidebar(&label, area.width as usize)),
+                    };
                 if let Some(detail) = detail_text {
                     lines.push(Line::from(vec![Span::raw("  "), Span::styled(detail, dim)]));
                 }
