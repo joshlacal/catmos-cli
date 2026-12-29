@@ -25,11 +25,18 @@ struct MessageLoadJob {
     event_tx: mpsc::UnboundedSender<AppEvent>,
 }
 
+#[cfg(test)]
+pub(crate) type MessageLoadHook = Arc<
+    dyn Fn(&str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
 #[derive(Default)]
 struct MessageLoader {
     pending: Arc<Mutex<Option<MessageLoadJob>>>,
     notify: Arc<Notify>,
     task: Option<tokio::task::AbortHandle>,
+    #[cfg(test)]
+    before_load_hook: Arc<Mutex<Option<MessageLoadHook>>>,
 }
 
 impl MessageLoader {
@@ -50,7 +57,14 @@ impl MessageLoader {
         if self.task.is_none() {
             let pending = Arc::clone(&self.pending);
             let notify = Arc::clone(&self.notify);
-            let handle = tokio::spawn(run_message_loader(pending, notify));
+            #[cfg(test)]
+            let before_load_hook = Arc::clone(&self.before_load_hook);
+            let handle = tokio::spawn(run_message_loader(
+                pending,
+                notify,
+                #[cfg(test)]
+                before_load_hook,
+            ));
             self.task = Some(handle.abort_handle());
         }
         self.notify.notify_one();
@@ -65,13 +79,24 @@ impl Drop for MessageLoader {
     }
 }
 
-async fn run_message_loader(pending: Arc<Mutex<Option<MessageLoadJob>>>, notify: Arc<Notify>) {
+async fn run_message_loader(
+    pending: Arc<Mutex<Option<MessageLoadJob>>>,
+    notify: Arc<Notify>,
+    #[cfg(test)] before_load_hook: Arc<Mutex<Option<MessageLoadHook>>>,
+) {
     loop {
         let job = { pending.lock().unwrap().take() };
         let Some(job) = job else {
             notify.notified().await;
             continue;
         };
+        #[cfg(test)]
+        {
+            let hook = before_load_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(&job.convo_id).await;
+            }
+        }
         let result = job
             .service
             .load_local_messages(&job.convo_id, 50)
@@ -292,6 +317,10 @@ pub struct App {
     /// Monotonic generation for in-flight asynchronous local message loads.
     pub(crate) message_load_generation: u64,
 
+    /// Conversation ID of the currently running or queued local message load at
+    /// `message_load_generation`, used to coalesce idle ticks during slow loads.
+    pub(crate) in_flight_message_load: Option<String>,
+
     /// Conversation ID with a pending explicit read-state advancement (preserved if
     /// an idle refresh supersedes an in-flight explicit load for the same convo).
     pub(crate) pending_read_state_convo: Option<String>,
@@ -340,6 +369,7 @@ impl App {
             peer_key_changed_dids: Vec::new(),
             pending_repin_proposal: None,
             message_load_generation: 0,
+            in_flight_message_load: None,
             pending_read_state_convo: None,
             last_local_check: Instant::now(),
             local_refresh_interval: DEFAULT_LOCAL_REFRESH_INTERVAL,
@@ -688,6 +718,7 @@ impl App {
             self.messages.clear();
             self.mentions.reset();
             self.message_load_generation = self.message_load_generation.wrapping_add(1);
+            self.in_flight_message_load = None;
             self.pending_read_state_convo = None;
             if !self.input.is_empty() {
                 self.drafts
@@ -702,29 +733,50 @@ impl App {
     ///
     /// Never awaits SQLCipher on the UI thread. Stale responses from earlier
     /// selections or older generations are discarded in `dispatch_app_event`.
+    /// Idle refreshes (`advance_read_state == false`) coalesce when a load for
+    /// the same conversation is already in flight so slow loads are not
+    /// repeatedly invalidated by idle ticks.
     pub(crate) fn request_message_load(
         &mut self,
         event_tx: &mpsc::UnboundedSender<AppEvent>,
         advance_read_state: bool,
     ) {
+        let Some(convo_id) = self
+            .active_conversation()
+            .map(|convo| convo.conversation_id.clone())
+        else {
+            self.message_load_generation = self.message_load_generation.wrapping_add(1);
+            self.in_flight_message_load = None;
+            self.pending_read_state_convo = None;
+            self.last_local_check = Instant::now();
+            self.messages.clear();
+            return;
+        };
+
+        if !advance_read_state && self.in_flight_message_load.as_deref() == Some(convo_id.as_str())
+        {
+            self.last_local_check = Instant::now();
+            return;
+        }
+
         self.message_load_generation = self.message_load_generation.wrapping_add(1);
         self.last_local_check = Instant::now();
-        if let Some(convo) = self.active_conversation() {
-            let convo_id = convo.conversation_id.clone();
-            if advance_read_state {
-                self.pending_read_state_convo = Some(convo_id.clone());
-            }
-            self.message_loader.schedule(MessageLoadJob {
-                service: Arc::clone(&self.service),
-                convo_id,
-                generation: self.message_load_generation,
-                advance_read_state,
-                event_tx: event_tx.clone(),
-            });
-        } else {
-            self.pending_read_state_convo = None;
-            self.messages.clear();
+        self.in_flight_message_load = Some(convo_id.clone());
+        if advance_read_state {
+            self.pending_read_state_convo = Some(convo_id.clone());
         }
+        self.message_loader.schedule(MessageLoadJob {
+            service: Arc::clone(&self.service),
+            convo_id,
+            generation: self.message_load_generation,
+            advance_read_state,
+            event_tx: event_tx.clone(),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_message_load_hook_for_testing(&mut self, hook: Option<MessageLoadHook>) {
+        *self.message_loader.before_load_hook.lock().unwrap() = hook;
     }
 
     /// Enqueue a monotonic read-state update on the dedicated background worker.

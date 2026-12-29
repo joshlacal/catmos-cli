@@ -467,6 +467,8 @@ pub(crate) fn dispatch_app_event(
                 );
                 return false;
             }
+            app.in_flight_message_load = None;
+            app.last_local_check = std::time::Instant::now();
             let should_advance = advance_read_state
                 || app.pending_read_state_convo.as_deref() == Some(convo_id.as_str());
             app.pending_read_state_convo = None;
@@ -911,6 +913,39 @@ mod tui_event_tests {
         }
     }
 
+    async fn drain_epoch_advanced_completions(
+        app: &mut App,
+        tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    ) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_convo_list = false;
+        let mut loaded_after_convo_list = false;
+        while !(saw_convo_list && loaded_after_convo_list) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let event = tokio::time::timeout(remaining, rx.recv())
+                .await
+                .expect("timed out waiting for EpochAdvanced completions")
+                .expect("event channel closed");
+            match &event {
+                AppEvent::ConvoListUpdated(_) => {
+                    saw_convo_list = true;
+                    loaded_after_convo_list = false;
+                }
+                AppEvent::MessagesLoaded { generation, .. }
+                    if *generation == app.message_load_generation =>
+                {
+                    loaded_after_convo_list = true;
+                }
+                _ => {}
+            }
+            dispatch_app_event(app, event, tx);
+            if saw_convo_list && app.in_flight_message_load.is_none() {
+                loaded_after_convo_list = true;
+            }
+        }
+    }
+
     async fn wait_for_advances(
         advances: &Arc<std::sync::Mutex<Vec<(String, u64)>>>,
         expected: &[(String, u64)],
@@ -1080,7 +1115,7 @@ mod tui_event_tests {
             },
             &tx,
         );
-        drain_next_messages_loaded(&mut app, &tx, &mut rx).await;
+        drain_epoch_advanced_completions(&mut app, &tx, &mut rx).await;
         assert_eq!(app.messages.len(), 2);
         assert!(app.messages.iter().any(|m| m.id == "msg-19"));
         wait_for_advances(
@@ -1104,8 +1139,11 @@ mod tui_event_tests {
                 .unwrap(),
             1
         );
-        // Idle Tick before local_refresh_interval must not trigger a reload or mark dirty.
+        let gen_before_tick = app.message_load_generation;
+        // Idle Tick before local_refresh_interval must not trigger a reload, advance generation, or mark dirty.
         assert!(!dispatch_app_event(&mut app, AppEvent::Tick, &tx));
+        assert_eq!(app.message_load_generation, gen_before_tick);
+        assert!(app.in_flight_message_load.is_none());
         assert!(rx.try_recv().is_err());
 
         // Once the throttled interval elapses, idle Tick schedules a background refresh.
@@ -2205,6 +2243,211 @@ mod tui_event_tests {
         // Resize event marks dirty without scheduling a DB reload.
         assert!(dispatch_app_event(&mut app, AppEvent::Resize, &tx));
         assert!(rx.try_recv().is_err());
+
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn delayed_load_coalesces_idle_ticks_and_discards_after_convo_switch() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use std::sync::atomic::AtomicUsize;
+
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let suffix = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-delayed-load-{}-{suffix}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir test root");
+
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let db = Arc::new(
+            Database::open(
+                &root.join("tui-delayed.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .expect("open db"),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: did.to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+        let (client, native) =
+            catmos_core::CliUnifiedMlsClient::open_local_fixture(&root.join("native"), did)
+                .expect("open native fixture");
+        service.set_unified_client(Arc::new(client)).await;
+
+        for (idx, cid) in ["convo-slow-a", "convo-slow-b"].iter().enumerate() {
+            let gid = vec![(idx + 11) as u8];
+            native
+                .write_tx(|tx| {
+                    tx.upsert_conversation(&catbird_mls::storage::ConversationRow {
+                        conversation_id: (*cid).to_string(),
+                        group_id: gid.clone(),
+                        epoch: 1,
+                        generation: 0,
+                        last_seq: 0,
+                        sequencer_did: "did:web:localhost".into(),
+                        title: None,
+                        space_uri: None,
+                        unread_count: 0,
+                        updated_at_ms: 1,
+                    })?;
+                    tx.insert_message(&catbird_mls::storage::MessageRow {
+                        message_id: format!("msg-{cid}"),
+                        conversation_id: (*cid).to_string(),
+                        group_id: gid,
+                        epoch: 1,
+                        seq: (idx + 1) as i64,
+                        sender_did: did.to_string(),
+                        sender_device_id: "fixture-device".into(),
+                        plaintext_json: serde_json::json!({
+                            "text": format!("body-{cid}"),
+                            "messageType": "text"
+                        })
+                        .to_string(),
+                        created_at_ms: chrono::Utc::now().timestamp_millis(),
+                        is_own: true,
+                    })
+                })
+                .expect("seed delayed convo");
+        }
+
+        let mut app = App::new(Arc::clone(&service), true, false);
+        app.conversations = vec![sample_convo("convo-slow-a"), sample_convo("convo-slow-b")];
+        app.select_conversation(0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Case 1: Slow load exceeds local_refresh_interval on the same conversation.
+        // Repeated idle ticks must coalesce without bumping generation or discarding the result.
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let gate_a = Arc::new(tokio::sync::Notify::new());
+        let load_calls_hook = Arc::clone(&load_calls);
+        let gate_a_hook = Arc::clone(&gate_a);
+        app.set_message_load_hook_for_testing(Some(Arc::new(move |convo_id: &str| {
+            let cid = convo_id.to_string();
+            let started_tx = started_tx.clone();
+            let gate = Arc::clone(&gate_a_hook);
+            load_calls_hook.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let _ = started_tx.send(cid.clone());
+                if cid == "convo-slow-a" {
+                    gate.notified().await;
+                }
+            })
+        })));
+
+        app.request_message_load(&tx, true);
+        let started_cid =
+            tokio::time::timeout(std::time::Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("timed out waiting for slow load to start")
+                .expect("started channel closed");
+        assert_eq!(started_cid, "convo-slow-a");
+
+        let gen_during_slow_load = app.message_load_generation;
+        for _ in 0..3 {
+            app.last_local_check = std::time::Instant::now() - app.local_refresh_interval;
+            assert!(!dispatch_app_event(&mut app, AppEvent::Tick, &tx));
+            assert_eq!(
+                app.message_load_generation, gen_during_slow_load,
+                "idle tick must coalesce and keep generation while same-convo load is in flight"
+            );
+        }
+        assert!(rx.try_recv().is_err());
+
+        // Release the slow load; it must be accepted (not discarded as stale) and clear in-flight state.
+        gate_a.notify_one();
+        let dirty = drain_next_messages_loaded(&mut app, &tx, &mut rx).await;
+        assert!(
+            dirty,
+            "slow load for active convo must apply when completed"
+        );
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].id, "msg-convo-slow-a");
+        assert!(app.in_flight_message_load.is_none());
+        assert_eq!(
+            load_calls.load(Ordering::SeqCst),
+            1,
+            "coalesced idle ticks must not schedule duplicate loads"
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Case 2: Slow load is in flight on convo-slow-a, idle tick coalesces, then user switches
+        // to convo-slow-b. The delayed convo-slow-a result must be discarded as stale, and
+        // convo-slow-b's load must apply.
+        app.last_local_check = std::time::Instant::now() - app.local_refresh_interval;
+        assert!(!dispatch_app_event(&mut app, AppEvent::Tick, &tx));
+        let started_cid =
+            tokio::time::timeout(std::time::Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("timed out waiting for second slow load to start")
+                .expect("started channel closed");
+        assert_eq!(started_cid, "convo-slow-a");
+
+        let gen_before_switch = app.message_load_generation;
+        app.last_local_check = std::time::Instant::now() - app.local_refresh_interval;
+        assert!(!dispatch_app_event(&mut app, AppEvent::Tick, &tx));
+        assert_eq!(app.message_load_generation, gen_before_switch);
+
+        // Actual conversation switch to convo-slow-b must advance generation and queue convo-slow-b.
+        assert!(dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::Tab, KeyModifiers::NONE),
+            &tx,
+        ));
+        assert_eq!(
+            app.active_conversation()
+                .map(|c| c.conversation_id.as_str()),
+            Some("convo-slow-b")
+        );
+        assert_ne!(app.message_load_generation, gen_before_switch);
+        assert!(app.messages.is_empty());
+
+        // Release convo-slow-a's delayed load: it arrives first and must be discarded as stale.
+        gate_a.notify_one();
+        let first_event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for delayed convo-slow-a event")
+            .expect("event channel closed");
+        match &first_event {
+            AppEvent::MessagesLoaded {
+                convo_id,
+                generation,
+                ..
+            } => {
+                assert_eq!(convo_id, "convo-slow-a");
+                assert_eq!(*generation, gen_before_switch);
+            }
+            other => panic!("expected stale MessagesLoaded for convo-slow-a, got {other:?}"),
+        }
+        assert!(
+            !dispatch_app_event(&mut app, first_event, &tx),
+            "delayed load from previous conversation must be discarded after switch"
+        );
+        assert!(app.messages.is_empty());
+
+        // Next, convo-slow-b's load runs and applies cleanly.
+        let started_b = tokio::time::timeout(std::time::Duration::from_secs(5), started_rx.recv())
+            .await
+            .expect("timed out waiting for convo-slow-b load to start")
+            .expect("started channel closed");
+        assert_eq!(started_b, "convo-slow-b");
+        assert!(drain_next_messages_loaded(&mut app, &tx, &mut rx).await);
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].id, "msg-convo-slow-b");
+        assert!(app.in_flight_message_load.is_none());
 
         db.close().await;
         let _ = std::fs::remove_dir_all(&root);
