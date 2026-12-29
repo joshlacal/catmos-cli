@@ -133,6 +133,13 @@ impl BridgeRuntime {
         // `workspace_bootstrap == true`) create canonical `#coord`, `#questions`, `#coord-raw`
         // Space-backed channels if absent. When `workspace_did` is None, preserve 100% flat mode.
         if let Some(ws_did) = self.config.workspace_did.clone() {
+            self.port
+                .configure_workspace_mode(
+                    self.config.workspace_od1c,
+                    self.config.archive_indexer_did.as_deref(),
+                    self.config.archive_indexer_endpoint.as_deref(),
+                )
+                .await?;
             let mut persona_dids = std::collections::HashMap::new();
             for kind in PersonaKind::ALL {
                 let did = self.port.persona_did(kind);
@@ -486,11 +493,16 @@ impl BridgeRuntime {
             .take(5)
             .collect();
 
+        let active_auth_outages = self.port.collect_channel_auth_outages().await;
+
         json!({
             "bridge_status": status,
             "source": source,
             "workspace_mode": self.config.is_workspace_mode(),
             "workspace_did": self.config.workspace_did,
+            "workspace_od1c": self.config.workspace_od1c,
+            "archive_indexer_did": self.config.archive_indexer_did,
+            "active_auth_outages": active_auth_outages,
             "outbox_pending": outbox_pending,
             "personas": personas,
             "recent_errors": recent_errors,
@@ -664,6 +676,8 @@ impl BridgeRuntime {
             "binding_status": binding_status,
             "category_name": category_name,
             "muted": muted,
+            "od1c_enabled": snap.od1c_enabled || (workspace_did.is_some() && self.config.workspace_od1c),
+            "auth_outage_active": snap.auth_outage_active,
             "epoch": snap.epoch,
             "cipher_suite": snap.cipher_suite,
             "members": snap.members,
@@ -777,6 +791,7 @@ fn partridge_to_json(h: &PersonaHealthSnapshot) -> Value {
         "recovery_code_bound": h.partridge.has_recovery_code,
         "last_flush_at": h.partridge.last_flush_at,
         "recent_flush_errors": h.partridge.recent_flush_errors,
+        "v2_channel_batches_flushed": h.partridge.v2_channel_batches_flushed,
     })
 }
 
@@ -910,6 +925,8 @@ mod tests {
             binding_status: "verified".to_string(),
             muted: false,
             members: Vec::new(),
+            od1c_enabled: false,
+            archive_indexer_did: None,
         });
 
         let runtime = BridgeRuntime::new(cfg, state.clone(), port.clone());

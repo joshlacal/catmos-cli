@@ -28,6 +28,14 @@ pub enum AppEvent {
         notification_mode: Option<catbird_mls::ChannelNotificationMode>,
         verification_progress: Option<catbird_mls::ChannelVerificationProgress>,
     },
+    /// Per-channel Wave 3 Partridge v2 archive/visibility + Wave 4 Policy B outage state.
+    ChannelArchiveAndAuthUpdated {
+        convo_id: String,
+        era_state: Option<catbird_mls::ChannelEraStateDto>,
+        history_visibility: Option<catbird_mls::ChannelHistoryVisibilityDto>,
+        scrollback_source: Option<catbird_mls::ChannelScrollbackSource>,
+        auth_outage: Option<catbird_mls::ChannelAuthOutageState>,
+    },
     /// The MLS tree diverged for a conversation — needs silent repair.
     TreeDiverged { convo_id: String },
     /// The MLS group was reset by an admin — rejoin with new group ID.

@@ -521,6 +521,25 @@ pub(crate) async fn dispatch_app_event(
                 app.set_channel_verification_progress(convo_id, progress);
             }
         }
+        AppEvent::ChannelArchiveAndAuthUpdated {
+            convo_id,
+            era_state,
+            history_visibility,
+            scrollback_source,
+            auth_outage,
+        } => {
+            if let Some(era) = era_state {
+                app.set_channel_era_state(convo_id.clone(), era);
+            } else if let Some(vis) = history_visibility {
+                app.set_channel_history_visibility(convo_id.clone(), vis);
+            }
+            if let Some(src) = scrollback_source {
+                app.set_channel_scrollback_source(convo_id.clone(), src);
+            }
+            if let Some(outage) = auth_outage {
+                app.set_channel_auth_outage(convo_id, outage);
+            }
+        }
         AppEvent::GroupReset {
             convo_id,
             new_group_id,
@@ -593,6 +612,9 @@ pub(crate) async fn dispatch_app_event(
             {
                 app.scroll_offset = 0;
                 reload_messages(app).await;
+                if app.is_workspace_channel_convo(&convo_id) {
+                    spawn_active_channel_scaling_refresh(app, event_tx);
+                }
             }
             app.set_status(format!("sent · seq {seq}"));
         }
@@ -788,7 +810,21 @@ async fn handle_chat_key(
         }
         Action::ScrollUp => {
             let max = app.messages.len().saturating_sub(1);
-            app.scroll_offset = (app.scroll_offset + 5).min(max);
+            let next_offset = (app.scroll_offset + 5).min(max);
+            let reached_top = next_offset == max && app.scroll_offset == max;
+            app.scroll_offset = next_offset;
+            if reached_top {
+                if let Some((_, ch)) = app.active_channel_context() {
+                    let cid = ch.conversation_id.clone();
+                    let oldest_seq = app.messages.iter().map(|m| m.seq).min();
+                    spawn_channel_scrollback_page_load(
+                        Arc::clone(&app.service),
+                        cid,
+                        oldest_seq,
+                        event_tx,
+                    );
+                }
+            }
         }
         Action::ScrollDown => {
             app.scroll_offset = app.scroll_offset.saturating_sub(5);
@@ -836,20 +872,79 @@ fn spawn_channels_scaling_refresh(
             for cid in channel_ids {
                 let mode = u.get_channel_notification_mode(&cid).ok();
                 let progress = u.get_channel_verification_progress(&cid).ok();
-                if mode.is_some() || progress.is_some() {
-                    out.push((cid, mode, progress));
+                let era = u.get_channel_era_state(&cid).ok();
+                let vis = u.get_channel_history_visibility(&cid).ok();
+                let outage = u.get_channel_auth_outage_state(&cid).ok();
+                if mode.is_some()
+                    || progress.is_some()
+                    || era.is_some()
+                    || vis.is_some()
+                    || outage.is_some()
+                {
+                    out.push((cid, mode, progress, era, vis, outage));
                 }
             }
             out
         })
         .await;
         if let Ok(rows) = updates {
-            for (convo_id, notification_mode, verification_progress) in rows {
-                let _ = tx.send(AppEvent::ChannelScalingUpdated {
-                    convo_id,
-                    notification_mode,
-                    verification_progress,
-                });
+            for (
+                convo_id,
+                notification_mode,
+                verification_progress,
+                era_state,
+                history_visibility,
+                auth_outage,
+            ) in rows
+            {
+                if notification_mode.is_some() || verification_progress.is_some() {
+                    let _ = tx.send(AppEvent::ChannelScalingUpdated {
+                        convo_id: convo_id.clone(),
+                        notification_mode,
+                        verification_progress,
+                    });
+                }
+                if era_state.is_some() || history_visibility.is_some() || auth_outage.is_some() {
+                    let _ = tx.send(AppEvent::ChannelArchiveAndAuthUpdated {
+                        convo_id,
+                        era_state,
+                        history_visibility,
+                        scrollback_source: None,
+                        auth_outage,
+                    });
+                }
+            }
+        }
+    });
+}
+
+fn spawn_channel_scrollback_page_load(
+    service: Arc<ChatService>,
+    convo_id: String,
+    before_seq: Option<u64>,
+    event_tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
+) {
+    let tx = event_tx.clone();
+    tokio::spawn(async move {
+        let Some(unified) = service.unified_client().await else {
+            return;
+        };
+        let u = Arc::clone(&unified);
+        let cid = convo_id.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            u.fetch_channel_scrollback_page(&cid, before_seq, None, None, Some(50))
+        })
+        .await;
+        if let Ok(Ok(page)) = outcome {
+            let _ = tx.send(AppEvent::ChannelArchiveAndAuthUpdated {
+                convo_id: convo_id.clone(),
+                era_state: None,
+                history_visibility: None,
+                scrollback_source: Some(page.source),
+                auth_outage: None,
+            });
+            if !page.messages.is_empty() {
+                let _ = tx.send(AppEvent::ChatMessage { convo_id });
             }
         }
     });
@@ -884,15 +979,34 @@ fn spawn_active_channel_scaling_refresh(
                 Ok(p) => Some(p),
                 Err(_) => None,
             };
-            (mode, progress)
+            let era = u.get_channel_era_state(&cid_for_task).ok();
+            let vis = u.get_channel_history_visibility(&cid_for_task).ok();
+            let outage = u.get_channel_auth_outage_state(&cid_for_task).ok();
+            (mode, progress, era, vis, outage)
         })
         .await;
-        if let Ok((notification_mode, verification_progress)) = outcome {
+        if let Ok((
+            notification_mode,
+            verification_progress,
+            era_state,
+            history_visibility,
+            auth_outage,
+        )) = outcome
+        {
             if notification_mode.is_some() || verification_progress.is_some() {
                 let _ = tx.send(AppEvent::ChannelScalingUpdated {
-                    convo_id: cid,
+                    convo_id: cid.clone(),
                     notification_mode,
                     verification_progress,
+                });
+            }
+            if era_state.is_some() || history_visibility.is_some() || auth_outage.is_some() {
+                let _ = tx.send(AppEvent::ChannelArchiveAndAuthUpdated {
+                    convo_id: cid,
+                    era_state,
+                    history_visibility,
+                    scrollback_source: None,
+                    auth_outage,
                 });
             }
         }
@@ -2184,6 +2298,189 @@ mod tui_event_tests {
         assert!(alert_screen.contains("[push:all]"));
         assert!(alert_screen.contains("[D1!]"));
         assert!(alert_screen.contains("[D-1:! 18/20 (1 failed)]"));
+
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn tui_renders_wave3_scrollback_visibility_and_wave4_policy_b_outage_banner() {
+        use catbird_mls::client::{
+            ChannelEraStateDto, ChannelHistoryVisibilityDto, ChannelScrollbackSource,
+        };
+        use catbird_mls::groups::lifecycle::MemberRole;
+        use catbird_mls::metadata::{
+            ChannelHistoryPolicy, ChannelPostPolicy, WorkspaceBindingStatus,
+        };
+        use catbird_mls::workspaces::{
+            ChannelAuthOutageState, ChannelRecordDto, WorkspaceConfigDto, WorkspaceSummary,
+            DEFAULT_CHANNELS_SKEY,
+        };
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("catmos-tui-w34-test-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Arc::new(
+            Database::open(&root.join("catmos.db"), "test-key")
+                .await
+                .unwrap(),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: "did:plc:self".to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+        let mut app = App::new(service, true, false);
+
+        let mut ch = sample_convo("convo-w34");
+        ch.name = Some("#ops".to_string());
+        app.conversations = vec![ch];
+        app.select_conversation(0);
+
+        let ws_did = "did:plc:w34ws00000000000000001";
+        let default_space =
+            format!("at:space/{ws_did}/blue.catbird.chat.channels/{DEFAULT_CHANNELS_SKEY}");
+        let summary = WorkspaceSummary {
+            group_did: ws_did.to_string(),
+            handle: "ops.groups.catbird.blue".to_string(),
+            display_name: "Ops".to_string(),
+            description: None,
+            host_origin: "https://groups.catbird.blue".to_string(),
+            host_did: "did:web:groups.catbird.blue".to_string(),
+            member_count: 15,
+            viewer_roles: vec!["admin".to_string()],
+            viewer_mls_role: MemberRole::Admin,
+            config: WorkspaceConfigDto {
+                default_sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                archive_indexer_did: Some("did:web:archive.catbird.blue".to_string()),
+                default_channel_space: default_space.clone(),
+                default_channel_id: Some("convo-w34".to_string()),
+                default_history_visibility: Some("shared".to_string()),
+                created_at: "2026-12-28T12:00:00.000Z".to_string(),
+            },
+            categories: Vec::new(),
+            channels: vec![ChannelRecordDto {
+                rkey: "ch-ops".to_string(),
+                space_uri: default_space.clone(),
+                channel_mode: "mls".to_string(),
+                conversation_id: "convo-w34".to_string(),
+                sequencer_did: "did:web:chat.catbird.blue".to_string(),
+                category_rkey: None,
+                name: "ops".to_string(),
+                topic: None,
+                order: 100,
+                history_policy: ChannelHistoryPolicy::Shared,
+                rolling_days: Some(30),
+                post_policy: ChannelPostPolicy::AllMembers,
+                invite_link_id: None,
+                invite_secret: None,
+                invite_mode: None,
+                archived: false,
+                created_at: "2026-12-28T12:00:00.000Z".to_string(),
+                binding_status: WorkspaceBindingStatus::Verified,
+            }],
+        };
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        dispatch_app_event(&mut app, AppEvent::WorkspacesUpdated(vec![summary]), &tx).await;
+        dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::Char('1'), KeyModifiers::ALT),
+            &tx,
+        )
+        .await;
+
+        // 1. Wave 3: historyVisibility, era, and scrollback source indicators render in status bar.
+        dispatch_app_event(
+            &mut app,
+            AppEvent::ChannelArchiveAndAuthUpdated {
+                convo_id: "convo-w34".to_string(),
+                era_state: Some(ChannelEraStateDto {
+                    conversation_id: "convo-w34".to_string(),
+                    generation: 1,
+                    era_id: 2,
+                    opening_epoch: 12,
+                    history_visibility: ChannelHistoryVisibilityDto::RollingDays {
+                        rolling_days: 30,
+                    },
+                    known_era_count: 3,
+                    known_mode_a_epoch_count: 0,
+                    era_archive_unavailable: false,
+                }),
+                history_visibility: None,
+                scrollback_source: Some(ChannelScrollbackSource::ArchiveIndexer),
+                auth_outage: None,
+            },
+            &tx,
+        )
+        .await;
+        let s1 = screen_text(&app);
+        assert!(s1.contains("[hist:rolling:30d]"));
+        assert!(s1.contains("[era:2]"));
+        assert!(s1.contains("[src:indexer]"));
+        assert!(!s1.contains("[STALE-ALLOW]"));
+
+        // 2. Wave 4 Review Focus #4 invariant: 429 Retry-After (`active == false`) NEVER shows outage banner.
+        dispatch_app_event(
+            &mut app,
+            AppEvent::ChannelArchiveAndAuthUpdated {
+                convo_id: "convo-w34".to_string(),
+                era_state: None,
+                history_visibility: None,
+                scrollback_source: Some(ChannelScrollbackSource::IndexerWithShardFallback),
+                auth_outage: Some(ChannelAuthOutageState {
+                    active: false,
+                    group_did: Some(ws_did.to_string()),
+                    channel_space_uri: Some(default_space.clone()),
+                    stale_grace_expires_at: None,
+                    retry_after_seconds: Some(30),
+                    message: Some("rate limited".to_string()),
+                }),
+            },
+            &tx,
+        )
+        .await;
+        assert!(!app.has_channel_auth_outage_banner());
+        let s2 = screen_text(&app);
+        assert!(s2.contains("[src:fallback]"));
+        assert!(!s2.contains("[STALE-ALLOW]"));
+
+        // 3. Wave 4 active Policy B stale-allow renders non-blocking banner AND allows typing!
+        dispatch_app_event(
+            &mut app,
+            AppEvent::ChannelArchiveAndAuthUpdated {
+                convo_id: "convo-w34".to_string(),
+                era_state: None,
+                history_visibility: Some(ChannelHistoryVisibilityDto::FromJoin),
+                scrollback_source: Some(ChannelScrollbackSource::PerEraOwnerShards),
+                auth_outage: Some(ChannelAuthOutageState {
+                    active: true,
+                    group_did: Some(ws_did.to_string()),
+                    channel_space_uri: Some(default_space),
+                    stale_grace_expires_at: Some(chrono::Utc::now().timestamp_millis() + 600_000),
+                    retry_after_seconds: None,
+                    message: None,
+                }),
+            },
+            &tx,
+        )
+        .await;
+        assert!(app.has_channel_auth_outage_banner());
+        type_str(&mut app, "still sending during grace", &tx).await;
+        assert_eq!(app.input, "still sending during grace");
+        let s3 = screen_text(&app);
+        assert!(s3.contains("[hist:from-join]"));
+        assert!(s3.contains("[src:shards]"));
+        assert!(s3.contains("[STALE-ALLOW]"));
+        assert!(s3.contains("Workspace host unreachable"));
 
         db.close().await;
         let _ = std::fs::remove_dir_all(&root);

@@ -1,6 +1,7 @@
-use catbird_mls::client::ChannelNotificationMode;
+use catbird_mls::client::{ChannelNotificationMode, ChannelScrollbackSource};
+use catmos_core::groups::format_history_visibility_short;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -53,6 +54,32 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
             format!(" [push:{}]", push_mode.as_wire_str()),
             push_style,
         ));
+        if let Some(vis) = app.active_channel_history_visibility() {
+            parts.push(Span::styled(
+                format!(" [hist:{}]", format_history_visibility_short(vis)),
+                bg.fg(Color::LightCyan),
+            ));
+        }
+        if let Some(era) = app.active_channel_era_state() {
+            parts.push(Span::styled(
+                format!(" [era:{}]", era.era_id),
+                bg.fg(Color::Gray),
+            ));
+        }
+        if let Some(src) = app.active_channel_scrollback_source() {
+            let (src_lbl, src_color) = match src {
+                ChannelScrollbackSource::ArchiveIndexer => ("indexer", Color::LightGreen),
+                ChannelScrollbackSource::IndexerWithShardFallback => ("fallback", Color::Yellow),
+                ChannelScrollbackSource::PerEraOwnerShards => ("shards", Color::Yellow),
+            };
+            parts.push(Span::styled(format!(" [src:{src_lbl}]"), bg.fg(src_color)));
+        }
+        if app.has_channel_auth_outage_banner() {
+            parts.push(Span::styled(
+                " [STALE-ALLOW]",
+                bg.fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ));
+        }
     } else if let Some(convo) = app.active_conversation() {
         let name = convo
             .alias

@@ -11,9 +11,12 @@
 pub mod workspaces;
 
 pub use workspaces::{
-    parse_history_policy, parse_notification_mode, parse_post_policy, resolve_workspace_handle,
-    ChannelPushLevelOutput, ChannelRosterOutput, ChannelVerifyStatusOutput, JoinedWorkspaceChannel,
-    ListedWorkspaceChannels, WorkspaceChannelService, DEFAULT_WORKSPACE_HOST_URL,
+    format_channel_outage_notice, format_history_visibility_short, map_mls_error,
+    parse_history_policy, parse_history_visibility, parse_notification_mode, parse_post_policy,
+    resolve_workspace_handle, ChannelEraStatusOutput, ChannelHistoryVisibilityOutput,
+    ChannelPushLevelOutput, ChannelRosterOutput, ChannelScrollbackOutput, ChannelSetBindingOutput,
+    ChannelVerifyStatusOutput, JoinedWorkspaceChannel, ListedWorkspaceChannels,
+    WorkspaceChannelService, DEFAULT_WORKSPACE_HOST_URL,
 };
 
 use std::sync::Arc;

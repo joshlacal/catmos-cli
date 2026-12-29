@@ -189,6 +189,23 @@ impl RunningBridge {
         workspace_did: &str,
         workspace_bootstrap: bool,
     ) -> Self {
+        Self::start_workspace_with_options(
+            ctl_sock,
+            workspace_did,
+            workspace_bootstrap,
+            false,
+            None,
+        )
+        .await
+    }
+
+    async fn start_workspace_with_options(
+        ctl_sock: PathBuf,
+        workspace_did: &str,
+        workspace_bootstrap: bool,
+        workspace_od1c: bool,
+        archive_indexer_did: Option<String>,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir for workspace bridge");
         let state_db = dir.path().join("bridge_state.db");
         let ipc_sock = dir.path().join("bridge.sock");
@@ -199,6 +216,8 @@ impl RunningBridge {
             workspace_bootstrap,
             workspace_host: Some("https://groups.swan.place".to_string()),
             workspace_host_did: Some("did:web:groups.swan.place".to_string()),
+            workspace_od1c,
+            archive_indexer_did,
             ctl_socket: ctl_sock,
             state_db: state_db.clone(),
             ipc_socket: ipc_sock.clone(),
@@ -1863,4 +1882,169 @@ async fn test_bridge_workspace_mode_zero_echo_and_flat_fallback() {
 
     drop(stdin);
     let _ = child.wait().await;
+}
+
+#[tokio::test]
+async fn e2e_workspace_mode_od1c_and_archive_indexer_batch_flush() {
+    const WORKSPACE_DID: &str = "did:plc:catbirdagentsod1c1";
+    const INDEXER_DID: &str = "did:web:archive.catbird.blue";
+
+    let ctl = IsolatedCtlDaemon::start().await;
+    let bridge = RunningBridge::start_workspace_with_options(
+        ctl.sock_path.clone(),
+        WORKSPACE_DID,
+        true,
+        true,
+        Some(INDEXER_DID.to_string()),
+    )
+    .await;
+    let cli = ctl.client();
+
+    // 1. Verify OD-1C & Archive Indexer configuration propagated during workspace bootstrap.
+    assert!(bridge.port.is_workspace_od1c_enabled());
+    assert_eq!(
+        bridge.port.configured_archive_indexer_did().as_deref(),
+        Some(INDEXER_DID)
+    );
+    let bootstrapped = bridge.port.bootstrapped_workspaces();
+    assert_eq!(bootstrapped.len(), 1);
+    assert!(bootstrapped[0].od1c_enabled);
+    assert_eq!(
+        bootstrapped[0].archive_indexer_did.as_deref(),
+        Some(INDEXER_DID)
+    );
+
+    let initial_channels = bridge.port.created_channels();
+    assert_eq!(initial_channels.len(), 3);
+    assert!(initial_channels.iter().all(|c| c.od1c_enabled));
+    assert!(initial_channels
+        .iter()
+        .all(|c| c.archive_indexer_did.as_deref() == Some(INDEXER_DID)));
+    let ch_raw = initial_channels
+        .iter()
+        .find(|c| c.name == "coord-raw")
+        .expect("#coord-raw")
+        .clone();
+    let ch_coord = initial_channels
+        .iter()
+        .find(|c| c.name == "coord")
+        .expect("#coord")
+        .clone();
+
+    // 2. Post via ctl -> delivers into OD-1C workspace channels & triggers Partridge v2 batch flush.
+    let post = cli
+        .call(
+            "corvid-mls",
+            op_json(
+                "post",
+                json!({
+                    "topic": "coord",
+                    "body": "od1c + archive indexer batch flush smoke test"
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    let msg_id = post["id"].as_i64().unwrap();
+    wait_until(Duration::from_secs(4), || {
+        !bridge.port.sent_in_convo(&ch_raw.convo_id).is_empty()
+            && bridge
+                .port
+                .v2_channel_flushes()
+                .iter()
+                .any(|(_, cid)| cid == &ch_raw.convo_id)
+    })
+    .await;
+
+    cli.call(
+        "ctl-translate",
+        op_json(
+            "translation_put",
+            json!({"msg_id": msg_id, "plain_text": "OD-1C and Archive Indexer flush passed."}),
+        ),
+    )
+    .await
+    .unwrap();
+    wait_until(Duration::from_secs(4), || {
+        !bridge.port.sent_in_convo(&ch_coord.convo_id).is_empty()
+            && bridge
+                .port
+                .v2_channel_flushes()
+                .iter()
+                .any(|(_, cid)| cid == &ch_coord.convo_id)
+    })
+    .await;
+
+    // 3. Simulate a Policy B stale-allow outage and verify read-only `catmos mcp` reports
+    //    workspace_od1c, archive_indexer_did, v2_channel_batches_flushed, and auth_outage_active.
+    bridge
+        .port
+        .set_channel_auth_outages(vec![catbird_mls::ChannelAuthOutageState {
+            active: true,
+            group_did: Some(WORKSPACE_DID.to_string()),
+            channel_space_uri: Some(ch_coord.channel_space_uri.clone()),
+            stale_grace_expires_at: Some(chrono::Utc::now().timestamp_millis() + 600_000),
+            retry_after_seconds: None,
+            message: None,
+        }]);
+
+    let state_db = bridge.state_db.clone();
+    let ipc_sock = bridge.ipc_sock.clone();
+    let bin = env!("CARGO_BIN_EXE_catmos");
+    let mut child = TokioCommand::new(bin)
+        .args([
+            "mcp",
+            "--state-db",
+            state_db.to_str().unwrap(),
+            "--ipc-socket",
+            ipc_sock.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn catmos mcp (od1c)");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    let health = send_mcp_rpc(
+        &mut stdin,
+        &mut lines,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "mls_health", "arguments": {}}}),
+    )
+    .await;
+    let hsc = &health["result"]["structuredContent"];
+    assert_eq!(hsc["workspace_mode"], true);
+    assert_eq!(hsc["workspace_od1c"], true);
+    assert_eq!(hsc["archive_indexer_did"], INDEXER_DID);
+    assert_eq!(hsc["active_auth_outages"].as_array().map(Vec::len), Some(1));
+
+    let partridge = send_mcp_rpc(
+        &mut stdin,
+        &mut lines,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "partridge_status", "arguments": {"persona": "corvid"}}}),
+    )
+    .await;
+    let psc = &partridge["result"]["structuredContent"];
+    let corvid_batches = psc["personas"][0]["partridge"]["v2_channel_batches_flushed"]
+        .as_u64()
+        .unwrap_or(0);
+    assert!(
+        corvid_batches >= 1,
+        "expected >=1 v2 channel archive batch flushed by corvid, got {psc}"
+    );
+
+    let inspect = send_mcp_rpc(
+        &mut stdin,
+        &mut lines,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mls_inspect_convo", "arguments": {"convo": "#coord"}}}),
+    )
+    .await;
+    let isc = &inspect["result"]["structuredContent"];
+    assert_eq!(isc["od1c_enabled"], true);
+    assert_eq!(isc["auth_outage_active"], true);
+
+    drop(stdin);
+    let _ = child.wait().await;
+    bridge.stop().await;
 }

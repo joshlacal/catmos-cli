@@ -442,6 +442,18 @@ pub struct BridgeConfig {
     /// Optional explicit Atmosphere Group host service DID (e.g. `did:web:groups.swan.place`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_host_did: Option<String>,
+    /// Enable Wave 4 `OD-1C` delegation-token enforcement for workspace channels (strips static
+    /// `inviteSecret` and uses linkless `join_channel_od1c` across bridge personas).
+    /// Defaults to `false` (`OD-1A` backward-compatible mode).
+    #[serde(default)]
+    pub workspace_od1c: bool,
+    /// Optional standalone Partridge v2 Archive Indexer DID (e.g. `did:web:archive.catbird.blue`)
+    /// configured on workspace channels for 1-request scrollback & batch flush.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_indexer_did: Option<String>,
+    /// Optional standalone Partridge v2 Archive Indexer HTTPS endpoint override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_indexer_endpoint: Option<String>,
     /// Path to local `ctl` Unix socket (`~/.ctl/ctl.sock`).
     #[serde(default = "default_ctl_socket_path")]
     pub ctl_socket: PathBuf,
@@ -476,6 +488,9 @@ impl Default for BridgeConfig {
             workspace_bootstrap: false,
             workspace_host: None,
             workspace_host_did: None,
+            workspace_od1c: false,
+            archive_indexer_did: None,
+            archive_indexer_endpoint: None,
             ctl_socket: default_ctl_socket_path(),
             state_db: default_state_db_path(),
             ipc_socket: default_ipc_socket_path(),
@@ -534,6 +549,23 @@ impl BridgeConfig {
                 );
             }
         }
+        cfg.archive_indexer_did = cfg
+            .archive_indexer_did
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref idx_did) = cfg.archive_indexer_did {
+            if !idx_did.starts_with("did:") {
+                anyhow::bail!(
+                    "bridge config `archive_indexer_did` must be a valid ATProto DID (got {idx_did:?})"
+                );
+            }
+        }
+        cfg.archive_indexer_endpoint = cfg
+            .archive_indexer_endpoint
+            .take()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
         cfg.ctl_socket = expand_tilde(&cfg.ctl_socket);
         cfg.state_db = expand_tilde(&cfg.state_db);
         cfg.ipc_socket = expand_tilde(&cfg.ipc_socket);

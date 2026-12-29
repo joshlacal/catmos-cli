@@ -12,19 +12,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use catbird_mls::client::{
-    ChannelD1QuarantineRecord, ChannelNotificationMode, ChannelVerificationProgress,
-    PaginatedRosterPage, RedeemInviteLinkResult,
+    ChannelArchiveFlushReport, ChannelArchiveIndexerConfig, ChannelD1QuarantineRecord,
+    ChannelEraStateDto, ChannelHistoryVisibilityDto, ChannelNotificationMode,
+    ChannelScrollbackPage, ChannelVerificationProgress, PaginatedRosterPage,
+    PartridgeV2GoldenVectorReport, RedeemInviteLinkResult,
 };
 use catbird_mls::metadata::{
-    verify_two_way_workspace_binding, ChannelHistoryPolicy, ChannelPostPolicy,
+    verify_two_way_workspace_binding, ChannelHistoryPolicy, ChannelPostPolicy, WorkspaceBinding,
     WorkspaceBindingStatus, WorkspaceSpaceRecordObservation, WORKSPACE_CHANNELS_SPACE_TYPE,
 };
 use catbird_mls::workspaces::{
-    channels_space_uri, CategoryRecordDto, ChannelReconciliationOutcome, ChannelRecord,
-    ChannelRecordDto, CreateChannelInput, CreateWorkspaceInput, EnableChannelsInput,
-    JoinChannelInput, JoinedGroupWithoutChannels, LocalChannelBindingInfo, WorkspaceClient,
-    WorkspaceSummary, CHANNEL_COLLECTION, DEFAULT_CHANNELS_SKEY,
+    channels_space_uri, strip_static_invite_secret_from_channel_record, CategoryRecordDto,
+    ChannelAuthOutageState, ChannelReconciliationOutcome, ChannelRecord, ChannelRecordDto,
+    CreateChannelInput, CreateWorkspaceInput, EnableChannelsInput, JoinChannelInput,
+    JoinChannelOd1cInput, JoinedGroupWithoutChannels, LocalChannelBindingInfo,
+    SetWorkspaceBindingResult, WorkspaceClient, WorkspaceSummary,
+    CHANNEL_AUTH_OUTAGE_BANNER_DEFAULT_MESSAGE, CHANNEL_COLLECTION, DEFAULT_CHANNELS_SKEY,
+    SPACES_UNSUPPORTED_BY_PDS_MESSAGE,
 };
+use catbird_mls::{verify_partridge_v2_golden_vectors_json, MLSError};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CatmosError, Result};
@@ -98,6 +104,135 @@ pub struct ChannelVerifyStatusOutput {
     pub progress: ChannelVerificationProgress,
     pub advanced_backlog: bool,
     pub quarantined_entries: Vec<ChannelD1QuarantineRecord>,
+}
+
+/// Output of `catmos group channel scrollback` (`Task W3-3`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelScrollbackOutput {
+    #[serde(flatten)]
+    pub page: ChannelScrollbackPage,
+    pub auth_outage: ChannelAuthOutageState,
+}
+
+/// Output of `catmos group channel history-visibility` (`Task W3-3`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelHistoryVisibilityOutput {
+    pub conversation_id: String,
+    pub history_visibility: ChannelHistoryVisibilityDto,
+    pub era_state: ChannelEraStateDto,
+    pub updated_space_record: bool,
+    pub invite_secret_stripped: bool,
+}
+
+/// Output of `catmos group channel era-status` (`Task W3-3`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelEraStatusOutput {
+    pub era_state: ChannelEraStateDto,
+    pub indexer_config: ChannelArchiveIndexerConfig,
+    pub auth_outage: ChannelAuthOutageState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flush_report: Option<ChannelArchiveFlushReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring_flushed: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring_restored: Option<u32>,
+}
+
+/// Output of `catmos group channel set-binding` (`Task W4-2`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelSetBindingOutput {
+    #[serde(flatten)]
+    pub result: SetWorkspaceBindingResult,
+    pub od1c_enabled: bool,
+    pub invite_secret_stripped: bool,
+}
+
+/// Map `catbird_mls::MLSError` into a user-friendly `CatmosError`, surfacing clear
+/// `SpacesUnsupportedByPds`, `PublicReadSpaceForbidden`, and OD-1C auth messages.
+pub fn map_mls_error(err: MLSError) -> CatmosError {
+    match err {
+        MLSError::SpacesUnsupportedByPds {
+            pds_endpoint,
+            reason,
+        } => {
+            let detail = if reason.trim().is_empty() {
+                SPACES_UNSUPPORTED_BY_PDS_MESSAGE.to_owned()
+            } else {
+                reason
+            };
+            if pds_endpoint.trim().is_empty() {
+                CatmosError::Other(format!("SpacesUnsupportedByPds: {detail}"))
+            } else {
+                CatmosError::Other(format!(
+                    "SpacesUnsupportedByPds ({pds_endpoint}): {detail}"
+                ))
+            }
+        }
+        MLSError::PublicReadSpaceForbidden {
+            channel_space_uri,
+            reason,
+        } => CatmosError::Other(format!(
+            "PublicReadSpaceForbidden ({channel_space_uri}): {reason} — Workspace channels must reside in private, non-publicRead ATProto Spaces."
+        )),
+        MLSError::ChannelAccessDenied {
+            channel_space_uri,
+            reason,
+        } => CatmosError::Other(format!(
+            "ChannelAccessDenied ({channel_space_uri}): {reason}"
+        )),
+        MLSError::DelegationTokenRejected {
+            channel_space_uri,
+            reason,
+        } => CatmosError::Other(format!(
+            "DelegationTokenRejected ({channel_space_uri}): {reason}"
+        )),
+        MLSError::ChannelAuthRateLimited {
+            channel_space_uri,
+            retry_after_seconds,
+            reason,
+        } => CatmosError::Other(format!(
+            "ChannelAuthRateLimited ({channel_space_uri}, retry after {retry_after_seconds}s): {reason}"
+        )),
+        other => CatmosError::Other(other.to_string()),
+    }
+}
+
+/// Format a non-blocking Policy B stale-allow outage banner for CLI/TUI output.
+///
+/// Review Focus #4 invariant: returns `None` whenever `outage.active == false`
+/// (including HTTP `429 RateLimitExceeded` with `retry_after_seconds`).
+pub fn format_channel_outage_notice(
+    outage: &ChannelAuthOutageState,
+    now_ms: i64,
+) -> Option<String> {
+    if !outage.active {
+        return None;
+    }
+    let detail = outage
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(CHANNEL_AUTH_OUTAGE_BANNER_DEFAULT_MESSAGE);
+    if let Some(expires_at) = outage.stale_grace_expires_at {
+        let remaining_ms = expires_at.saturating_sub(now_ms);
+        if remaining_ms > 0 {
+            let mins = (remaining_ms + 59_999) / 60_000;
+            return Some(format!(
+                "Workspace host unreachable (Policy B stale-allow grace ~{mins}m remaining): {detail}"
+            ));
+        }
+        return Some(format!(
+            "Workspace host unreachable (stale-allow grace expired): {detail}"
+        ));
+    }
+    Some(format!(
+        "Workspace host unreachable (Policy B stale-allow): {detail}"
+    ))
 }
 
 /// High-level Space-backed Workspace & Channel service built directly over
@@ -443,9 +578,11 @@ impl WorkspaceChannelService {
         Ok(dto)
     }
 
-    /// Join a Space-backed `#channel` by name (`#general` / `general`), `rkey`, or `conversation_id`,
-    /// reading `{inviteLinkId, inviteSecret}` from its `blue.catbird.chat.channel` Space record
-    /// and enforcing two-way binding verification via [`WorkspaceClient::join_channel`].
+    /// Join a Space-backed `#channel` by name (`#general` / `general`), `rkey`, or `conversation_id`.
+    ///
+    /// Automatically supports BOTH legacy OD-1A (`inviteLinkId`+`inviteSecret`) AND Wave 4 OD-1C
+    /// linkless delegation joins (`join_channel_od1c`) whenever static `inviteSecret` has been
+    /// stripped or OD-1C enforcement is enabled.
     #[allow(clippy::too_many_arguments)]
     pub async fn join_channel(
         &self,
@@ -461,80 +598,143 @@ impl WorkspaceChannelService {
         explicit_invite_secret: Option<&str>,
         db: Option<&Database>,
     ) -> Result<JoinedWorkspaceChannel> {
+        self.join_channel_with_options(
+            group_did,
+            host_origin,
+            host_did,
+            channel_ref,
+            explicit_space,
+            explicit_rkey,
+            explicit_convo_id,
+            explicit_sequencer,
+            explicit_invite_link_id,
+            explicit_invite_secret,
+            false,
+            false,
+            db,
+        )
+        .await
+    }
+
+    /// Join a Space-backed `#channel` supporting Wave 4 OD-1C linkless delegation joins and
+    /// `approvalRequired` knocks (without requiring any static `inviteSecret`), as well as legacy
+    /// OD-1A invite-link redemption.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn join_channel_with_options(
+        &self,
+        group_did: &str,
+        host_origin: &str,
+        host_did: &str,
+        channel_ref: &str,
+        explicit_space: Option<&str>,
+        explicit_rkey: Option<&str>,
+        explicit_convo_id: Option<&str>,
+        explicit_sequencer: Option<&str>,
+        explicit_invite_link_id: Option<&str>,
+        explicit_invite_secret: Option<&str>,
+        force_od1c: bool,
+        approval_required: bool,
+        db: Option<&Database>,
+    ) -> Result<JoinedWorkspaceChannel> {
         validate_did(group_did)?;
 
-        let (space_uri, rkey, name, convo_id, sequencer_did, invite_link_id, invite_secret) =
-            if let (Some(sp), Some(rk), Some(cid), Some(seq), Some(lid), Some(sec)) = (
-                explicit_space,
-                explicit_rkey,
-                explicit_convo_id,
-                explicit_sequencer,
-                explicit_invite_link_id,
-                explicit_invite_secret,
-            ) {
-                (
-                    sp.to_owned(),
-                    rk.to_owned(),
-                    channel_ref.trim().trim_start_matches('#').to_owned(),
-                    cid.to_owned(),
-                    seq.to_owned(),
-                    lid.to_owned(),
-                    sec.to_owned(),
-                )
-            } else {
-                let (_, channels) =
-                    self.read_live_workspace_channels(group_did, host_origin, host_did)?;
-                let found = find_channel_by_ref(&channels, channel_ref, explicit_space)
-                    .ok_or_else(|| {
-                        CatmosError::Other(format!(
-                            "channel `{channel_ref}` not found in workspace `{group_did}` Spaces"
-                        ))
-                    })?;
-                let lid = explicit_invite_link_id
+        let (
+            space_uri,
+            rkey,
+            name,
+            convo_id,
+            sequencer_did,
+            invite_link_id,
+            invite_secret,
+            record_approval_required,
+        ) = if let (Some(sp), Some(rk), Some(cid), Some(seq)) = (
+            explicit_space,
+            explicit_rkey,
+            explicit_convo_id,
+            explicit_sequencer,
+        ) {
+            (
+                sp.to_owned(),
+                rk.to_owned(),
+                channel_ref.trim().trim_start_matches('#').to_owned(),
+                cid.to_owned(),
+                seq.to_owned(),
+                explicit_invite_link_id.map(str::to_owned),
+                explicit_invite_secret.map(str::to_owned),
+                approval_required,
+            )
+        } else {
+            let (_, channels) =
+                self.read_live_workspace_channels(group_did, host_origin, host_did)?;
+            let found =
+                find_channel_by_ref(&channels, channel_ref, explicit_space).ok_or_else(|| {
+                    CatmosError::Other(format!(
+                        "channel `{channel_ref}` not found in workspace `{group_did}` Spaces"
+                    ))
+                })?;
+            let lid = explicit_invite_link_id
+                .map(str::to_owned)
+                .or_else(|| found.invite_link_id.clone());
+            let sec = explicit_invite_secret
+                .map(str::to_owned)
+                .or_else(|| found.invite_secret.clone());
+            let rec_approval = approval_required
+                || found
+                    .invite_mode
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("approvalRequired"));
+            (
+                found.space_uri.clone(),
+                found.rkey.clone(),
+                found.name.clone(),
+                found.conversation_id.clone(),
+                explicit_sequencer
                     .map(str::to_owned)
-                    .or_else(|| found.invite_link_id.clone())
-                    .ok_or_else(|| {
-                        CatmosError::Other(format!(
-                            "channel `#{}` has no inviteLinkId in its Space record",
-                            found.name
-                        ))
-                    })?;
-                let sec = explicit_invite_secret
-                    .map(str::to_owned)
-                    .or_else(|| found.invite_secret.clone())
-                    .ok_or_else(|| {
-                        CatmosError::Other(format!(
-                            "channel `#{}` has no inviteSecret in its Space record (pass --invite-secret if OD-1C stripped it)",
-                            found.name
-                        ))
-                    })?;
-                (
-                    found.space_uri.clone(),
-                    found.rkey.clone(),
-                    found.name.clone(),
-                    found.conversation_id.clone(),
-                    explicit_sequencer
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| found.sequencer_did.clone()),
-                    lid,
-                    sec,
-                )
-            };
+                    .unwrap_or_else(|| found.sequencer_did.clone()),
+                lid,
+                sec,
+                rec_approval,
+            )
+        };
 
-        let result: RedeemInviteLinkResult = self
-            .client
-            .join_channel(JoinChannelInput {
-                group_did: group_did.to_owned(),
-                host_origin: host_origin.to_owned(),
-                host_did: host_did.to_owned(),
-                channel_space_uri: space_uri.clone(),
-                channel_rkey: rkey.clone(),
-                conversation_id: convo_id.clone(),
-                sequencer_did: sequencer_did.clone(),
-                invite_link_id,
-                invite_secret,
-            })
-            .map_err(|e| CatmosError::Other(e.to_string()))?;
+        let sdk_od1c = self.mls_client.as_ref().is_some_and(|sdk| {
+            sdk.is_od1c_enforcement_enabled().unwrap_or(false)
+                || sdk.is_channel_od1c_enabled(&convo_id).unwrap_or(false)
+        });
+        let use_od1c = force_od1c
+            || approval_required
+            || sdk_od1c
+            || invite_secret.is_none()
+            || invite_link_id.is_none();
+
+        let result: RedeemInviteLinkResult = if use_od1c {
+            self.client
+                .join_channel_od1c(JoinChannelOd1cInput {
+                    group_did: group_did.to_owned(),
+                    host_origin: host_origin.to_owned(),
+                    host_did: host_did.to_owned(),
+                    channel_space_uri: space_uri.clone(),
+                    channel_rkey: rkey.clone(),
+                    conversation_id: convo_id.clone(),
+                    sequencer_did: sequencer_did.clone(),
+                    approval_required: record_approval_required,
+                })
+                .map_err(map_mls_error)?
+        } else {
+            self.client
+                .join_channel(JoinChannelInput {
+                    group_did: group_did.to_owned(),
+                    host_origin: host_origin.to_owned(),
+                    host_did: host_did.to_owned(),
+                    channel_space_uri: space_uri.clone(),
+                    channel_rkey: rkey.clone(),
+                    conversation_id: convo_id.clone(),
+                    sequencer_did: sequencer_did.clone(),
+                    invite_link_id: invite_link_id.unwrap_or_default(),
+                    invite_secret: invite_secret.unwrap_or_default(),
+                })
+                .map_err(map_mls_error)?
+        };
 
         if let Some(database) = db {
             let _ = database
@@ -849,6 +1049,311 @@ impl WorkspaceChannelService {
             advanced_backlog: advance_backlog,
             quarantined_entries,
         })
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 3 Partridge v2 Scrollback, History Visibility & Era Management
+    // -----------------------------------------------------------------------
+
+    /// Fetch 1 page of verified Partridge v2 channel scrollback (`ArchiveIndexer` 1-request path
+    /// with transparent `PerEraOwnerShards` fallback on gaps, tamper rejection, or 503 outage).
+    #[allow(clippy::too_many_arguments)]
+    pub fn channel_scrollback(
+        &self,
+        conversation_id: &str,
+        before_seq: Option<u64>,
+        after_seq: Option<u64>,
+        era_id: Option<u64>,
+        limit: Option<u32>,
+        indexer_did: Option<String>,
+        indexer_endpoint: Option<String>,
+    ) -> Result<ChannelScrollbackOutput> {
+        let sdk = self.mls_client.as_ref().ok_or_else(|| {
+            CatmosError::Other("MLS client required to fetch channel scrollback".into())
+        })?;
+        if indexer_did.is_some() || indexer_endpoint.is_some() {
+            sdk.set_channel_archive_indexer_config(conversation_id, indexer_did, indexer_endpoint)
+                .map_err(map_mls_error)?;
+        }
+        let page = sdk
+            .fetch_channel_scrollback_page(conversation_id, before_seq, after_seq, era_id, limit)
+            .map_err(map_mls_error)?;
+        let auth_outage = sdk
+            .get_channel_auth_outage_state(conversation_id)
+            .unwrap_or_default();
+        Ok(ChannelScrollbackOutput { page, auth_outage })
+    }
+
+    /// Inspect or update a channel's Partridge v2 `historyVisibility`
+    /// (`shared` | `rollingDays` | `fromJoin`). When workspace coordinates are provided alongside
+    /// a `set_visibility`, updates the `blue.catbird.chat.channel` Space record via `getGroupAuth`
+    /// and strips any legacy static `inviteSecret` if OD-1C enforcement is active.
+    pub fn channel_history_visibility(
+        &self,
+        conversation_id: &str,
+        set_visibility: Option<ChannelHistoryVisibilityDto>,
+        space_update: Option<(&str, &str, &str, &str, &str)>,
+    ) -> Result<ChannelHistoryVisibilityOutput> {
+        let sdk = self.mls_client.as_ref().ok_or_else(|| {
+            CatmosError::Other(
+                "MLS client required to inspect or set channel history visibility".into(),
+            )
+        })?;
+        let mut updated_space_record = false;
+        let mut invite_secret_stripped = false;
+
+        let era_state = if let Some(vis) = set_visibility {
+            if let Some((group_did, host_origin, host_did, channel_space_uri, channel_rkey)) =
+                space_update
+            {
+                let ht = self.client.host_transport();
+                let recs = ht
+                    .read_channels_in_space(host_origin, host_did, group_did, channel_space_uri)
+                    .map_err(map_mls_error)?;
+                if let Some((_, mut rec)) = recs.into_iter().find(|(rk, _)| rk == channel_rkey) {
+                    rec.history_visibility = vis.to_workspace_record();
+                    let od1c_on = sdk.is_od1c_enforcement_enabled().unwrap_or(false)
+                        || sdk
+                            .is_channel_od1c_enabled(conversation_id)
+                            .unwrap_or(false);
+                    invite_secret_stripped =
+                        strip_static_invite_secret_from_channel_record(&mut rec, od1c_on);
+                    let grant = ht
+                        .get_group_auth(host_origin, host_did, group_did, channel_space_uri)
+                        .map_err(map_mls_error)?;
+                    let val = serde_json::to_value(&rec)?;
+                    ht.put_space_record_as_group(
+                        &grant,
+                        channel_space_uri,
+                        CHANNEL_COLLECTION,
+                        channel_rkey,
+                        &val,
+                    )
+                    .map_err(map_mls_error)?;
+                    updated_space_record = true;
+                }
+            }
+            sdk.set_channel_history_visibility(conversation_id, vis)
+                .map_err(map_mls_error)?
+        } else {
+            sdk.get_channel_era_state(conversation_id)
+                .map_err(map_mls_error)?
+        };
+
+        Ok(ChannelHistoryVisibilityOutput {
+            conversation_id: conversation_id.to_owned(),
+            history_visibility: era_state.history_visibility,
+            era_state,
+            updated_space_record,
+            invite_secret_stripped,
+        })
+    }
+
+    /// Inspect Partridge v2 era state, Archive Indexer config, and Policy B stale-allow outage
+    /// state, optionally flushing pending v2 batches or flushing/restoring `channelKeyring`.
+    pub fn channel_era_status(
+        &self,
+        conversation_id: &str,
+        flush_archive: bool,
+        flush_keyring: bool,
+        restore_keyring: bool,
+    ) -> Result<ChannelEraStatusOutput> {
+        let sdk = self.mls_client.as_ref().ok_or_else(|| {
+            CatmosError::Other("MLS client required to inspect channel era status".into())
+        })?;
+        let flush_report = if flush_archive {
+            Some(
+                sdk.flush_channel_archive_v2(conversation_id)
+                    .map_err(map_mls_error)?,
+            )
+        } else {
+            None
+        };
+        let keyring_flushed = if flush_keyring {
+            Some(
+                sdk.flush_channel_keyring_to_mailbox(conversation_id, true)
+                    .map_err(map_mls_error)?,
+            )
+        } else {
+            None
+        };
+        let keyring_restored = if restore_keyring {
+            Some(
+                sdk.restore_channel_keyring_from_mailbox(conversation_id)
+                    .map_err(map_mls_error)?,
+            )
+        } else {
+            None
+        };
+        let era_state = sdk
+            .get_channel_era_state(conversation_id)
+            .map_err(map_mls_error)?;
+        let indexer_config = sdk
+            .get_channel_archive_indexer_config(conversation_id)
+            .unwrap_or_default();
+        let auth_outage = sdk
+            .get_channel_auth_outage_state(conversation_id)
+            .unwrap_or_default();
+        Ok(ChannelEraStatusOutput {
+            era_state,
+            indexer_config,
+            auth_outage,
+            flush_report,
+            keyring_flushed,
+            keyring_restored,
+        })
+    }
+
+    /// Trigger an explicit signed `eraRoll: true` commit for `conversation_id`.
+    pub fn channel_era_roll(&self, conversation_id: &str) -> Result<ChannelEraStateDto> {
+        let sdk = self.mls_client.as_ref().ok_or_else(|| {
+            CatmosError::Other("MLS client required to trigger channel era-roll".into())
+        })?;
+        sdk.request_channel_era_roll(conversation_id)
+            .map_err(map_mls_error)
+    }
+
+    /// Cross-language verification against `labyrinth/vectors/partridge_v2_channel_eras.json`.
+    pub fn verify_partridge_v2_golden_vectors(
+        vectors_json: &str,
+    ) -> Result<PartridgeV2GoldenVectorReport> {
+        verify_partridge_v2_golden_vectors_json(vectors_json).map_err(map_mls_error)
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 4 OD-1C Server-Side Delegation-Token Enforcement & Outage Signaling
+    // -----------------------------------------------------------------------
+
+    /// Admin-signed `setWorkspaceBinding` transition registering `(groupDid, channelSpaceUri)` on
+    /// `mls-ds` (fails closed on `PublicReadSpaceForbidden`). Optionally strips static
+    /// `inviteSecret` from the channel Space record.
+    pub fn set_channel_workspace_binding(
+        &self,
+        conversation_id: &str,
+        binding: WorkspaceBinding,
+        strip_secret_host: Option<(&str, &str)>,
+    ) -> Result<ChannelSetBindingOutput> {
+        let sdk = self.mls_client.as_ref().ok_or_else(|| {
+            CatmosError::Other("MLS client required to register workspace binding".into())
+        })?;
+        let result = sdk
+            .set_workspace_binding(conversation_id, binding.clone())
+            .map_err(map_mls_error)?;
+        let _ = sdk.set_channel_od1c_enabled(conversation_id, true);
+
+        let mut invite_secret_stripped = false;
+        if let Some((host_origin, host_did)) = strip_secret_host {
+            let stripped = self
+                .client
+                .strip_channel_invite_secret(
+                    &binding.group_did,
+                    host_origin,
+                    host_did,
+                    &binding.channel_space_uri,
+                    &binding.channel_rkey,
+                )
+                .map_err(map_mls_error)?;
+            invite_secret_stripped = stripped.invite_secret.is_none();
+        }
+
+        Ok(ChannelSetBindingOutput {
+            result,
+            od1c_enabled: true,
+            invite_secret_stripped,
+        })
+    }
+
+    /// Strip any legacy static `inviteSecret` from a channel's `blue.catbird.chat.channel` Space
+    /// record and migrate `joinAccess` to `#delegationAccess`.
+    pub fn strip_channel_invite_secret(
+        &self,
+        group_did: &str,
+        host_origin: &str,
+        host_did: &str,
+        channel_ref: &str,
+        space_override: Option<&str>,
+    ) -> Result<ChannelRecordDto> {
+        validate_did(group_did)?;
+        let (space_uri, rkey, _) = self.find_raw_channel_record(
+            group_did,
+            host_origin,
+            host_did,
+            channel_ref,
+            space_override,
+        )?;
+        self.client
+            .strip_channel_invite_secret(group_did, host_origin, host_did, &space_uri, &rkey)
+            .map_err(map_mls_error)
+    }
+
+    /// Enable or disable global or per-channel `OD-1C` delegation-token enforcement.
+    pub fn set_od1c_enforcement(
+        &self,
+        conversation_id: Option<&str>,
+        enabled: bool,
+    ) -> Result<bool> {
+        let sdk = self.mls_client.as_ref().ok_or_else(|| {
+            CatmosError::Other("MLS client required to toggle OD-1C enforcement".into())
+        })?;
+        match conversation_id {
+            Some(cid) => {
+                sdk.set_channel_od1c_enabled(cid, enabled)
+                    .map_err(map_mls_error)?;
+                sdk.is_channel_od1c_enabled(cid).map_err(map_mls_error)
+            }
+            None => {
+                sdk.set_od1c_enforcement_enabled(enabled)
+                    .map_err(map_mls_error)?;
+                sdk.is_od1c_enforcement_enabled().map_err(map_mls_error)
+            }
+        }
+    }
+
+    /// Inspect whether global or per-channel `OD-1C` delegation-token enforcement is enabled.
+    pub fn is_od1c_enforcement_enabled(&self, conversation_id: Option<&str>) -> Result<bool> {
+        let sdk = self.mls_client.as_ref().ok_or_else(|| {
+            CatmosError::Other("MLS client required to inspect OD-1C enforcement".into())
+        })?;
+        match conversation_id {
+            Some(cid) => sdk.is_channel_od1c_enabled(cid).map_err(map_mls_error),
+            None => sdk.is_od1c_enforcement_enabled().map_err(map_mls_error),
+        }
+    }
+
+    /// Read Policy B stale-allow outage banner state for `conversation_id`.
+    pub fn channel_auth_outage_state(
+        &self,
+        conversation_id: &str,
+    ) -> Result<ChannelAuthOutageState> {
+        let sdk = self.mls_client.as_ref().ok_or_else(|| {
+            CatmosError::Other("MLS client required to read channel auth outage state".into())
+        })?;
+        sdk.get_channel_auth_outage_state(conversation_id)
+            .map_err(map_mls_error)
+    }
+
+    /// Resolve a workspace channel's full `(space_uri, rkey, conversation_id, history_policy, post_policy)`
+    /// for CLI subcommands like `set-binding` and `history-visibility`.
+    pub async fn resolve_channel_record_coords(
+        &self,
+        group_did: &str,
+        host_origin: &str,
+        host_did: &str,
+        channel_ref: &str,
+        space_override: Option<&str>,
+        db: Option<&Database>,
+    ) -> Result<ChannelRecordDto> {
+        validate_did(group_did)?;
+        let listed = self
+            .list_channels(group_did, host_origin, host_did, db, false)
+            .await?;
+        find_channel_by_ref(&listed.channels, channel_ref, space_override)
+            .cloned()
+            .ok_or_else(|| {
+                CatmosError::Other(format!(
+                    "channel `{channel_ref}` not found in workspace `{group_did}` Spaces"
+                ))
+            })
     }
 
     fn read_live_workspace_channels(
@@ -1169,6 +1674,53 @@ pub fn parse_notification_mode(raw: &str) -> Result<ChannelNotificationMode> {
             "invalid notification mode '{raw}' (expected 'all', 'mentions', or 'muted')"
         ))
     })
+}
+
+/// Parse CLI Partridge v2 `historyVisibility` (`shared`, `rolling-days <N>`, or `from-join`).
+pub fn parse_history_visibility(
+    raw: &str,
+    rolling_days: Option<u32>,
+) -> Result<ChannelHistoryVisibilityDto> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "shared" => match rolling_days {
+            Some(days) if days > 0 => Ok(ChannelHistoryVisibilityDto::RollingDays {
+                rolling_days: days,
+            }),
+            Some(0) => Err(CatmosError::Config(
+                "rolling-days must be a positive integer >= 1".into(),
+            )),
+            None => Ok(ChannelHistoryVisibilityDto::Shared),
+            _ => unreachable!(),
+        },
+        "rolling-days" | "rolling_days" | "rollingdays" | "rolling" => {
+            let days = rolling_days.ok_or_else(|| {
+                CatmosError::Config(
+                    "rolling-days requires a positive day count <N> (e.g. `rolling-days 30`)".into(),
+                )
+            })?;
+            if days == 0 {
+                return Err(CatmosError::Config(
+                    "rolling-days must be a positive integer >= 1".into(),
+                ));
+            }
+            Ok(ChannelHistoryVisibilityDto::RollingDays { rolling_days: days })
+        }
+        "from-join" | "from_join" | "fromjoin" => Ok(ChannelHistoryVisibilityDto::FromJoin),
+        other => Err(CatmosError::Config(format!(
+            "invalid history visibility '{other}' (expected 'shared', 'rolling-days <N>', or 'from-join')"
+        ))),
+    }
+}
+
+/// Render a short CLI/TUI label for a [`ChannelHistoryVisibilityDto`].
+pub fn format_history_visibility_short(vis: ChannelHistoryVisibilityDto) -> String {
+    match vis {
+        ChannelHistoryVisibilityDto::Shared => "shared".to_owned(),
+        ChannelHistoryVisibilityDto::RollingDays { rolling_days } => {
+            format!("rolling:{rolling_days}d")
+        }
+        ChannelHistoryVisibilityDto::FromJoin => "from-join".to_owned(),
+    }
 }
 
 /// Normalize a workspace handle label or full handle under `host_origin`.
@@ -1770,7 +2322,9 @@ mod tests {
                     pds_endpoint: TEST_PDS.to_owned(),
                 },
                 Arc::new(MemKeyStore::default()),
-                Arc::clone(&mock_tx) as Arc<dyn PlatformTransport>,
+                catbird_mls::client::traits::in_memory_public_reads(
+                    Arc::clone(&mock_tx) as Arc<dyn PlatformTransport>
+                ),
                 None,
             )
             .expect("open mls client"),
@@ -1850,5 +2404,850 @@ mod tests {
             ChannelNotificationMode::Muted
         );
         assert!(parse_notification_mode("loud").is_err());
+    }
+
+    #[test]
+    fn wave3_partridge_v2_golden_vectors_and_tamper_rejection() {
+        let vectors_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../labyrinth/vectors/partridge_v2_channel_eras.json");
+        let vectors_json = std::fs::read_to_string(&vectors_path).unwrap_or_else(|e| {
+            panic!(
+                "failed to read Partridge v2 golden vectors at {}: {e}",
+                vectors_path.display()
+            )
+        });
+
+        let report = WorkspaceChannelService::verify_partridge_v2_golden_vectors(&vectors_json)
+            .expect("Partridge v2 golden vectors must pass");
+        assert_eq!(report.schema_version, 1);
+        assert!(report.checks_passed >= 15);
+        assert!(!report.era0_space_uri.is_empty());
+        assert_eq!(report.selected_witnesses.len(), 2);
+
+        // Tampering 1 byte in eraLink.ciphertextHex must fail closed.
+        let mut parsed: Value = serde_json::from_str(&vectors_json).unwrap();
+        let mut tampered = parsed["eraLink"]["ciphertextHex"]
+            .as_str()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        tampered[0] = if tampered[0] == b'0' { b'1' } else { b'0' };
+        parsed["eraLink"]["ciphertextHex"] = Value::String(String::from_utf8(tampered).unwrap());
+        let tampered_json = serde_json::to_string(&parsed).unwrap();
+        assert!(
+            WorkspaceChannelService::verify_partridge_v2_golden_vectors(&tampered_json).is_err(),
+            "tampered Partridge v2 golden vector must fail closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave3_and_wave4_scrollback_visibility_binding_od1c_and_outage() {
+        use catbird_mls::client::{
+            CatbirdMlsClient, CatbirdMlsClientConfig, ChannelScrollbackSource, PlatformKeyStore,
+            REQUIRED_LABYRINTH_OAUTH_SCOPES,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct MemKeyStore {
+            keys: Mutex<HashMap<String, Vec<u8>>>,
+        }
+        impl PlatformKeyStore for MemKeyStore {
+            fn load_or_create_db_key(
+                &self,
+                _hash: String,
+            ) -> std::result::Result<Vec<u8>, MLSError> {
+                Ok(vec![0x77; 32])
+            }
+            fn load_signature_keypair(
+                &self,
+                key_id: String,
+            ) -> std::result::Result<Option<Vec<u8>>, MLSError> {
+                Ok(self.keys.lock().unwrap().get(&key_id).cloned())
+            }
+            fn store_signature_keypair(
+                &self,
+                key_id: String,
+                bytes: Vec<u8>,
+            ) -> std::result::Result<(), MLSError> {
+                self.keys.lock().unwrap().insert(key_id, bytes);
+                Ok(())
+            }
+            fn delete_account_keys(&self, _hash: String) -> std::result::Result<(), MLSError> {
+                Ok(())
+            }
+            fn load_cached_chat_dpop_token(
+                &self,
+                _hash: String,
+            ) -> std::result::Result<Option<String>, MLSError> {
+                Ok(None)
+            }
+            fn store_cached_chat_dpop_token(
+                &self,
+                _hash: String,
+                _token: String,
+                _expires_at_ms: i64,
+            ) -> std::result::Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        const ALICE: &str = "did:plc:alicew34cliaaaaaaaaaaaaa";
+        const GRP: &str = "did:plc:grpw34cliaaaaaaaaaaaaaaa";
+        const DS_DID: &str = "did:web:chat.catbird.blue";
+        const DS_URL: &str = "https://chat.catbird.blue";
+        let cid = "44444444-4444-4444-8444-444444444444";
+        let space_uri = channels_space_uri(GRP, DEFAULT_CHANNELS_SKEY);
+
+        fn encode_base58btc_multibase(bytes: &[u8]) -> String {
+            const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+            let mut digits: Vec<u8> = vec![0];
+            for &byte in bytes {
+                let mut carry = byte as u32;
+                for d in &mut digits {
+                    let val = (*d as u32) * 256 + carry;
+                    *d = (val % 58) as u8;
+                    carry = val / 58;
+                }
+                while carry > 0 {
+                    digits.push((carry % 58) as u8);
+                    carry /= 58;
+                }
+            }
+            let leading_zeros = bytes.iter().take_while(|&&b| b == 0).count();
+            let mut out = String::with_capacity(1 + leading_zeros + digits.len());
+            out.push('z');
+            for _ in 0..leading_zeros {
+                out.push('1');
+            }
+            for &d in digits.iter().rev() {
+                out.push(ALPHABET[d as usize] as char);
+            }
+            out
+        }
+
+        struct Wave34Transport {
+            receipt_key: p256::ecdsa::SigningKey,
+            receipt_kid: String,
+            device_keys: Mutex<HashMap<(String, String), Vec<u8>>>,
+            next_seq: AtomicUsize,
+            indexer_503: AtomicBool,
+            indexer_calls: AtomicUsize,
+            public_read_space: AtomicBool,
+            legacy_pds_404: AtomicBool,
+            repo_records: Mutex<BTreeMap<(String, String, String), Value>>,
+            space_records: Mutex<BTreeMap<(String, String, String), Value>>,
+            last_join_body: Mutex<Value>,
+        }
+        impl Wave34Transport {
+            fn sign_control_receipt(
+                &self,
+                cid: &str,
+                seq: i64,
+                signed_req: &Value,
+                coords: &Value,
+            ) -> Value {
+                use base64::engine::general_purpose::STANDARD;
+                use catbird_mls::chat_v2::transcript::SignedMutationKind;
+                use catbird_mls::client::chat_wire;
+                use labyrinth_protocol::receipt::{
+                    sign_sequencer_receipt, SequencerReceiptPayload,
+                };
+
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let received_at = chrono::DateTime::from_timestamp_millis(now_ms)
+                    .unwrap()
+                    .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                    .to_string();
+                let body = &signed_req["body"];
+                let actor_did = body["actorDid"].as_str().unwrap();
+                let actor_dev = body["actorDeviceId"].as_str().unwrap();
+                let kind =
+                    SignedMutationKind::from_type_id(body["$type"].as_str().unwrap()).unwrap();
+                let keys = self.device_keys.lock().unwrap();
+                let pk = keys
+                    .get(&(actor_did.to_owned(), actor_dev.to_owned()))
+                    .expect("enrolled actor key");
+                let (_, request_digest) =
+                    chat_wire::verify_signed_mutation_body_and_digest(signed_req, kind, pk)
+                        .expect("valid control mutation");
+                let entry_id = body["transitionId"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().hyphenated().to_string());
+                let group_id = chat_wire::json_bytes(&coords["groupId"]).unwrap();
+                let epoch = coords["epoch"].as_u64().unwrap_or(0);
+                let generation = coords["generation"].as_u64().unwrap_or(0);
+                let payload = SequencerReceiptPayload {
+                    sequencer_did: DS_DID.to_owned(),
+                    conversation_id: cid.to_owned(),
+                    group_id,
+                    epoch,
+                    sender_device_did_url: format!("{actor_did}#{actor_dev}"),
+                    entry_id: entry_id.clone(),
+                    archive_commitment: request_digest,
+                    seq: seq as u64,
+                    issued_at_ms: now_ms,
+                };
+                let signed =
+                    sign_sequencer_receipt(&self.receipt_key, &self.receipt_kid, &payload).unwrap();
+                json!({
+                    "entryId": entry_id,
+                    "receivedAt": received_at,
+                    "receipt": {
+                        "$type": "blue.catbird.chat.defs#sequencerReceipt",
+                        "sequencerDid": signed.payload.sequencer_did,
+                        "kid": signed.key_id,
+                        "conversationId": signed.payload.conversation_id,
+                        "groupId": coords["groupId"],
+                        "generation": generation,
+                        "epoch": signed.payload.epoch,
+                        "seq": signed.payload.seq,
+                        "entryId": signed.payload.entry_id,
+                        "messageId": entry_id,
+                        "archiveCommitment": { "$bytes": STANDARD.encode(signed.payload.archive_commitment) },
+                        "issuedAtMs": signed.payload.issued_at_ms,
+                        "senderDid": actor_did,
+                        "senderDeviceId": actor_dev,
+                        "signature": { "$bytes": STANDARD.encode(signed.signature) },
+                    }
+                })
+            }
+        }
+        impl PlatformTransport for Wave34Transport {
+            fn execute_http(
+                &self,
+                req: PlatformHttpRequest,
+            ) -> std::result::Result<PlatformHttpResponse, MLSError> {
+                use base64::engine::general_purpose::STANDARD;
+                use catbird_mls::chat_v2::transcript::SignedMutationKind;
+                use catbird_mls::client::chat_wire;
+                let url = req.url.as_str();
+                if let Some(target) = url.strip_prefix("https://plc.directory/") {
+                    return Ok(MockSpaceTransport::ok_json(
+                        crate::unified_client::mock_did_doc_with_atproto_key(target, TEST_PDS),
+                    ));
+                }
+                if url.contains("/.well-known/did.json") {
+                    let compressed = self
+                        .receipt_key
+                        .verifying_key()
+                        .to_encoded_point(true)
+                        .as_bytes()
+                        .to_vec();
+                    let mut prefixed = Vec::with_capacity(2 + compressed.len());
+                    prefixed.extend_from_slice(&[0x80, 0x24]);
+                    prefixed.extend_from_slice(&compressed);
+                    let pub_mb = encode_base58btc_multibase(&prefixed);
+                    return Ok(MockSpaceTransport::ok_json(json!({
+                        "id": DS_DID,
+                        "verificationMethod": [{
+                            "id": self.receipt_kid,
+                            "type": "Multikey",
+                            "controller": DS_DID,
+                            "publicKeyMultibase": pub_mb,
+                        }],
+                        "service": [{
+                            "id": "#atproto_mls",
+                            "type": "AtprotoMlsDeliveryService",
+                            "serviceEndpoint": DS_URL,
+                        }]
+                    })));
+                }
+                if url.contains("com.atproto.server.getServiceAuth") {
+                    return Ok(MockSpaceTransport::ok_json(
+                        json!({ "token": "mock.service.jwt" }),
+                    ));
+                }
+                if url.contains("com.atproto.space.getDelegationToken") {
+                    if self.legacy_pds_404.load(Ordering::SeqCst) {
+                        return Ok(PlatformHttpResponse {
+                            status: 404,
+                            headers: vec![],
+                            body: br#"{"error":"MethodNotFound","message":"not supported"}"#
+                                .to_vec(),
+                        });
+                    }
+                    let hdr = URL_SAFE_NO_PAD.encode(
+                        r##"{"alg":"ES256","typ":"atproto-space-delegation+jwt","kid":"#atproto"}"##,
+                    );
+                    let pay = URL_SAFE_NO_PAD.encode(
+                        serde_json::to_vec(&json!({
+                            "iss": ALICE,
+                            "sub": channels_space_uri(GRP, DEFAULT_CHANNELS_SKEY),
+                            "aud": format!("{GRP}#atproto_pds"),
+                            "exp": 4_102_444_800i64,
+                            "jti": "jti-cli-1"
+                        }))
+                        .unwrap(),
+                    );
+                    return Ok(MockSpaceTransport::ok_json(
+                        json!({ "token": format!("{hdr}.{pay}.sig") }),
+                    ));
+                }
+                if url.contains("blue.catbird.chat.enrollDevice") {
+                    let body: Value =
+                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                    let b = &body["signedRequest"]["body"];
+                    let dev = b["deviceId"].as_str().unwrap_or_default().to_owned();
+                    let pk_raw =
+                        chat_wire::json_bytes(&b["signaturePublicKey"]).unwrap_or_default();
+                    let key_id = catbird_mls::canonical_transport::derive_key_id(&pk_raw);
+                    self.device_keys
+                        .lock()
+                        .unwrap()
+                        .insert((ALICE.to_owned(), dev.clone()), pk_raw);
+                    let pk = if b["signaturePublicKey"].is_string() {
+                        json!({ "$bytes": b["signaturePublicKey"] })
+                    } else {
+                        b["signaturePublicKey"].clone()
+                    };
+                    return Ok(MockSpaceTransport::ok_json(json!({
+                        "authGeneration": 1,
+                        "device": {
+                            "deviceId": dev,
+                            "keyId": key_id,
+                            "signaturePublicKey": pk,
+                            "authGeneration": 1,
+                            "status": "active",
+                            "createdAt": "2026-12-28T00:00:00.000Z",
+                            "updatedAt": "2026-12-28T00:00:00.000Z",
+                            "availablePackageCount": 2,
+                            "reservedPackageCount": 0
+                        }
+                    })));
+                }
+                if url.contains("blue.catbird.chat.createConversation") {
+                    let body: Value =
+                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                    let signed_req = &body["signedRequest"];
+                    let convo_id = signed_req["body"]["conversationId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    let seq = (self.next_seq.fetch_add(1, Ordering::SeqCst) + 1) as i64;
+                    let next_coords = &signed_req["body"]["next"];
+                    let rc = self.sign_control_receipt(&convo_id, seq, signed_req, next_coords);
+                    return Ok(MockSpaceTransport::ok_json(json!({
+                        "outcome": "created",
+                        "conversationId": convo_id,
+                        "coordinates": next_coords,
+                        "entry": {
+                            "$type": "blue.catbird.chat.defs#creationEntry",
+                            "entryId": rc["entryId"],
+                            "conversationId": convo_id,
+                            "seq": seq,
+                            "signedRequest": signed_req,
+                            "sequencerReceipt": rc["receipt"],
+                            "receivedAt": rc["receivedAt"],
+                        }
+                    })));
+                }
+                if url.contains("blue.catbird.chat.publishDirectRequestKeys")
+                    || url.contains("blue.catbird.chat.replenishKeyPackages")
+                {
+                    return Ok(MockSpaceTransport::ok_json(json!({ "accepted": true })));
+                }
+                if url.contains("com.atproto.space.getSpace")
+                    || url.contains("com.atproto.space.createSpace")
+                {
+                    return Ok(MockSpaceTransport::ok_json(json!({
+                        "uri": format!("at:space/{ALICE}/blue.catbird.partridge.mailbox/self")
+                    })));
+                }
+                if url.contains("com.atproto.sync.getRecord") {
+                    let query = parse_query(url);
+                    let did = query.get("did").cloned().unwrap_or_default();
+                    let col = query.get("collection").cloned().unwrap_or_default();
+                    let rk = query.get("rkey").cloned().unwrap_or_default();
+                    if let Some(val) = self
+                        .repo_records
+                        .lock()
+                        .unwrap()
+                        .get(&(did.clone(), col.clone(), rk.clone()))
+                        .cloned()
+                    {
+                        let (_, dagcbor) =
+                            crate::unified_client::mock_record_cid_and_dagcbor(&val)?;
+                        let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
+                            &crate::unified_client::mock_did_p256_secret(&did),
+                            "#atproto",
+                        );
+                        let (_, car_bytes) =
+                            catbird_mls::labyrinth::repo_proof::build_repo_proof_car_v1(
+                                &did,
+                                "3lb2zzzzzzzzz",
+                                &[(format!("{col}/{rk}"), dagcbor)],
+                                &signing_key,
+                            )
+                            .map_err(|e| MLSError::Internal(format!("build CARv1 proof: {e}")))?;
+                        return Ok(PlatformHttpResponse {
+                            status: 200,
+                            headers: vec![PlatformHttpHeader {
+                                name: "content-type".to_owned(),
+                                value: "application/vnd.ipld.car".to_owned(),
+                            }],
+                            body: car_bytes,
+                        });
+                    }
+                    return Ok(PlatformHttpResponse {
+                        status: 404,
+                        headers: vec![],
+                        body: br#"{"error":"RecordNotFound"}"#.to_vec(),
+                    });
+                }
+                if url.contains("com.atproto.repo.createRecord")
+                    || url.contains("com.atproto.repo.putRecord")
+                {
+                    let body: Value =
+                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                    let repo = body["repo"].as_str().unwrap_or(ALICE).to_owned();
+                    let col = body["collection"].as_str().unwrap_or_default().to_owned();
+                    let rk = body["rkey"].as_str().unwrap_or("self").to_owned();
+                    let uri = format!("at://{repo}/{col}/{rk}");
+                    let (cid_str, _) =
+                        crate::unified_client::mock_record_cid_and_dagcbor(&body["record"])?;
+                    self.repo_records
+                        .lock()
+                        .unwrap()
+                        .insert((repo, col, rk), body["record"].clone());
+                    return Ok(MockSpaceTransport::ok_json(json!({
+                        "uri": uri,
+                        "cid": cid_str
+                    })));
+                }
+                if url.contains("com.atproto.repo.listRecords") {
+                    let query = parse_query(url);
+                    let repo = query.get("repo").cloned().unwrap_or_default();
+                    let col = query.get("collection").cloned().unwrap_or_default();
+                    let records: Vec<Value> = self
+                        .repo_records
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|((r, c, _), _)| r == &repo && c == &col)
+                        .map(|((r, c, k), v)| {
+                            let (cid_str, _) =
+                                crate::unified_client::mock_record_cid_and_dagcbor(v)
+                                    .unwrap_or_else(|_| ("bafydev1".to_owned(), Vec::new()));
+                            json!({
+                                "uri": format!("at://{r}/{c}/{k}"),
+                                "cid": cid_str,
+                                "value": v,
+                            })
+                        })
+                        .collect();
+                    return Ok(MockSpaceTransport::ok_json(json!({ "records": records })));
+                }
+                if url.contains("com.atproto.space.listRecords") {
+                    return Ok(MockSpaceTransport::ok_json(json!({ "records": [] })));
+                }
+                if url.contains("com.atproto.space.applyWrites") {
+                    return Ok(MockSpaceTransport::ok_json(json!({ "results": [] })));
+                }
+                if url.contains("blue.catbird.chat.getChannelArchiveToken") {
+                    return Ok(MockSpaceTransport::ok_json(json!({
+                        "token": "mock.archive.jwt",
+                        "sequencerDid": DS_DID,
+                        "kid": "k1",
+                        "audience": "did:web:archive.catbird.blue",
+                        "expiresAt": "2099-01-01T00:05:00Z"
+                    })));
+                }
+                if url.contains("blue.catbird.partridge.getChannelArchivePage") {
+                    self.indexer_calls.fetch_add(1, Ordering::SeqCst);
+                    if self.indexer_503.load(Ordering::SeqCst) {
+                        return Ok(PlatformHttpResponse {
+                            status: 503,
+                            headers: vec![],
+                            body: br#"{"error":"ServiceUnavailable","message":"indexer down"}"#
+                                .to_vec(),
+                        });
+                    }
+                    return Ok(MockSpaceTransport::ok_json(json!({
+                        "conversationId": "44444444-4444-4444-8444-444444444444",
+                        "generation": 0,
+                        "entries": [],
+                        "hasMore": false
+                    })));
+                }
+                if url.contains("org.atgrp.internal.getGroupAuth") {
+                    return Ok(MockSpaceTransport::ok_json(json!({
+                        "did": GRP,
+                        "accessJwt": "mock.group.jwt",
+                        "pds": TEST_HOST_ORIGIN,
+                        "scope": "space:blue.catbird.chat.channels",
+                        "expiresAt": "2099-01-01T00:00:00.000Z",
+                        "collections": []
+                    })));
+                }
+                if url.contains("org.atgrp.internal.listSpaceRecords") {
+                    let query = parse_query(url);
+                    let space = query.get("space").cloned().unwrap_or_default();
+                    let col_filter = query.get("collection").cloned();
+                    let records: Vec<Value> = self
+                        .space_records
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|((s, c, _), _)| {
+                            s == &space && col_filter.as_deref().is_none_or(|f| f == c)
+                        })
+                        .map(|((_, c, r), v)| {
+                            let (cid_str, _) =
+                                crate::unified_client::mock_record_cid_and_dagcbor(v)
+                                    .expect("valid dag-cbor cid");
+                            json!({
+                                "uri": format!("at://{GRP}/{c}/{r}"),
+                                "cid": cid_str,
+                                "repo": GRP,
+                                "value": v,
+                                "createdAt": "2026-12-28T00:00:00.000Z"
+                            })
+                        })
+                        .collect();
+                    return Ok(MockSpaceTransport::ok_json(json!({ "records": records })));
+                }
+                if url.contains("com.atproto.space.putRecord") {
+                    let body: Value =
+                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                    let sp = body["space"].as_str().unwrap().to_owned();
+                    let col = body["collection"].as_str().unwrap().to_owned();
+                    let rk = body["rkey"].as_str().unwrap().to_owned();
+                    self.space_records
+                        .lock()
+                        .unwrap()
+                        .insert((sp, col, rk), body["record"].clone());
+                    return Ok(MockSpaceTransport::ok_json(json!({ "uri": "at://ok" })));
+                }
+                if url.contains("blue.catbird.chat.submitTransition") {
+                    if self.public_read_space.load(Ordering::SeqCst) {
+                        return Ok(PlatformHttpResponse {
+                            status: 400,
+                            headers: vec![],
+                            body: br#"{"error":"PublicReadSpaceForbidden","message":"publicRead space forbidden"}"#.to_vec(),
+                        });
+                    }
+                    let body: Value =
+                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                    let signed_req = &body["signedRequest"];
+                    let convo_id = signed_req["body"]["prior"]["conversationId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    let next_coords = &signed_req["body"]["next"];
+                    let seq = (self.next_seq.fetch_add(1, Ordering::SeqCst) + 1) as i64;
+                    let rc = self.sign_control_receipt(&convo_id, seq, signed_req, next_coords);
+                    return Ok(MockSpaceTransport::ok_json(json!({
+                        "coordinates": next_coords,
+                        "entry": {
+                            "$type": "blue.catbird.chat.defs#setWorkspaceBindingEntry",
+                            "entryId": rc["entryId"],
+                            "conversationId": convo_id,
+                            "seq": seq,
+                            "signedRequest": signed_req,
+                            "sequencerReceipt": rc["receipt"],
+                            "receivedAt": rc["receivedAt"],
+                        }
+                    })));
+                }
+                if url.contains("blue.catbird.chat.requestChannelJoin")
+                    || url.contains("blue.catbird.chat.redeemInviteLink")
+                {
+                    let body: Value =
+                        serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                    *self.last_join_body.lock().unwrap() = body.clone();
+                    let signed_req = &body["signedRequest"];
+                    let req_did = signed_req["body"]["actorDid"].as_str().unwrap();
+                    let req_dev = signed_req["body"]["actorDeviceId"].as_str().unwrap();
+                    let keys = self.device_keys.lock().unwrap();
+                    let pk = keys
+                        .get(&(req_did.to_owned(), req_dev.to_owned()))
+                        .expect("requester key");
+                    let (_, digest) = chat_wire::verify_signed_mutation_body_and_digest(
+                        signed_req,
+                        SignedMutationKind::InviteLinkRedemption,
+                        pk,
+                    )
+                    .expect("valid redemption signature");
+                    return Ok(MockSpaceTransport::ok_json(json!({
+                        "outcome": "joinRequested",
+                        "conversationId": "44444444-4444-4444-8444-444444444444",
+                        "joinRequest": {
+                            "joinRequestId": "77777777-7777-4777-8777-777777777777",
+                            "conversationId": "44444444-4444-4444-8444-444444444444",
+                            "requesterDid": req_did,
+                            "requesterDeviceId": req_dev,
+                            "recoveryRequestId": signed_req["body"]["recoveryRequestId"],
+                            "keyPackageRef": { "$bytes": signed_req["body"]["keyPackageRef"] },
+                            "redemptionDigest": { "$bytes": STANDARD.encode(digest) },
+                            "signedRedemption": signed_req,
+                            "status": "pending",
+                            "requestedAt": "2026-12-28T00:00:00.000Z",
+                            "expiresAt": "2027-01-04T00:00:00.000Z",
+                        }
+                    })));
+                }
+                Err(MLSError::InvalidState(format!("unexpected path {url}")))
+            }
+            fn connect_realtime_stream(
+                &self,
+                _home_ds_endpoint: String,
+                _cursor_seq: Option<i64>,
+            ) -> std::result::Result<(), MLSError> {
+                Ok(())
+            }
+            fn disconnect_realtime_stream(&self) -> std::result::Result<(), MLSError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut initial_records = BTreeMap::new();
+        initial_records.insert(
+            (
+                space_uri.clone(),
+                CHANNEL_COLLECTION.to_owned(),
+                "3lchgeneral01".to_owned(),
+            ),
+            serde_json::to_value(ChannelRecord {
+                record_type: CHANNEL_COLLECTION.to_owned(),
+                channel_mode: "mls".to_owned(),
+                conversation_id: cid.to_owned(),
+                sequencer_did: DS_DID.to_owned(),
+                category_rkey: None,
+                name: "general".to_owned(),
+                topic: None,
+                order: 100,
+                history_visibility: ChannelHistoryVisibilityRecord::Shared { rolling_days: None },
+                post_policy: ChannelPostPolicy::AllMembers,
+                join_access: Some(ChannelJoinAccessRecord::InviteLinkAccess {
+                    invite_link_id: "link-1".to_owned(),
+                    invite_secret: Some("c3RhdGljLXNlY3JldA==".to_owned()),
+                    mode: Some("open".to_owned()),
+                }),
+                archived: Some(false),
+                created_at: "2026-12-28T00:00:00.000Z".to_owned(),
+            })
+            .unwrap(),
+        );
+        let mock_tx = Arc::new(Wave34Transport {
+            receipt_key: p256::ecdsa::SigningKey::from_bytes(&[0x45u8; 32].into())
+                .expect("test p256 key"),
+            receipt_kid: format!("{DS_DID}#mls-receipt-1"),
+            device_keys: Mutex::new(HashMap::new()),
+            next_seq: AtomicUsize::new(0),
+            indexer_503: AtomicBool::new(false),
+            indexer_calls: AtomicUsize::new(0),
+            public_read_space: AtomicBool::new(false),
+            legacy_pds_404: AtomicBool::new(false),
+            repo_records: Mutex::new(BTreeMap::new()),
+            space_records: Mutex::new(initial_records),
+            last_join_body: Mutex::new(Value::Null),
+        });
+        let client = Arc::new(
+            CatbirdMlsClient::open(
+                CatbirdMlsClientConfig {
+                    account_did: ALICE.to_owned(),
+                    device_id: "55555555-5555-4555-8555-555555555555".to_owned(),
+                    storage_root: dir.path().to_string_lossy().into_owned(),
+                    home_ds_did: DS_DID.to_owned(),
+                    home_ds_endpoint: DS_URL.to_owned(),
+                    pds_endpoint: TEST_PDS.to_owned(),
+                },
+                Arc::new(MemKeyStore::default()),
+                catbird_mls::client::traits::in_memory_public_reads(
+                    Arc::clone(&mock_tx) as Arc<dyn PlatformTransport>
+                ),
+                None,
+            )
+            .expect("open mls client"),
+        );
+        let scopes: Vec<String> = REQUIRED_LABYRINTH_OAUTH_SCOPES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        client.enroll_device(&scopes).expect("enroll");
+        client
+            .create_group(cid, DS_DID, vec![], Some("general".to_owned()), None)
+            .expect("seed channel conversation");
+        let svc = WorkspaceChannelService::from_mls_client(Arc::clone(&client));
+
+        // 1. Wave 3: 1-request Archive Indexer scrollback + transparent 503 shard fallback
+        let page1 = svc
+            .channel_scrollback(
+                cid,
+                None,
+                None,
+                None,
+                Some(25),
+                Some("did:web:archive.catbird.blue".to_owned()),
+                Some("https://archive.catbird.blue".to_owned()),
+            )
+            .expect("scrollback indexer");
+        assert_eq!(page1.page.source, ChannelScrollbackSource::ArchiveIndexer);
+        assert_eq!(mock_tx.indexer_calls.load(Ordering::SeqCst), 1);
+
+        mock_tx.indexer_503.store(true, Ordering::SeqCst);
+        let page2 = svc
+            .channel_scrollback(cid, None, None, None, Some(25), None, None)
+            .expect("scrollback shard fallback");
+        assert_eq!(
+            page2.page.source,
+            ChannelScrollbackSource::PerEraOwnerShards
+        );
+        assert!(page2.page.fallback_reason.is_some());
+
+        // 2. Wave 3: history-visibility update writes Space record & strips static inviteSecret under OD-1C
+        assert!(svc.set_od1c_enforcement(None, true).unwrap());
+        let vis_out = svc
+            .channel_history_visibility(
+                cid,
+                Some(parse_history_visibility("rolling-days", Some(30)).unwrap()),
+                Some((
+                    GRP,
+                    TEST_HOST_ORIGIN,
+                    TEST_HOST_DID,
+                    &space_uri,
+                    "3lchgeneral01",
+                )),
+            )
+            .expect("set rollingDays visibility");
+        assert_eq!(
+            vis_out.history_visibility,
+            ChannelHistoryVisibilityDto::RollingDays { rolling_days: 30 }
+        );
+        assert!(vis_out.updated_space_record);
+        assert!(vis_out.invite_secret_stripped);
+
+        // 3. Wave 3: era-status + archive v2 flush writes ZERO mek records
+        let era_out = svc
+            .channel_era_status(cid, true, false, false)
+            .expect("era status + flush");
+        assert_eq!(
+            era_out.era_state.history_visibility,
+            ChannelHistoryVisibilityDto::RollingDays { rolling_days: 30 }
+        );
+        assert_eq!(
+            era_out.flush_report.as_ref().unwrap().mek_records_written,
+            0
+        );
+
+        // 4. Wave 4: setWorkspaceBinding rejects PublicReadSpaceForbidden, succeeds otherwise
+        let binding = WorkspaceBinding {
+            group_did: GRP.to_owned(),
+            channel_space_uri: space_uri.clone(),
+            channel_rkey: "3lchgeneral01".to_owned(),
+            channel_mode: "mls".to_owned(),
+            history_policy: ChannelHistoryPolicy::Shared,
+            post_policy: ChannelPostPolicy::AllMembers,
+            predecessor_conversation_id: None,
+        };
+        mock_tx.public_read_space.store(true, Ordering::SeqCst);
+        let pub_err = svc
+            .set_channel_workspace_binding(cid, binding.clone(), None)
+            .expect_err("publicRead Space must fail closed");
+        assert!(pub_err.to_string().contains("PublicReadSpaceForbidden"));
+        mock_tx.public_read_space.store(false, Ordering::SeqCst);
+
+        let bound = svc
+            .set_channel_workspace_binding(cid, binding, Some((TEST_HOST_ORIGIN, TEST_HOST_DID)))
+            .expect("setWorkspaceBinding");
+        assert_eq!(bound.result.seq, 2);
+        assert!(bound.od1c_enabled);
+        assert!(bound.invite_secret_stripped);
+
+        // 5. Wave 4: OD-1C linkless approvalRequired knock sends NO inviteSecret
+        let joined = svc
+            .join_channel_with_options(
+                GRP,
+                TEST_HOST_ORIGIN,
+                TEST_HOST_DID,
+                "#general",
+                Some(&space_uri),
+                Some("3lchgeneral01"),
+                Some(cid),
+                Some("did:web:chat.catbird.blue"),
+                None,
+                None,
+                true,
+                true,
+                None,
+            )
+            .await
+            .expect("OD-1C approvalRequired knock");
+        assert_eq!(joined.conversation_id, cid);
+        let join_body = mock_tx.last_join_body.lock().unwrap().clone();
+        assert!(join_body.get("inviteSecret").is_none());
+        assert!(join_body.get("delegationToken").is_some());
+        assert_eq!(
+            join_body.get("approvalRequired").and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // 6. Wave 4: Legacy PDS 404/MethodNotFound surfaces clear SpacesUnsupportedByPds error!
+        mock_tx.legacy_pds_404.store(true, Ordering::SeqCst);
+        let pds_err = svc
+            .join_channel_with_options(
+                GRP,
+                TEST_HOST_ORIGIN,
+                TEST_HOST_DID,
+                "#general",
+                Some(&space_uri),
+                Some("3lchgeneral01"),
+                Some(cid),
+                Some("did:web:chat.catbird.blue"),
+                None,
+                None,
+                true,
+                false,
+                None,
+            )
+            .await
+            .expect_err("legacy PDS 404 must fail with SpacesUnsupportedByPds");
+        assert!(
+            pds_err.to_string().contains("SpacesUnsupportedByPds"),
+            "got: {pds_err}"
+        );
+        mock_tx.legacy_pds_404.store(false, Ordering::SeqCst);
+
+        // 7. Wave 4 Policy B outage formatting: NEVER displays on 429 (`active == false`), displays on active grace.
+        let rate_limited = ChannelAuthOutageState {
+            active: false,
+            group_did: Some(GRP.to_owned()),
+            channel_space_uri: Some(space_uri.clone()),
+            stale_grace_expires_at: None,
+            retry_after_seconds: Some(30),
+            message: Some("rate limited".to_owned()),
+        };
+        assert!(format_channel_outage_notice(&rate_limited, 1_000_000).is_none());
+
+        let active_outage = ChannelAuthOutageState {
+            active: true,
+            group_did: Some(GRP.to_owned()),
+            channel_space_uri: Some(space_uri),
+            stale_grace_expires_at: Some(1_000_000 + 300_000),
+            retry_after_seconds: None,
+            message: None,
+        };
+        let notice = format_channel_outage_notice(&active_outage, 1_000_000).unwrap();
+        assert!(notice.contains("5m"));
+        assert!(notice.contains("Policy B"));
+
+        // 8. parse_history_visibility validation
+        assert_eq!(
+            parse_history_visibility("shared", None).unwrap(),
+            ChannelHistoryVisibilityDto::Shared
+        );
+        assert_eq!(
+            parse_history_visibility("rolling-days", Some(14)).unwrap(),
+            ChannelHistoryVisibilityDto::RollingDays { rolling_days: 14 }
+        );
+        assert_eq!(
+            parse_history_visibility("from-join", None).unwrap(),
+            ChannelHistoryVisibilityDto::FromJoin
+        );
+        assert!(parse_history_visibility("rolling-days", None).is_err());
+        assert!(parse_history_visibility("rolling-days", Some(0)).is_err());
     }
 }

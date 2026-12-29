@@ -1,9 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use catbird_mls::client::{ChannelNotificationMode, ChannelVerificationProgress};
+use catbird_mls::client::{
+    ChannelEraStateDto, ChannelHistoryVisibilityDto, ChannelNotificationMode,
+    ChannelScrollbackSource, ChannelVerificationProgress,
+};
 use catbird_mls::metadata::{ChannelPostPolicy, WorkspaceBindingStatus};
-use catbird_mls::workspaces::{WorkspaceSummary, DEFAULT_CHANNELS_SKEY};
+use catbird_mls::workspaces::{ChannelAuthOutageState, WorkspaceSummary, DEFAULT_CHANNELS_SKEY};
 use catmos_core::chat::service::ChatService;
 use catmos_core::types::{Conversation, Message};
 use catmos_core::unified_client::{
@@ -90,6 +93,7 @@ pub struct WorkspaceChannelItem {
     pub archived: bool,
     pub muted: bool,
     pub notification_mode: Option<ChannelNotificationMode>,
+    pub history_visibility: ChannelHistoryVisibilityDto,
     pub binding_status: WorkspaceBindingStatus,
     pub joined: bool,
 }
@@ -192,6 +196,18 @@ pub struct App {
 
     /// Per-channel DIDs with one or more 60-day dormant device leaves (`W2-4`, Spec §6.4 #2).
     pub channel_dormant_dids: HashMap<String, HashSet<String>>,
+
+    /// Per-channel Wave 3 Partridge v2 era state (`W3-3`).
+    pub channel_era_states: HashMap<String, ChannelEraStateDto>,
+
+    /// Per-channel Wave 3 Partridge v2 `historyVisibility` (`W3-3`).
+    pub channel_history_visibility: HashMap<String, ChannelHistoryVisibilityDto>,
+
+    /// Per-channel Wave 3 scrollback source (`ArchiveIndexer` | `IndexerWithShardFallback` | `PerEraOwnerShards`).
+    pub channel_scrollback_sources: HashMap<String, ChannelScrollbackSource>,
+
+    /// Per-channel Wave 4 Policy B stale-allow outage banner state (`W4-2`, Review Focus #4).
+    pub channel_auth_outages: HashMap<String, ChannelAuthOutageState>,
 }
 
 impl App {
@@ -229,6 +245,10 @@ impl App {
             channel_notification_modes: HashMap::new(),
             channel_verification_progress: HashMap::new(),
             channel_dormant_dids: HashMap::new(),
+            channel_era_states: HashMap::new(),
+            channel_history_visibility: HashMap::new(),
+            channel_scrollback_sources: HashMap::new(),
+            channel_auth_outages: HashMap::new(),
         }
     }
 
@@ -604,6 +624,16 @@ impl App {
                     let muted = notification_mode == Some(ChannelNotificationMode::Muted)
                         || (notification_mode.is_none() && default_muted);
                     let joined = joined_ids.contains(ch.conversation_id.as_str());
+                    let history_visibility = self
+                        .channel_history_visibility
+                        .get(&ch.conversation_id)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            ChannelHistoryVisibilityDto::from_history_policy(
+                                ch.history_policy,
+                                ch.rolling_days,
+                            )
+                        });
                     WorkspaceChannelItem {
                         rkey: ch.rkey,
                         space_uri: ch.space_uri,
@@ -617,6 +647,7 @@ impl App {
                         archived: ch.archived,
                         muted,
                         notification_mode,
+                        history_visibility,
                         binding_status: ch.binding_status,
                         joined,
                     }
@@ -772,6 +803,81 @@ impl App {
         self.channel_dormant_dids
             .get(cid)
             .is_some_and(|set| set.contains(user_did) || set.contains(bare))
+    }
+
+    /// Update Wave 3 Partridge v2 era state for a channel.
+    pub fn set_channel_era_state(&mut self, convo_id: String, era: ChannelEraStateDto) {
+        let vis = era.history_visibility;
+        self.set_channel_history_visibility(convo_id.clone(), vis);
+        self.channel_era_states.insert(convo_id, era);
+    }
+
+    /// Update Wave 3 Partridge v2 `historyVisibility` for a channel.
+    pub fn set_channel_history_visibility(
+        &mut self,
+        convo_id: String,
+        visibility: ChannelHistoryVisibilityDto,
+    ) {
+        for ws in &mut self.workspaces {
+            for ch in &mut ws.channels {
+                if ch.conversation_id == convo_id {
+                    ch.history_visibility = visibility;
+                }
+            }
+        }
+        self.channel_history_visibility.insert(convo_id, visibility);
+    }
+
+    /// Record the Wave 3 scrollback source that served the last page for a channel.
+    pub fn set_channel_scrollback_source(
+        &mut self,
+        convo_id: String,
+        source: ChannelScrollbackSource,
+    ) {
+        self.channel_scrollback_sources.insert(convo_id, source);
+    }
+
+    /// Update Wave 4 Policy B stale-allow outage banner state for a channel.
+    pub fn set_channel_auth_outage(&mut self, convo_id: String, outage: ChannelAuthOutageState) {
+        if outage.active || outage.retry_after_seconds.is_some() {
+            self.channel_auth_outages.insert(convo_id, outage);
+        } else {
+            self.channel_auth_outages.remove(&convo_id);
+        }
+    }
+
+    /// Return Partridge v2 era state for the active channel, if tracked.
+    pub fn active_channel_era_state(&self) -> Option<&ChannelEraStateDto> {
+        let cid = self.active_conversation()?.conversation_id.as_str();
+        self.channel_era_states.get(cid)
+    }
+
+    /// Return effective Wave 3 `historyVisibility` for the active channel, if any.
+    pub fn active_channel_history_visibility(&self) -> Option<ChannelHistoryVisibilityDto> {
+        let cid = self.active_conversation()?.conversation_id.as_str();
+        if let Some(&vis) = self.channel_history_visibility.get(cid) {
+            return Some(vis);
+        }
+        self.active_channel_context()
+            .map(|(_, ch)| ch.history_visibility)
+    }
+
+    /// Return the last Wave 3 scrollback source for the active channel, if loaded.
+    pub fn active_channel_scrollback_source(&self) -> Option<ChannelScrollbackSource> {
+        let cid = self.active_conversation()?.conversation_id.as_str();
+        self.channel_scrollback_sources.get(cid).copied()
+    }
+
+    /// Return the active Policy B stale-allow outage state for the active conversation ONLY when
+    /// `outage.active == true` (Review Focus #4: `429 Retry-After` never activates stale-allow).
+    pub fn active_channel_auth_outage(&self) -> Option<&ChannelAuthOutageState> {
+        let cid = self.active_conversation()?.conversation_id.as_str();
+        self.channel_auth_outages.get(cid).filter(|o| o.active)
+    }
+
+    /// Returns `true` when the non-blocking Policy B stale-allow outage bar should render.
+    pub fn has_channel_auth_outage_banner(&self) -> bool {
+        self.active_channel_auth_outage().is_some()
     }
 
     /// Indices into `self.conversations` that belong to DMs & private groups (excluding

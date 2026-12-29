@@ -467,6 +467,9 @@ impl EgressEngine {
                     order: sort_order,
                     muted,
                     member_dids,
+                    od1c_enabled: self.config.workspace_od1c,
+                    archive_indexer_did: self.config.archive_indexer_did.clone(),
+                    archive_indexer_endpoint: self.config.archive_indexer_endpoint.clone(),
                 })
                 .await?;
             self.state
@@ -644,6 +647,17 @@ impl EgressEngine {
                     } else {
                         format!("mls:#{}", row.topic)
                     };
+                    if self.config.is_workspace_mode() {
+                        if let Err(e) = self.port.flush_channel_archive_v2(persona, &convo_id).await
+                        {
+                            tracing::debug!(
+                                persona = persona.as_str(),
+                                convo_id = %convo_id,
+                                error = %e,
+                                "Partridge v2 channel archive flush deferred"
+                            );
+                        }
+                    }
                     let _ = self
                         .ctl
                         .record_delivery(

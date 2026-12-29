@@ -8,14 +8,16 @@
 
 use std::sync::Arc;
 
-use catbird_mls::metadata::ChannelHistoryPolicy;
+use catbird_mls::client::ChannelScrollbackSource;
+use catbird_mls::metadata::{ChannelHistoryPolicy, WorkspaceBinding};
 use catbird_mls::workspaces::{CreateChannelInput, CreateWorkspaceInput, EnableChannelsInput};
 use clap::Subcommand;
 use petrel_core::Did;
 
 use catmos_core::auth::{restore_saved_auth, AuthMethod};
 use catmos_core::groups::{
-    parse_history_policy, parse_notification_mode, parse_post_policy, CatmosGroupService,
+    format_channel_outage_notice, format_history_visibility_short, parse_history_policy,
+    parse_history_visibility, parse_notification_mode, parse_post_policy, CatmosGroupService,
     GroupHostConfig, GroupJoinPolicy, GroupRoomDirectory, WorkspaceChannelService,
     DEFAULT_WORKSPACE_HOST_URL,
 };
@@ -331,6 +333,9 @@ pub enum ChannelCommands {
         /// MLS delivery sequencer DID (defaults to CATMOS_MLS_DS_DID or did:web:chat.catbird.blue)
         #[arg(long)]
         sequencer: Option<String>,
+        /// Enable OD-1C delegation-token enforcement for this channel and strip static `inviteSecret`
+        #[arg(long)]
+        od1c: bool,
         /// Group host URL (dynamically resolved from DID document when omitted)
         #[arg(long)]
         host: Option<String>,
@@ -365,6 +370,12 @@ pub enum ChannelCommands {
         /// Optional explicit base64 invite secret override
         #[arg(long)]
         invite_secret: Option<String>,
+        /// Force Wave 4 OD-1C linkless delegation-token admission (no static `inviteSecret`)
+        #[arg(long)]
+        od1c: bool,
+        /// Submit an OD-1C linkless `approvalRequired` knock keyed by `(conversationId, requesterDid)`
+        #[arg(long)]
+        approval_required: bool,
         /// Group host URL (dynamically resolved from DID document when omitted)
         #[arg(long)]
         host: Option<String>,
@@ -496,6 +507,201 @@ pub enum ChannelCommands {
         /// Maximum number of peer DIDs to verify when `--advance` is set (default 5)
         #[arg(long)]
         max_dids: Option<u32>,
+        /// Optional explicit channel Space URI
+        #[arg(long)]
+        space: Option<String>,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch 1 page of verified Partridge v2 channel scrollback (1-request Archive Indexer w/ transparent shard fallback)
+    Scrollback {
+        /// Channel conversation ID (UUID), or workspace group DID/handle when `channel` is also given
+        target: String,
+        /// Optional channel `#name`, `rkey`, or conversation ID when `target` is a workspace group
+        channel: Option<String>,
+        /// Fetch archived messages strictly older than this sequence number
+        #[arg(long)]
+        before_seq: Option<u64>,
+        /// Fetch archived messages strictly newer than this sequence number
+        #[arg(long)]
+        after_seq: Option<u64>,
+        /// Restrict scrollback to a specific Partridge v2 `eraId`
+        #[arg(long)]
+        era: Option<u64>,
+        /// Page size (1..=100)
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+        /// Optional standalone Archive Indexer DID override
+        #[arg(long)]
+        indexer_did: Option<String>,
+        /// Optional standalone Archive Indexer HTTPS endpoint override
+        #[arg(long)]
+        indexer_endpoint: Option<String>,
+        /// Optional explicit channel Space URI
+        #[arg(long)]
+        space: Option<String>,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or update a channel's Partridge v2 `historyVisibility` (`shared`, `rolling-days <N>`, or `from-join`)
+    HistoryVisibility {
+        /// Mode (`shared|rolling-days|from-join`) with `--convo`/`--group`, OR conversation ID / workspace group
+        first: String,
+        /// Optional `<N>` for `rolling-days`, mode for `<convo>`, or `#channel` for `<group>`
+        second: Option<String>,
+        /// Optional mode (`shared|rolling-days|from-join`) or `<N>` day count
+        third: Option<String>,
+        /// Optional `<N>` day count when invoking `<group> <#channel> rolling-days <N>`
+        fourth: Option<String>,
+        /// Channel conversation ID (UUID) when passing `<shared|rolling-days|from-join>` positionally
+        #[arg(long)]
+        convo: Option<String>,
+        /// Workspace group DID/handle (also updates the `blue.catbird.chat.channel` Space record)
+        #[arg(long)]
+        group: Option<String>,
+        /// Channel `#name`, `rkey`, or conversation ID (paired with `--group`)
+        #[arg(long)]
+        channel: Option<String>,
+        /// Optional explicit channel Space URI
+        #[arg(long)]
+        space: Option<String>,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect Partridge v2 channel era state, Archive Indexer config, and Policy B outage banner (with optional flush/restore)
+    EraStatus {
+        /// Channel conversation ID (UUID), or workspace group DID/handle when `channel` is also given
+        target: String,
+        /// Optional channel `#name`, `rkey`, or conversation ID when `target` is a workspace group
+        channel: Option<String>,
+        /// Flush pending Partridge v2 channel archive batches to per-era owner shards + Archive Indexer
+        #[arg(long)]
+        flush_archive: bool,
+        /// Flush sharded `blue.catbird.partridge.channelKeyring` records to `OwnerMailbox`
+        #[arg(long)]
+        flush_keyring: bool,
+        /// Restore sharded `blue.catbird.partridge.channelKeyring` records from `OwnerMailbox`
+        #[arg(long)]
+        restore_keyring: bool,
+        /// Optional explicit channel Space URI
+        #[arg(long)]
+        space: Option<String>,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trigger an explicit signed `eraRoll: true` commit to advance a channel's Partridge v2 era
+    EraRoll {
+        /// Channel conversation ID (UUID), or workspace group DID/handle when `channel` is also given
+        target: String,
+        /// Optional channel `#name`, `rkey`, or conversation ID when `target` is a workspace group
+        channel: Option<String>,
+        /// Optional explicit channel Space URI
+        #[arg(long)]
+        space: Option<String>,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register an admin-signed OD-1C `setWorkspaceBinding` on `mls-ds` (and optionally strip static `inviteSecret`)
+    SetBinding {
+        /// Atmosphere Group DID (`did:plc:...` or `did:web:...`) or handle
+        group: String,
+        /// Channel `#name`, record key (`rkey`), or MLS `conversation_id`
+        channel: String,
+        /// Optional explicit channel Space URI override
+        #[arg(long)]
+        space: Option<String>,
+        /// Optional explicit channel record key (`rkey`) override
+        #[arg(long)]
+        rkey: Option<String>,
+        /// Optional explicit MLS conversation ID override
+        #[arg(long)]
+        convo_id: Option<String>,
+        /// Override history policy (`shared` or `from-join`)
+        #[arg(long)]
+        history: Option<String>,
+        /// Override post policy (`all-members`, `moderators-and-admins`, or `admins-only`)
+        #[arg(long)]
+        post_policy: Option<String>,
+        /// Also strip any legacy static `inviteSecret` from the channel's Space record
+        #[arg(long)]
+        strip_secret: bool,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Strip any legacy static `inviteSecret` from an OD-1C channel's Space record
+    StripSecret {
+        /// Atmosphere Group DID (`did:plc:...` or `did:web:...`) or handle
+        group: String,
+        /// Channel `#name`, record key (`rkey`), or MLS `conversation_id`
+        channel: String,
+        /// Optional explicit channel Space URI override
+        #[arg(long)]
+        space: Option<String>,
+        /// Group host URL (dynamically resolved from DID document when omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Explicit group host service DID
+        #[arg(long)]
+        host_did: Option<String>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or toggle Wave 4 `OD-1C` delegation-token enforcement (`on` | `off`, globally or per channel)
+    Od1c {
+        /// Optional `on` or `off` to update OD-1C enforcement (omit to inspect current state)
+        state: Option<String>,
+        /// Optional conversation ID to scope OD-1C enforcement to a single channel
+        #[arg(long)]
+        convo: Option<String>,
+        /// Optional workspace group DID/handle (paired with `--channel`)
+        #[arg(long)]
+        group: Option<String>,
+        /// Optional channel `#name`, `rkey`, or conversation ID (paired with `--group`)
+        #[arg(long)]
+        channel: Option<String>,
         /// Optional explicit channel Space URI
         #[arg(long)]
         space: Option<String>,
@@ -1047,6 +1253,7 @@ async fn handle_channel_command(cmd: ChannelCommands) -> anyhow::Result<()> {
             approval_required,
             space,
             sequencer,
+            od1c,
             host,
             host_did,
             json,
@@ -1054,6 +1261,9 @@ async fn handle_channel_command(cmd: ChannelCommands) -> anyhow::Result<()> {
             let history_policy = parse_history_policy(&history)?;
             let post_policy = parse_post_policy(&post_policy)?;
             let (db, unified, ws_svc) = open_workspace_service().await?;
+            if od1c {
+                ws_svc.set_od1c_enforcement(None, true)?;
+            }
             let group_did =
                 resolve_group_did_arg(&group, host.as_deref(), host_did.as_deref()).await?;
             let (host_origin, host_did) =
@@ -1087,8 +1297,13 @@ async fn handle_channel_command(cmd: ChannelCommands) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&created)?);
             } else {
+                let od1c_tag = if created.invite_secret.is_none() {
+                    " [od1c]"
+                } else {
+                    ""
+                };
                 println!(
-                    "Created channel #{} (convo={}, rkey={}, space={})",
+                    "Created channel #{} (convo={}, rkey={}, space={}){od1c_tag}",
                     created.name, created.conversation_id, created.rkey, created.space_uri
                 );
             }
@@ -1103,6 +1318,8 @@ async fn handle_channel_command(cmd: ChannelCommands) -> anyhow::Result<()> {
             sequencer,
             invite_link_id,
             invite_secret,
+            od1c,
+            approval_required,
             host,
             host_did,
             json,
@@ -1113,7 +1330,7 @@ async fn handle_channel_command(cmd: ChannelCommands) -> anyhow::Result<()> {
             let (host_origin, host_did) =
                 ws_svc.resolve_group_host(&group_did, host.as_deref(), host_did.as_deref())?;
             let joined = ws_svc
-                .join_channel(
+                .join_channel_with_options(
                     &group_did,
                     &host_origin,
                     &host_did,
@@ -1124,6 +1341,8 @@ async fn handle_channel_command(cmd: ChannelCommands) -> anyhow::Result<()> {
                     sequencer.as_deref(),
                     invite_link_id.as_deref(),
                     invite_secret.as_deref(),
+                    od1c,
+                    approval_required,
                     Some(&db),
                 )
                 .await?;
@@ -1138,6 +1357,9 @@ async fn handle_channel_command(cmd: ChannelCommands) -> anyhow::Result<()> {
                     joined.channel_space_uri,
                     joined.channel_rkey
                 );
+                if let Some(ref req_id) = joined.request_id {
+                    println!("  Knock request ID: {req_id} (awaiting admin approval)");
+                }
             }
             Ok(())
         }
@@ -1403,6 +1625,434 @@ async fn handle_channel_command(cmd: ChannelCommands) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        ChannelCommands::Scrollback {
+            target,
+            channel,
+            before_seq,
+            after_seq,
+            era,
+            limit,
+            indexer_did,
+            indexer_endpoint,
+            space,
+            host,
+            host_did,
+            json,
+        } => {
+            let (db, _unified, ws_svc) = open_workspace_service().await?;
+            let convo_id = resolve_channel_target_arg(
+                &ws_svc,
+                &db,
+                &target,
+                channel.as_deref(),
+                space.as_deref(),
+                host.as_deref(),
+                host_did.as_deref(),
+            )
+            .await?;
+            let out = ws_svc.channel_scrollback(
+                &convo_id,
+                before_seq,
+                after_seq,
+                era,
+                Some(limit),
+                indexer_did,
+                indexer_endpoint,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                if let Some(banner) = format_channel_outage_notice(&out.auth_outage, now_ms) {
+                    eprintln!("WARNING: {banner}");
+                }
+                let src = match out.page.source {
+                    ChannelScrollbackSource::ArchiveIndexer => "archive-indexer (1-req)",
+                    ChannelScrollbackSource::IndexerWithShardFallback => {
+                        "archive-indexer + shard-fallback"
+                    }
+                    ChannelScrollbackSource::PerEraOwnerShards => "per-era-owner-shards",
+                };
+                println!(
+                    "Channel {} scrollback: {} verified messages [source={src}, has_more={}, rejected={}, era_links={}, witness_recovered={}]",
+                    out.page.conversation_id,
+                    out.page.messages.len(),
+                    out.page.has_more,
+                    out.page.rejected_item_count,
+                    out.page.recovered_era_links,
+                    out.page.witness_recovered_count,
+                );
+                if let Some(ref reason) = out.page.fallback_reason {
+                    println!("  fallback reason: {reason}");
+                }
+                for msg in &out.page.messages {
+                    let text = serde_json::from_str::<serde_json::Value>(&msg.plaintext_json)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("text")
+                                .and_then(serde_json::Value::as_str)
+                                .map(ToOwned::to_owned)
+                        })
+                        .unwrap_or_else(|| msg.plaintext_json.clone());
+                    let wit = if msg.is_witness { " [witness]" } else { "" };
+                    println!(
+                        "  [era:{} ep:{} seq:{}] {}{wit}: {text}",
+                        msg.era_id, msg.epoch, msg.seq, msg.sender_did
+                    );
+                }
+                if let Some(next_before) = out.page.next_before_seq {
+                    println!("Next older page: --before-seq {next_before}");
+                }
+            }
+            Ok(())
+        }
+        ChannelCommands::HistoryVisibility {
+            first,
+            second,
+            third,
+            fourth,
+            convo,
+            group,
+            channel,
+            space,
+            host,
+            host_did,
+            json,
+        } => {
+            let (group_arg, channel_or_convo, visibility) = resolve_history_visibility_args(
+                &first,
+                second.as_deref(),
+                third.as_deref(),
+                fourth.as_deref(),
+                convo.as_deref(),
+                group.as_deref(),
+                channel.as_deref(),
+            )?;
+            let (db, _unified, ws_svc) = open_workspace_service().await?;
+            let (convo_id, space_update) = match group_arg {
+                Some(g) => {
+                    let gdid =
+                        resolve_group_did_arg(&g, host.as_deref(), host_did.as_deref()).await?;
+                    let (origin, hdid) =
+                        ws_svc.resolve_group_host(&gdid, host.as_deref(), host_did.as_deref())?;
+                    let rec = ws_svc
+                        .resolve_channel_record_coords(
+                            &gdid,
+                            &origin,
+                            &hdid,
+                            &channel_or_convo,
+                            space.as_deref(),
+                            Some(&db),
+                        )
+                        .await?;
+                    (
+                        rec.conversation_id.clone(),
+                        Some((gdid, origin, hdid, rec.space_uri, rec.rkey)),
+                    )
+                }
+                None => (channel_or_convo, None),
+            };
+            let space_ref = space_update.as_ref().map(|(g, o, h, s, r)| {
+                (g.as_str(), o.as_str(), h.as_str(), s.as_str(), r.as_str())
+            });
+            let out = ws_svc.channel_history_visibility(&convo_id, visibility, space_ref)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "Channel {} historyVisibility: {} (era={}, opening_epoch={}, known_eras={}, space_updated={}, invite_secret_stripped={})",
+                    out.conversation_id,
+                    format_history_visibility_short(out.history_visibility),
+                    out.era_state.era_id,
+                    out.era_state.opening_epoch,
+                    out.era_state.known_era_count,
+                    out.updated_space_record,
+                    out.invite_secret_stripped,
+                );
+            }
+            Ok(())
+        }
+        ChannelCommands::EraStatus {
+            target,
+            channel,
+            flush_archive,
+            flush_keyring,
+            restore_keyring,
+            space,
+            host,
+            host_did,
+            json,
+        } => {
+            let (db, _unified, ws_svc) = open_workspace_service().await?;
+            let convo_id = resolve_channel_target_arg(
+                &ws_svc,
+                &db,
+                &target,
+                channel.as_deref(),
+                space.as_deref(),
+                host.as_deref(),
+                host_did.as_deref(),
+            )
+            .await?;
+            let out = ws_svc.channel_era_status(
+                &convo_id,
+                flush_archive,
+                flush_keyring,
+                restore_keyring,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                if let Some(banner) = format_channel_outage_notice(&out.auth_outage, now_ms) {
+                    eprintln!("WARNING: {banner}");
+                }
+                let e = &out.era_state;
+                println!(
+                    "Channel {} Partridge v2 era status: era={} gen={} opening_epoch={} history={} known_eras={} mode_a_epochs={} archive_unavailable={}",
+                    e.conversation_id,
+                    e.era_id,
+                    e.generation,
+                    e.opening_epoch,
+                    format_history_visibility_short(e.history_visibility),
+                    e.known_era_count,
+                    e.known_mode_a_epoch_count,
+                    e.era_archive_unavailable,
+                );
+                if let Some(ref did) = out.indexer_config.archive_indexer_did {
+                    println!(
+                        "  archive indexer: {did} (endpoint={})",
+                        out.indexer_config
+                            .archive_indexer_endpoint
+                            .as_deref()
+                            .unwrap_or("resolved-via-did")
+                    );
+                }
+                if let Some(ref rep) = out.flush_report {
+                    println!(
+                        "  flushed: shard_batches={} indexer_batches={} items={} witness_items={} era_link={} mek_records={}",
+                        rep.batches_written_to_shard,
+                        rep.batches_pushed_to_indexer,
+                        rep.items_archived,
+                        rep.witness_items_archived,
+                        rep.era_link_published,
+                        rep.mek_records_written,
+                    );
+                }
+                if let Some(n) = out.keyring_flushed {
+                    println!("  channelKeyring flushed: {n} chunk(s)");
+                }
+                if let Some(n) = out.keyring_restored {
+                    println!("  channelKeyring restored: {n} entry/entries");
+                }
+            }
+            Ok(())
+        }
+        ChannelCommands::EraRoll {
+            target,
+            channel,
+            space,
+            host,
+            host_did,
+            json,
+        } => {
+            let (db, _unified, ws_svc) = open_workspace_service().await?;
+            let convo_id = resolve_channel_target_arg(
+                &ws_svc,
+                &db,
+                &target,
+                channel.as_deref(),
+                space.as_deref(),
+                host.as_deref(),
+                host_did.as_deref(),
+            )
+            .await?;
+            let rolled = ws_svc.channel_era_roll(&convo_id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rolled)?);
+            } else {
+                println!(
+                    "Rolled channel {} to Partridge v2 era={} (opening_epoch={}, history={})",
+                    rolled.conversation_id,
+                    rolled.era_id,
+                    rolled.opening_epoch,
+                    format_history_visibility_short(rolled.history_visibility),
+                );
+            }
+            Ok(())
+        }
+        ChannelCommands::SetBinding {
+            group,
+            channel,
+            space,
+            rkey,
+            convo_id,
+            history,
+            post_policy,
+            strip_secret,
+            host,
+            host_did,
+            json,
+        } => {
+            let (db, _unified, ws_svc) = open_workspace_service().await?;
+            let group_did =
+                resolve_group_did_arg(&group, host.as_deref(), host_did.as_deref()).await?;
+            let (host_origin, host_did) =
+                ws_svc.resolve_group_host(&group_did, host.as_deref(), host_did.as_deref())?;
+            let (resolved_cid, resolved_space, resolved_rkey, resolved_hist, resolved_post) =
+                if let (Some(cid), Some(sp), Some(rk)) = (convo_id, space.clone(), rkey.clone()) {
+                    let h = match history.as_deref() {
+                        Some(raw) => parse_history_policy(raw)?,
+                        None => ChannelHistoryPolicy::Shared,
+                    };
+                    let p = match post_policy.as_deref() {
+                        Some(raw) => parse_post_policy(raw)?,
+                        None => catbird_mls::metadata::ChannelPostPolicy::AllMembers,
+                    };
+                    (cid, sp, rk, h, p)
+                } else {
+                    let rec = ws_svc
+                        .resolve_channel_record_coords(
+                            &group_did,
+                            &host_origin,
+                            &host_did,
+                            &channel,
+                            space.as_deref(),
+                            Some(&db),
+                        )
+                        .await?;
+                    let h = match history.as_deref() {
+                        Some(raw) => parse_history_policy(raw)?,
+                        None => rec.history_policy,
+                    };
+                    let p = match post_policy.as_deref() {
+                        Some(raw) => parse_post_policy(raw)?,
+                        None => rec.post_policy,
+                    };
+                    (
+                        rec.conversation_id,
+                        space.unwrap_or(rec.space_uri),
+                        rkey.unwrap_or(rec.rkey),
+                        h,
+                        p,
+                    )
+                };
+
+            let binding = WorkspaceBinding {
+                group_did: group_did.clone(),
+                channel_space_uri: resolved_space,
+                channel_rkey: resolved_rkey,
+                channel_mode: "mls".to_owned(),
+                history_policy: resolved_hist,
+                post_policy: resolved_post,
+                predecessor_conversation_id: None,
+            };
+            let strip_host = strip_secret.then_some((host_origin.as_str(), host_did.as_str()));
+            let out = ws_svc.set_channel_workspace_binding(&resolved_cid, binding, strip_host)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "Registered OD-1C workspace binding for {} (seq={}, state_version={}, space={}, rkey={}, secret_stripped={})",
+                    out.result.conversation_id,
+                    out.result.seq,
+                    out.result.state_version,
+                    out.result.binding.channel_space_uri,
+                    out.result.binding.channel_rkey,
+                    out.invite_secret_stripped,
+                );
+            }
+            Ok(())
+        }
+        ChannelCommands::StripSecret {
+            group,
+            channel,
+            space,
+            host,
+            host_did,
+            json,
+        } => {
+            let (_db, _unified, ws_svc) = open_workspace_service().await?;
+            let group_did =
+                resolve_group_did_arg(&group, host.as_deref(), host_did.as_deref()).await?;
+            let (host_origin, host_did) =
+                ws_svc.resolve_group_host(&group_did, host.as_deref(), host_did.as_deref())?;
+            let updated = ws_svc.strip_channel_invite_secret(
+                &group_did,
+                &host_origin,
+                &host_did,
+                &channel,
+                space.as_deref(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&updated)?);
+            } else {
+                println!(
+                    "Stripped static inviteSecret from #{} (convo={}, space={}, rkey={})",
+                    updated.name, updated.conversation_id, updated.space_uri, updated.rkey
+                );
+            }
+            Ok(())
+        }
+        ChannelCommands::Od1c {
+            state,
+            convo,
+            group,
+            channel,
+            space,
+            host,
+            host_did,
+            json,
+        } => {
+            let (db, _unified, ws_svc) = open_workspace_service().await?;
+            let target_convo = if let Some(cid) = convo {
+                Some(cid)
+            } else if let (Some(g), Some(ch)) = (group, channel) {
+                Some(
+                    resolve_channel_target_arg(
+                        &ws_svc,
+                        &db,
+                        &g,
+                        Some(&ch),
+                        space.as_deref(),
+                        host.as_deref(),
+                        host_did.as_deref(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            let enabled = match state.as_deref().map(str::trim) {
+                Some(raw) if !raw.is_empty() => {
+                    let val = match raw.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" | "enable" | "enabled" => true,
+                        "off" | "false" | "0" | "disable" | "disabled" => false,
+                        other => {
+                            anyhow::bail!("invalid OD-1C state `{other}` (expected `on` or `off`)")
+                        }
+                    };
+                    ws_svc.set_od1c_enforcement(target_convo.as_deref(), val)?
+                }
+                _ => ws_svc.is_od1c_enforcement_enabled(target_convo.as_deref())?,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "scope": target_convo.as_deref().unwrap_or("global"),
+                        "od1cEnabled": enabled,
+                    }))?
+                );
+            } else {
+                println!(
+                    "OD-1C delegation-token enforcement ({}): {}",
+                    target_convo.as_deref().unwrap_or("global"),
+                    if enabled { "enabled" } else { "disabled" }
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1485,6 +2135,112 @@ fn resolve_push_level_args(
     }
 
     // Pattern 4: `push-level <convo>` (GET)
+    Ok((None, first.trim().to_owned(), None))
+}
+
+fn try_parse_visibility_pair(
+    mode_raw: &str,
+    days_raw: Option<&str>,
+) -> Option<anyhow::Result<(catbird_mls::ChannelHistoryVisibilityDto, bool)>> {
+    match mode_raw.trim().to_ascii_lowercase().as_str() {
+        "shared" => Some(
+            parse_history_visibility("shared", None)
+                .map(|v| (v, false))
+                .map_err(anyhow::Error::from),
+        ),
+        "from-join" | "from_join" | "fromjoin" => Some(
+            parse_history_visibility("from-join", None)
+                .map(|v| (v, false))
+                .map_err(anyhow::Error::from),
+        ),
+        "rolling-days" | "rolling_days" | "rollingdays" | "rolling" => {
+            let Some(d_str) = days_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Some(Err(anyhow::anyhow!(
+                    "rolling-days requires a positive day count <N> (e.g. `rolling-days 30`)"
+                )));
+            };
+            let days = match d_str.parse::<u32>() {
+                Ok(n) => n,
+                Err(_) => {
+                    return Some(Err(anyhow::anyhow!(
+                        "invalid rolling-days count `{d_str}` (expected positive integer >= 1)"
+                    )));
+                }
+            };
+            Some(
+                parse_history_visibility("rolling-days", Some(days))
+                    .map(|v| (v, true))
+                    .map_err(anyhow::Error::from),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn resolve_history_visibility_args(
+    first: &str,
+    second: Option<&str>,
+    third: Option<&str>,
+    fourth: Option<&str>,
+    convo_flag: Option<&str>,
+    group_flag: Option<&str>,
+    channel_flag: Option<&str>,
+) -> anyhow::Result<(
+    Option<String>,
+    String,
+    Option<catbird_mls::ChannelHistoryVisibilityDto>,
+)> {
+    // Pattern 1: mode first (`history-visibility shared --convo <id>`, `history-visibility rolling-days 30 --group <g> --channel <ch>`)
+    if let Some(parsed) = try_parse_visibility_pair(first, second) {
+        let (vis, consumed_second) = parsed?;
+        if let Some(cid) = convo_flag.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok((None, cid.to_owned(), Some(vis)));
+        }
+        if let (Some(g), Some(ch)) = (
+            group_flag.map(str::trim).filter(|s| !s.is_empty()),
+            channel_flag.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            return Ok((Some(g.to_owned()), ch.to_owned(), Some(vis)));
+        }
+        let rem1 = if consumed_second { third } else { second }
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let rem2 = if consumed_second { fourth } else { third }
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(a) = rem1 {
+            if let Some(b) = rem2 {
+                return Ok((Some(a.to_owned()), b.to_owned(), Some(vis)));
+            }
+            return Ok((None, a.to_owned(), Some(vis)));
+        }
+        anyhow::bail!(
+            "specify --convo <conversation_id> or --group <group> --channel <#channel> with history-visibility `{first}`"
+        );
+    }
+
+    // Pattern 2: `<group> <#channel> <shared|rolling-days <N>|from-join>`
+    if let Some(t) = third.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(parsed) = try_parse_visibility_pair(t, fourth) {
+            let (vis, _) = parsed?;
+            let ch = second
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("missing channel argument"))?;
+            return Ok((Some(first.trim().to_owned()), ch.to_owned(), Some(vis)));
+        }
+    }
+
+    // Pattern 3: `<convo> <shared|rolling-days <N>|from-join>` OR `<group> <#channel>` (GET)
+    if let Some(s) = second.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(parsed) = try_parse_visibility_pair(s, third) {
+            let (vis, _) = parsed?;
+            return Ok((None, first.trim().to_owned(), Some(vis)));
+        }
+        return Ok((Some(first.trim().to_owned()), s.to_owned(), None));
+    }
+
+    // Pattern 4: `<convo>` (GET)
     Ok((None, first.trim().to_owned(), None))
 }
 

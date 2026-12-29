@@ -16,13 +16,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, RwLock};
 
+use catbird_mls::client::ChannelArchiveFlushReport;
 use catbird_mls::metadata::{
     verify_two_way_workspace_binding, ChannelHistoryPolicy, ChannelPostPolicy,
     WorkspaceBindingStatus, WorkspaceSpaceRecordObservation, WORKSPACE_CHANNELS_SPACE_TYPE,
 };
 use catbird_mls::workspaces::{
-    channels_space_uri, CreateChannelInput, EnableChannelsInput, JoinChannelInput, WorkspaceClient,
-    DEFAULT_CHANNELS_SKEY,
+    channels_space_uri, ChannelAuthOutageState, CreateChannelInput, EnableChannelsInput,
+    JoinChannelInput, JoinChannelOd1cInput, WorkspaceClient, DEFAULT_CHANNELS_SKEY,
 };
 use catmos_core::auth::cab::CabAuth;
 use catmos_core::auth::AuthMethod;
@@ -75,6 +76,8 @@ pub struct PartridgeTelemetry {
     pub has_recovery_code: bool,
     pub last_flush_at: Option<i64>,
     pub recent_flush_errors: Vec<String>,
+    #[serde(default)]
+    pub v2_channel_batches_flushed: u64,
 }
 
 /// Per-persona health telemetry snapshot persisted into `bridge_state.db`.
@@ -122,6 +125,10 @@ pub struct ConvoInspectSnapshot {
     pub channel_rkey: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_status: Option<String>,
+    #[serde(default)]
+    pub od1c_enabled: bool,
+    #[serde(default)]
+    pub auth_outage_active: bool,
 }
 
 /// Space-backed Atmosphere Group workspace channel metadata returned by [`MlsBridgePort`].
@@ -138,6 +145,10 @@ pub struct BoundWorkspaceChannel {
     pub binding_status: String,
     pub muted: bool,
     pub members: Vec<String>,
+    #[serde(default)]
+    pub od1c_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_indexer_did: Option<String>,
 }
 
 /// Request to create a Space-backed `#channel` in `channels/default` under a workspace category.
@@ -153,6 +164,9 @@ pub struct WorkspaceChannelCreateRequest {
     pub order: i64,
     pub muted: bool,
     pub member_dids: Vec<String>,
+    pub od1c_enabled: bool,
+    pub archive_indexer_did: Option<String>,
+    pub archive_indexer_endpoint: Option<String>,
 }
 
 /// Resolved or created workspace sidebar category (`name` -> Space `rkey` + `order`).
@@ -172,6 +186,10 @@ pub struct BootstrappedWorkspaceInfo {
     pub categories: Vec<BootstrappedWorkspaceCategory>,
     pub existing_channels: Vec<BoundWorkspaceChannel>,
     pub member_roles: Vec<BridgeWorkspaceMemberSpec>,
+    #[serde(default)]
+    pub od1c_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_indexer_did: Option<String>,
 }
 
 /// Decrypted inbound MLS text message received via `ctl.swan.place`.
@@ -256,6 +274,32 @@ pub trait MlsBridgePort: Send + Sync {
 
     /// Subscribe to the sole `ctl.swan.place` ingress stream (plus fault notifications from all 5 personas).
     fn subscribe_ctl_ingress(&self) -> mpsc::Receiver<InboundMlsEvent>;
+
+    /// Configure workspace `OD-1C` enforcement and optional standalone Archive Indexer defaults
+    /// across all hosted personas (`Task W4-2` / `W3-3`).
+    async fn configure_workspace_mode(
+        &self,
+        _od1c_enabled: bool,
+        _archive_indexer_did: Option<&str>,
+        _archive_indexer_endpoint: Option<&str>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Flush pending Partridge v2 channel archive batches to per-era owner shards and the
+    /// standalone Archive Indexer (plus sharded `channelKeyring` to `OwnerMailbox`).
+    async fn flush_channel_archive_v2(
+        &self,
+        _persona: PersonaKind,
+        _convo_id: &str,
+    ) -> Result<Option<ChannelArchiveFlushReport>> {
+        Ok(None)
+    }
+
+    /// Collect any currently active Policy B stale-allow channel auth outages.
+    async fn collect_channel_auth_outages(&self) -> Vec<ChannelAuthOutageState> {
+        Vec::new()
+    }
 }
 
 // ── Live 5-persona implementation ───────────────────────────────────────────
@@ -268,6 +312,7 @@ struct LivePersonaTelemetry {
     platform_alerts: VecDeque<String>,
     recent_flush_errors: VecDeque<String>,
     recent_sync_errors: HashMap<String, VecDeque<String>>,
+    v2_channel_batches_flushed: u64,
 }
 
 impl Default for LivePersonaTelemetry {
@@ -280,6 +325,7 @@ impl Default for LivePersonaTelemetry {
             platform_alerts: VecDeque::new(),
             recent_flush_errors: VecDeque::new(),
             recent_sync_errors: HashMap::new(),
+            v2_channel_batches_flushed: 0,
         }
     }
 }
@@ -338,6 +384,9 @@ fn resolve_bridge_workspace_host(
 /// Live single-process 5-persona MLS + Partridge host built on `catmos-core::ProfileContext`.
 pub struct LiveMlsBridgePort {
     sessions: HashMap<PersonaKind, Arc<LivePersonaSession>>,
+    workspace_od1c: Mutex<bool>,
+    archive_indexer_did: Mutex<Option<String>>,
+    archive_indexer_endpoint: Mutex<Option<String>>,
 }
 
 impl LiveMlsBridgePort {
@@ -424,6 +473,7 @@ impl LiveMlsBridgePort {
                 )
                 .with_context(|| format!("open unified MLS client for {}", pcfg.profile))?,
             );
+            let _ = unified.set_od1c_enforcement_enabled(cfg.workspace_od1c);
 
             let service = Arc::new(ChatService::new(
                 auth,
@@ -467,7 +517,12 @@ impl LiveMlsBridgePort {
             bail!("bridge config must include the `ctl` persona");
         }
 
-        Ok(Self { sessions })
+        Ok(Self {
+            sessions,
+            workspace_od1c: Mutex::new(cfg.workspace_od1c),
+            archive_indexer_did: Mutex::new(cfg.archive_indexer_did.clone()),
+            archive_indexer_endpoint: Mutex::new(cfg.archive_indexer_endpoint.clone()),
+        })
     }
 
     fn session(&self, kind: PersonaKind) -> Result<&Arc<LivePersonaSession>> {
@@ -573,7 +628,10 @@ impl MlsBridgePort for LiveMlsBridgePort {
             .collect();
 
         let u = Arc::clone(&unified);
-        let (host_origin, host_did, categories, existing_channels) =
+        let od1c_enabled = *self.workspace_od1c.lock().unwrap();
+        let cfg_indexer_did = self.archive_indexer_did.lock().unwrap().clone();
+        let cfg_indexer_endpoint = self.archive_indexer_endpoint.lock().unwrap().clone();
+        let (host_origin, host_did, resolved_indexer_did, categories, existing_channels) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let ws_client = u.workspace_client();
                 let (host_origin, host_did) = resolve_bridge_workspace_host(
@@ -598,8 +656,11 @@ impl MlsBridgePort for LiveMlsBridgePort {
                         )
                     })?;
 
-                let (mut resolved_categories, discovered_channels) = match existing_cfg {
+                let (mut resolved_categories, discovered_channels, discovered_indexer_did) = match existing_cfg {
                     Some(cfg) => {
+                        let effective_indexer_did = cfg_indexer_did
+                            .clone()
+                            .or_else(|| cfg.archive_indexer_did.clone());
                         let cats: Vec<BootstrappedWorkspaceCategory> = ht
                             .read_categories(&host_origin, &host_did, &ws_did)
                             .map_err(|e| {
@@ -693,7 +754,7 @@ impl MlsBridgePort for LiveMlsBridgePort {
                                 ));
                             }
                         }
-                        (cats, channels)
+                        (cats, channels, effective_indexer_did)
                     }
                     None if bootstrap_if_missing => {
                         let ws_summary = ws_client
@@ -702,12 +763,15 @@ impl MlsBridgePort for LiveMlsBridgePort {
                                 host_origin: host_origin.clone(),
                                 host_did: host_did.clone(),
                                 default_sequencer_did: u.home_ds_did(),
-                                archive_indexer_did: None,
+                                archive_indexer_did: cfg_indexer_did.clone(),
                                 default_history_visibility: Some(ChannelHistoryPolicy::Shared),
                             })
                             .map_err(|e| {
                                 anyhow!("enable_channels_for_group for {ws_did}: {e}")
                             })?;
+                        let effective_indexer_did = cfg_indexer_did
+                            .clone()
+                            .or_else(|| ws_summary.config.archive_indexer_did.clone());
                         let cats = ws_summary
                             .categories
                             .into_iter()
@@ -732,7 +796,7 @@ impl MlsBridgePort for LiveMlsBridgePort {
                                 )
                             })
                             .collect();
-                        (cats, chans)
+                        (cats, chans, effective_indexer_did)
                     }
                     None => bail!(
                         "workspace {ws_did} does not have `blue.catbird.chat.workspace/self` initialized (set `workspace_bootstrap = true` or run `catmos group workspace enable-channels`)"
@@ -798,24 +862,49 @@ impl MlsBridgePort for LiveMlsBridgePort {
                                 binding_status,
                                 muted,
                                 members,
+                                od1c_enabled,
+                                archive_indexer_did: discovered_indexer_did.clone(),
                             }
                         },
                     )
                     .collect();
 
-                Ok((host_origin, host_did, resolved_categories, existing_channels))
+                Ok((
+                    host_origin,
+                    host_did,
+                    discovered_indexer_did,
+                    resolved_categories,
+                    existing_channels,
+                ))
             })
             .await
             .context("join bootstrap_workspace task")??;
 
-        // Cache host hint across all 5 hosted personas for §5.5 background joinAdd verification.
+        // Cache host hint, OD-1C mode, and Archive Indexer config across all 5 hosted personas.
         for sess in self.sessions.values() {
             if let Some(u) = sess.service.unified_client().await {
                 let ws = workspace_did.to_string();
                 let ho = host_origin.clone();
                 let hd = host_did.clone();
+                let idx_did = resolved_indexer_did.clone();
+                let idx_ep = cfg_indexer_endpoint.clone();
+                let ch_ids: Vec<String> = existing_channels
+                    .iter()
+                    .map(|c| c.convo_id.clone())
+                    .collect();
                 let _ = tokio::task::spawn_blocking(move || {
-                    u.sdk().cache_workspace_host_hint(&ws, &ho, &hd)
+                    let _ = u.sdk().cache_workspace_host_hint(&ws, &ho, &hd);
+                    let _ = u.set_od1c_enforcement_enabled(od1c_enabled);
+                    for cid in ch_ids {
+                        let _ = u.set_channel_od1c_enabled(&cid, od1c_enabled);
+                        if idx_did.is_some() || idx_ep.is_some() {
+                            let _ = u.set_channel_archive_indexer_config(
+                                &cid,
+                                idx_did.clone(),
+                                idx_ep.clone(),
+                            );
+                        }
+                    }
                 })
                 .await;
             }
@@ -828,6 +917,8 @@ impl MlsBridgePort for LiveMlsBridgePort {
             categories,
             existing_channels,
             member_roles: member_roles.to_vec(),
+            od1c_enabled,
+            archive_indexer_did: resolved_indexer_did,
         })
     }
 
@@ -844,7 +935,17 @@ impl MlsBridgePort for LiveMlsBridgePort {
 
         let req_cloned = req.clone();
         let u = Arc::clone(&unified);
+        let od1c_mode = req.od1c_enabled || *self.workspace_od1c.lock().unwrap();
+        let eff_idx_did = req
+            .archive_indexer_did
+            .clone()
+            .or_else(|| self.archive_indexer_did.lock().unwrap().clone());
+        let eff_idx_ep = req
+            .archive_indexer_endpoint
+            .clone()
+            .or_else(|| self.archive_indexer_endpoint.lock().unwrap().clone());
         let (dto, host_origin, host_did) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let _ = u.set_od1c_enforcement_enabled(od1c_mode);
             let ws_client = u.workspace_client();
             let (host_origin, host_did) = resolve_bridge_workspace_host(
                 &ws_client,
@@ -859,7 +960,7 @@ impl MlsBridgePort for LiveMlsBridgePort {
             );
             let default_space_uri =
                 channels_space_uri(&req_cloned.workspace_did, DEFAULT_CHANNELS_SKEY);
-            let dto = ws_client
+            let mut dto = ws_client
                 .create_channel(CreateChannelInput {
                     group_did: req_cloned.workspace_did.clone(),
                     host_origin: host_origin.clone(),
@@ -884,21 +985,74 @@ impl MlsBridgePort for LiveMlsBridgePort {
                         req_cloned.workspace_did
                     )
                 })?;
+            let _ = u.set_channel_od1c_enabled(&dto.conversation_id, od1c_mode);
+            if od1c_mode && dto.invite_secret.is_some() {
+                if let Ok(stripped) = ws_client.strip_channel_invite_secret(
+                    &req_cloned.workspace_did,
+                    &host_origin,
+                    &host_did,
+                    &dto.space_uri,
+                    &dto.rkey,
+                ) {
+                    dto = stripped;
+                }
+            }
             Ok((dto, host_origin, host_did))
         })
         .await
         .context("join create_workspace_channel task")??;
 
-        // Auto-join the other 4 local personas via the open channel invite link so local
-        // multi-persona sends and Partridge archiving work immediately.
-        if let (Some(invite_link_id), Some(invite_secret)) =
-            (dto.invite_link_id.clone(), dto.invite_secret.clone())
-        {
-            for (&kind, sess) in &self.sessions {
-                if kind == PersonaKind::Ctl {
-                    continue;
-                }
-                if let Some(u_peer) = sess.service.unified_client().await {
+        // Propagate OD-1C & Archive Indexer configuration across all 5 personas and auto-join
+        // the 4 non-`ctl` personas via EITHER OD-1C linkless delegation OR legacy OD-1A invite link.
+        let use_od1c_join =
+            od1c_mode || dto.invite_secret.is_none() || dto.invite_link_id.is_none();
+        for (&kind, sess) in &self.sessions {
+            if let Some(u_peer) = sess.service.unified_client().await {
+                let cid_cfg = dto.conversation_id.clone();
+                let idx_did_cfg = eff_idx_did.clone();
+                let idx_ep_cfg = eff_idx_ep.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = u_peer.set_channel_od1c_enabled(&cid_cfg, od1c_mode);
+                    if idx_did_cfg.is_some() || idx_ep_cfg.is_some() {
+                        let _ = u_peer.set_channel_archive_indexer_config(
+                            &cid_cfg,
+                            idx_did_cfg,
+                            idx_ep_cfg,
+                        );
+                    }
+                })
+                .await;
+            }
+            if kind == PersonaKind::Ctl {
+                continue;
+            }
+            if let Some(u_peer) = sess.service.unified_client().await {
+                if use_od1c_join {
+                    let input = JoinChannelOd1cInput {
+                        group_did: req.workspace_did.clone(),
+                        host_origin: host_origin.clone(),
+                        host_did: host_did.clone(),
+                        channel_space_uri: dto.space_uri.clone(),
+                        channel_rkey: dto.rkey.clone(),
+                        conversation_id: dto.conversation_id.clone(),
+                        sequencer_did: dto.sequencer_did.clone(),
+                        approval_required: false,
+                    };
+                    let res = tokio::task::spawn_blocking(move || {
+                        u_peer.workspace_client().join_channel_od1c(input)
+                    })
+                    .await;
+                    if let Err(e) = res {
+                        tracing::warn!(
+                            persona = kind.as_str(),
+                            convo_id = %dto.conversation_id,
+                            error = %e,
+                            "local persona join_channel_od1c task failed"
+                        );
+                    }
+                } else if let (Some(invite_link_id), Some(invite_secret)) =
+                    (dto.invite_link_id.clone(), dto.invite_secret.clone())
+                {
                     let input = JoinChannelInput {
                         group_did: req.workspace_did.clone(),
                         host_origin: host_origin.clone(),
@@ -907,8 +1061,8 @@ impl MlsBridgePort for LiveMlsBridgePort {
                         channel_rkey: dto.rkey.clone(),
                         conversation_id: dto.conversation_id.clone(),
                         sequencer_did: dto.sequencer_did.clone(),
-                        invite_link_id: invite_link_id.clone(),
-                        invite_secret: invite_secret.clone(),
+                        invite_link_id,
+                        invite_secret,
                     };
                     let res = tokio::task::spawn_blocking(move || {
                         u_peer.workspace_client().join_channel(input)
@@ -924,19 +1078,19 @@ impl MlsBridgePort for LiveMlsBridgePort {
                     }
                 }
             }
-            let _ = ctl_sess
+        }
+        let _ = ctl_sess
+            .service
+            .sync_and_join_welcome_unified(&dto.conversation_id)
+            .await;
+        for (&kind, sess) in &self.sessions {
+            if kind == PersonaKind::Ctl {
+                continue;
+            }
+            let _ = sess
                 .service
                 .sync_and_join_welcome_unified(&dto.conversation_id)
                 .await;
-            for (&kind, sess) in &self.sessions {
-                if kind == PersonaKind::Ctl {
-                    continue;
-                }
-                let _ = sess
-                    .service
-                    .sync_and_join_welcome_unified(&dto.conversation_id)
-                    .await;
-            }
         }
 
         Ok(BoundWorkspaceChannel {
@@ -951,6 +1105,8 @@ impl MlsBridgePort for LiveMlsBridgePort {
             binding_status: format_binding_status(&dto.binding_status),
             muted: req.muted,
             members: req.member_dids.clone(),
+            od1c_enabled: od1c_mode,
+            archive_indexer_did: eff_idx_did,
         })
     }
 
@@ -1063,17 +1219,24 @@ impl MlsBridgePort for LiveMlsBridgePort {
                     (false, false, 0, false, "disabled".to_string())
                 };
 
-            let (ws_state, platform_alerts, last_sync_at, last_flush_at, recent_flush_errors) =
-                match sess.telemetry.lock() {
-                    Ok(t) => (
-                        t.ws_state.clone(),
-                        t.platform_alerts.iter().cloned().collect(),
-                        t.last_sync_at,
-                        t.last_flush_at,
-                        t.recent_flush_errors.iter().cloned().collect(),
-                    ),
-                    Err(_) => ("unknown".to_string(), Vec::new(), None, None, Vec::new()),
-                };
+            let (
+                ws_state,
+                platform_alerts,
+                last_sync_at,
+                last_flush_at,
+                recent_flush_errors,
+                v2_channel_batches_flushed,
+            ) = match sess.telemetry.lock() {
+                Ok(t) => (
+                    t.ws_state.clone(),
+                    t.platform_alerts.iter().cloned().collect(),
+                    t.last_sync_at,
+                    t.last_flush_at,
+                    t.recent_flush_errors.iter().cloned().collect(),
+                    t.v2_channel_batches_flushed,
+                ),
+                Err(_) => ("unknown".to_string(), Vec::new(), None, None, Vec::new(), 0),
+            };
 
             out.push(PersonaHealthSnapshot {
                 persona: sess.kind,
@@ -1093,6 +1256,7 @@ impl MlsBridgePort for LiveMlsBridgePort {
                     has_recovery_code,
                     last_flush_at,
                     recent_flush_errors,
+                    v2_channel_batches_flushed,
                 },
             });
         }
@@ -1153,30 +1317,56 @@ impl MlsBridgePort for LiveMlsBridgePort {
                 .map(|q| q.iter().cloned().collect())
                 .unwrap_or_default();
 
-            let (conversation_kind, workspace_did, channel_space_uri, channel_rkey, binding_status) =
-                if let Some(ref u) = unified_ctl {
-                    let u_clone = Arc::clone(u);
-                    let cid = convo.conversation_id.clone();
-                    match tokio::task::spawn_blocking(move || u_clone.workspace_binding_info(&cid))
-                        .await
-                        .ok()
-                        .flatten()
-                    {
-                        Some(binding) => (
-                            Some("channel".to_string()),
-                            Some(binding.group_did),
-                            Some(binding.channel_space_uri),
-                            Some(binding.channel_rkey),
-                            // Local `GroupMetadataV1.workspace_binding` alone is NOT two-way Space
-                            // verification; leave `None` so persisted Space-verified `room.binding_status`
-                            // (including `unverified`, `channel_unlinked`, `host_unreachable`) surfaces truthfully.
-                            None,
-                        ),
-                        None => (Some("group".to_string()), None, None, None, None),
-                    }
-                } else {
-                    (None, None, None, None, None)
-                };
+            let (
+                conversation_kind,
+                workspace_did,
+                channel_space_uri,
+                channel_rkey,
+                binding_status,
+                od1c_enabled,
+                auth_outage_active,
+            ) = if let Some(ref u) = unified_ctl {
+                let u_clone = Arc::clone(u);
+                let cid = convo.conversation_id.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let binding = u_clone.workspace_binding_info(&cid);
+                    let od1c = u_clone.is_channel_od1c_enabled(&cid).unwrap_or(false)
+                        || u_clone.is_od1c_enforcement_enabled().unwrap_or(false);
+                    let outage_active = u_clone
+                        .get_channel_auth_outage_state(&cid)
+                        .map(|o| o.active)
+                        .unwrap_or(false);
+                    (binding, od1c, outage_active)
+                })
+                .await
+                .ok()
+                {
+                    Some((Some(binding), od1c, outage_active)) => (
+                        Some("channel".to_string()),
+                        Some(binding.group_did),
+                        Some(binding.channel_space_uri),
+                        Some(binding.channel_rkey),
+                        // Local `GroupMetadataV1.workspace_binding` alone is NOT two-way Space
+                        // verification; leave `None` so persisted Space-verified `room.binding_status`
+                        // (including `unverified`, `channel_unlinked`, `host_unreachable`) surfaces truthfully.
+                        None,
+                        od1c,
+                        outage_active,
+                    ),
+                    Some((None, _, _)) => (
+                        Some("group".to_string()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        false,
+                    ),
+                    None => (None, None, None, None, None, false, false),
+                }
+            } else {
+                (None, None, None, None, None, false, false)
+            };
 
             snapshots.push(ConvoInspectSnapshot {
                 convo_id: convo.conversation_id,
@@ -1197,6 +1387,8 @@ impl MlsBridgePort for LiveMlsBridgePort {
                 channel_space_uri,
                 channel_rkey,
                 binding_status,
+                od1c_enabled,
+                auth_outage_active,
             });
         }
         snapshots
@@ -1249,6 +1441,69 @@ impl MlsBridgePort for LiveMlsBridgePort {
         }
 
         rx
+    }
+
+    async fn configure_workspace_mode(
+        &self,
+        od1c_enabled: bool,
+        archive_indexer_did: Option<&str>,
+        archive_indexer_endpoint: Option<&str>,
+    ) -> Result<()> {
+        *self.workspace_od1c.lock().unwrap() = od1c_enabled;
+        *self.archive_indexer_did.lock().unwrap() = archive_indexer_did.map(ToString::to_string);
+        *self.archive_indexer_endpoint.lock().unwrap() =
+            archive_indexer_endpoint.map(ToString::to_string);
+        for sess in self.sessions.values() {
+            if let Some(u) = sess.service.unified_client().await {
+                let _ = tokio::task::spawn_blocking(move || {
+                    u.set_od1c_enforcement_enabled(od1c_enabled)
+                })
+                .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn flush_channel_archive_v2(
+        &self,
+        persona: PersonaKind,
+        convo_id: &str,
+    ) -> Result<Option<ChannelArchiveFlushReport>> {
+        let sess = self.session(persona)?;
+        let Some(u) = sess.service.unified_client().await else {
+            return Ok(None);
+        };
+        let cid = convo_id.to_string();
+        let report = tokio::task::spawn_blocking(move || -> Result<ChannelArchiveFlushReport> {
+            let rep = u.flush_channel_archive_v2(&cid)?;
+            let _ = u.flush_channel_keyring_to_mailbox(&cid, false);
+            Ok(rep)
+        })
+        .await
+        .context("join flush_channel_archive_v2")??;
+        let pushed = u64::from(report.batches_pushed_to_indexer + report.batches_written_to_shard);
+        if pushed > 0 {
+            if let Ok(mut tel) = sess.telemetry.lock() {
+                tel.v2_channel_batches_flushed =
+                    tel.v2_channel_batches_flushed.saturating_add(pushed);
+                tel.last_flush_at = Some(chrono::Utc::now().timestamp());
+            }
+        }
+        Ok(Some(report))
+    }
+
+    async fn collect_channel_auth_outages(&self) -> Vec<ChannelAuthOutageState> {
+        let Some(ctl_sess) = self.sessions.get(&PersonaKind::Ctl) else {
+            return Vec::new();
+        };
+        let Some(u) = ctl_sess.service.unified_client().await else {
+            return Vec::new();
+        };
+        tokio::task::spawn_blocking(move || {
+            u.list_active_channel_auth_outages().unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
     }
 }
 
@@ -1695,6 +1950,8 @@ pub struct MockCreatedWorkspaceChannel {
     pub binding_status: String,
     pub muted: bool,
     pub member_dids: Vec<String>,
+    pub od1c_enabled: bool,
+    pub archive_indexer_did: Option<String>,
 }
 
 struct MockInner {
@@ -1712,6 +1969,11 @@ struct MockInner {
     epoch_by_convo: HashMap<String, u64>,
     members_by_convo: HashMap<String, Vec<String>>,
     topic_by_convo: HashMap<String, String>,
+    workspace_od1c: bool,
+    archive_indexer_did: Option<String>,
+    archive_indexer_endpoint: Option<String>,
+    v2_flushes: Vec<(PersonaKind, String)>,
+    auth_outages: Vec<ChannelAuthOutageState>,
     ingress_tx: Option<mpsc::Sender<InboundMlsEvent>>,
     ingress_rx: Option<mpsc::Receiver<InboundMlsEvent>>,
 }
@@ -1743,6 +2005,11 @@ impl MockMlsBridgePort {
                 epoch_by_convo: HashMap::new(),
                 members_by_convo: HashMap::new(),
                 topic_by_convo: HashMap::new(),
+                workspace_od1c: false,
+                archive_indexer_did: None,
+                archive_indexer_endpoint: None,
+                v2_flushes: Vec::new(),
+                auth_outages: Vec::new(),
                 ingress_tx: Some(tx),
                 ingress_rx: Some(rx),
             }),
@@ -1807,8 +2074,26 @@ impl MockMlsBridgePort {
                 binding_status: String::new(),
                 muted: false,
                 members: Vec::new(),
+                od1c_enabled: false,
+                archive_indexer_did: None,
             },
         );
+    }
+
+    pub fn v2_channel_flushes(&self) -> Vec<(PersonaKind, String)> {
+        self.inner.lock().unwrap().v2_flushes.clone()
+    }
+
+    pub fn set_channel_auth_outages(&self, outages: Vec<ChannelAuthOutageState>) {
+        self.inner.lock().unwrap().auth_outages = outages;
+    }
+
+    pub fn is_workspace_od1c_enabled(&self) -> bool {
+        self.inner.lock().unwrap().workspace_od1c
+    }
+
+    pub fn configured_archive_indexer_did(&self) -> Option<String> {
+        self.inner.lock().unwrap().archive_indexer_did.clone()
     }
 
     pub fn bootstrapped_workspaces(&self) -> Vec<BootstrappedWorkspaceInfo> {
@@ -1956,6 +2241,8 @@ impl MlsBridgePort for MockMlsBridgePort {
             categories: resolved_categories,
             existing_channels,
             member_roles: member_roles.to_vec(),
+            od1c_enabled: g.workspace_od1c,
+            archive_indexer_did: g.archive_indexer_did.clone(),
         };
         g.bootstrapped_workspaces.push(info.clone());
         Ok(info)
@@ -1971,6 +2258,11 @@ impl MlsBridgePort for MockMlsBridgePort {
         let bare = req.name.trim_start_matches('#').to_string();
         let channel_rkey = format!("3lch{idx:04}");
         let channel_space_uri = channels_space_uri(&req.workspace_did, DEFAULT_CHANNELS_SKEY);
+        let eff_od1c = req.od1c_enabled || g.workspace_od1c;
+        let eff_indexer_did = req
+            .archive_indexer_did
+            .clone()
+            .or_else(|| g.archive_indexer_did.clone());
         let bound = BoundWorkspaceChannel {
             convo_id: convo_id.clone(),
             workspace_did: req.workspace_did.clone(),
@@ -1983,6 +2275,8 @@ impl MlsBridgePort for MockMlsBridgePort {
             binding_status: "verified".to_string(),
             muted: req.muted,
             members: req.member_dids.clone(),
+            od1c_enabled: eff_od1c,
+            archive_indexer_did: eff_indexer_did.clone(),
         };
         g.created_channels.push(MockCreatedWorkspaceChannel {
             convo_id: convo_id.clone(),
@@ -1997,6 +2291,8 @@ impl MlsBridgePort for MockMlsBridgePort {
             binding_status: "verified".to_string(),
             muted: req.muted,
             member_dids: req.member_dids.clone(),
+            od1c_enabled: eff_od1c,
+            archive_indexer_did: eff_indexer_did,
         });
         g.topic_by_convo
             .insert(convo_id.clone(), format!("#{bare}"));
@@ -2098,6 +2394,11 @@ impl MlsBridgePort for MockMlsBridgePort {
                     has_recovery_code: true,
                     last_flush_at: Some(now),
                     recent_flush_errors: Vec::new(),
+                    v2_channel_batches_flushed: g
+                        .v2_flushes
+                        .iter()
+                        .filter(|(p, _)| *p == kind)
+                        .count() as u64,
                 },
             })
             .collect()
@@ -2147,6 +2448,13 @@ impl MlsBridgePort for MockMlsBridgePort {
                 binding_status: ws_binding
                     .map(|b| b.binding_status.clone())
                     .filter(|s| !s.is_empty()),
+                od1c_enabled: ws_binding.is_some_and(|b| b.od1c_enabled),
+                auth_outage_active: ws_binding.is_some_and(|b| {
+                    g.auth_outages.iter().any(|o| {
+                        o.active
+                            && o.channel_space_uri.as_deref() == Some(b.channel_space_uri.as_str())
+                    })
+                }),
             });
         }
         out
@@ -2159,6 +2467,57 @@ impl MlsBridgePort for MockMlsBridgePort {
             g.ingress_tx = Some(tx);
             rx
         })
+    }
+
+    async fn configure_workspace_mode(
+        &self,
+        od1c_enabled: bool,
+        archive_indexer_did: Option<&str>,
+        archive_indexer_endpoint: Option<&str>,
+    ) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        g.workspace_od1c = od1c_enabled;
+        g.archive_indexer_did = archive_indexer_did.map(ToString::to_string);
+        g.archive_indexer_endpoint = archive_indexer_endpoint.map(ToString::to_string);
+        Ok(())
+    }
+
+    async fn flush_channel_archive_v2(
+        &self,
+        persona: PersonaKind,
+        convo_id: &str,
+    ) -> Result<Option<ChannelArchiveFlushReport>> {
+        let mut g = self.inner.lock().unwrap();
+        g.v2_flushes.push((persona, convo_id.to_string()));
+        let pushed = if g.archive_indexer_did.is_some() {
+            1
+        } else {
+            0
+        };
+        Ok(Some(ChannelArchiveFlushReport {
+            conversation_id: convo_id.to_string(),
+            generation: 1,
+            era_id: 0,
+            batches_written_to_shard: 1,
+            batches_pushed_to_indexer: pushed,
+            items_archived: 1,
+            witness_items_archived: 0,
+            era_link_published: false,
+            capability_registered: false,
+            keyring_entries_flushed: 0,
+            mek_records_written: 0,
+        }))
+    }
+
+    async fn collect_channel_auth_outages(&self) -> Vec<ChannelAuthOutageState> {
+        self.inner
+            .lock()
+            .unwrap()
+            .auth_outages
+            .iter()
+            .filter(|o| o.active)
+            .cloned()
+            .collect()
     }
 }
 

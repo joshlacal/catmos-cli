@@ -1645,7 +1645,7 @@ impl Default for CliPlatformTransport {
 }
 
 #[cfg(test)]
-fn mock_did_p256_secret(did: &str) -> atproto_spaces::kem::P256SecretKey {
+pub(crate) fn mock_did_p256_secret(did: &str) -> atproto_spaces::kem::P256SecretKey {
     use sha2::{Digest as _, Sha256};
     for attempt in 0u32..128 {
         let mut hash = Sha256::new();
@@ -1660,7 +1660,7 @@ fn mock_did_p256_secret(did: &str) -> atproto_spaces::kem::P256SecretKey {
 }
 
 #[cfg(test)]
-fn mock_did_doc_with_atproto_key(did: &str, pds: &str) -> serde_json::Value {
+pub(crate) fn mock_did_doc_with_atproto_key(did: &str, pds: &str) -> serde_json::Value {
     let multibase =
         atproto_spaces::kem::encode_p256_did_key(&mock_did_p256_secret(did).public_key())
             .strip_prefix("did:key:")
@@ -1683,7 +1683,9 @@ fn mock_did_doc_with_atproto_key(did: &str, pds: &str) -> serde_json::Value {
 }
 
 #[cfg(test)]
-fn mock_record_cid_and_dagcbor(val: &serde_json::Value) -> Result<(String, Vec<u8>), MLSError> {
+pub(crate) fn mock_record_cid_and_dagcbor(
+    val: &serde_json::Value,
+) -> Result<(String, Vec<u8>), MLSError> {
     let (cid, dagcbor) =
         catbird_mls::labyrinth::repo_proof::encode_atproto_json_record_dagcbor(val)
             .map_err(|e| MLSError::Internal(format!("encode mock DAG-CBOR record: {e}")))?;
@@ -2583,6 +2585,198 @@ impl CliUnifiedMlsClient {
         conversation_id: &str,
     ) -> anyhow::Result<Vec<catbird_mls::ChannelRosterLeaf>> {
         Ok(self.sdk.list_dormant_channel_leaves(conversation_id)?)
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 3 Partridge v2 O(1) Channel Archives, 1-Request Scrollback & Eras
+    // -----------------------------------------------------------------------
+
+    /// Read a channel's deterministic Partridge v2 archive era state.
+    pub fn get_channel_era_state(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<catbird_mls::ChannelEraStateDto> {
+        Ok(self.sdk.get_channel_era_state(conversation_id)?)
+    }
+
+    /// Read a channel's Partridge v2 `historyVisibility` (`shared` | `rollingDays` | `fromJoin`).
+    pub fn get_channel_history_visibility(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<catbird_mls::ChannelHistoryVisibilityDto> {
+        Ok(self.sdk.get_channel_history_visibility(conversation_id)?)
+    }
+
+    /// Update a channel's local Partridge v2 `historyVisibility`.
+    pub fn set_channel_history_visibility(
+        &self,
+        conversation_id: &str,
+        visibility: catbird_mls::ChannelHistoryVisibilityDto,
+    ) -> anyhow::Result<catbird_mls::ChannelEraStateDto> {
+        Ok(self
+            .sdk
+            .set_channel_history_visibility(conversation_id, visibility)?)
+    }
+
+    /// Configure the standalone Partridge v2 Archive Indexer target for `conversation_id`.
+    pub fn set_channel_archive_indexer_config(
+        &self,
+        conversation_id: &str,
+        archive_indexer_did: Option<String>,
+        archive_indexer_endpoint: Option<String>,
+    ) -> anyhow::Result<()> {
+        Ok(self.sdk.set_channel_archive_indexer_config(
+            conversation_id,
+            archive_indexer_did,
+            archive_indexer_endpoint,
+        )?)
+    }
+
+    /// Read the configured standalone Archive Indexer target for `conversation_id`.
+    pub fn get_channel_archive_indexer_config(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<catbird_mls::ChannelArchiveIndexerConfig> {
+        Ok(self
+            .sdk
+            .get_channel_archive_indexer_config(conversation_id)?)
+    }
+
+    /// Trigger an explicit signed `eraRoll: true` commit for `conversation_id`.
+    pub fn request_channel_era_roll(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<catbird_mls::ChannelEraStateDto> {
+        Ok(self.sdk.request_channel_era_roll(conversation_id)?)
+    }
+
+    /// Flush pending Partridge v2 channel archive batches to per-era owner shards + Archive Indexer.
+    pub fn flush_channel_archive_v2(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<catbird_mls::ChannelArchiveFlushReport> {
+        Ok(self.sdk.flush_channel_archive_v2(conversation_id)?)
+    }
+
+    /// Flush sharded `blue.catbird.partridge.channelKeyring` records to `OwnerMailbox`.
+    pub fn flush_channel_keyring_to_mailbox(
+        &self,
+        conversation_id: &str,
+        force: bool,
+    ) -> anyhow::Result<u32> {
+        Ok(self
+            .sdk
+            .flush_channel_keyring_to_mailbox(conversation_id, force)?)
+    }
+
+    /// Restore sharded `blue.catbird.partridge.channelKeyring` records from `OwnerMailbox`.
+    pub fn restore_channel_keyring_from_mailbox(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<u32> {
+        Ok(self
+            .sdk
+            .restore_channel_keyring_from_mailbox(conversation_id)?)
+    }
+
+    /// Fetch 1 page of verified Partridge v2 channel scrollback (1-request Archive Indexer path
+    /// with transparent per-era owner shard fallback).
+    pub fn fetch_channel_scrollback_page(
+        &self,
+        conversation_id: &str,
+        before_seq: Option<u64>,
+        after_seq: Option<u64>,
+        era_id: Option<u64>,
+        limit: Option<u32>,
+    ) -> anyhow::Result<catbird_mls::ChannelScrollbackPage> {
+        Ok(self.sdk.fetch_channel_scrollback_page(
+            conversation_id,
+            before_seq,
+            after_seq,
+            era_id,
+            limit,
+        )?)
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 4 OD-1C Delegation-Token Enforcement & Outage Signaling
+    // -----------------------------------------------------------------------
+
+    /// Enable or disable global `OD-1C` delegation-token enforcement on this client.
+    pub fn set_od1c_enforcement_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        Ok(self.sdk.set_od1c_enforcement_enabled(enabled)?)
+    }
+
+    /// Returns whether global `OD-1C` delegation-token enforcement is enabled on this client.
+    pub fn is_od1c_enforcement_enabled(&self) -> anyhow::Result<bool> {
+        Ok(self.sdk.is_od1c_enforcement_enabled()?)
+    }
+
+    /// Enable or disable per-channel `OD-1C` enforcement for `conversation_id`.
+    pub fn set_channel_od1c_enabled(
+        &self,
+        conversation_id: &str,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
+        Ok(self
+            .sdk
+            .set_channel_od1c_enabled(conversation_id, enabled)?)
+    }
+
+    /// Returns whether `OD-1C` enforcement is enabled for `conversation_id`.
+    pub fn is_channel_od1c_enabled(&self, conversation_id: &str) -> anyhow::Result<bool> {
+        Ok(self.sdk.is_channel_od1c_enabled(conversation_id)?)
+    }
+
+    /// Admin-signed `setWorkspaceBinding` transition registering `(groupDid, channelSpaceUri)`.
+    pub fn set_workspace_binding(
+        &self,
+        conversation_id: &str,
+        binding: catbird_mls::WorkspaceBinding,
+    ) -> anyhow::Result<catbird_mls::SetWorkspaceBindingResult> {
+        Ok(self.sdk.set_workspace_binding(conversation_id, binding)?)
+    }
+
+    /// Linkless OD-1C channel admission or `approvalRequired` knock without static `inviteSecret`.
+    pub fn join_channel_with_delegation(
+        &self,
+        input: catbird_mls::JoinChannelOd1cInput,
+    ) -> anyhow::Result<RedeemInviteLinkResult> {
+        Ok(self.sdk.join_channel_with_delegation(input)?)
+    }
+
+    /// Mint a single-use `com.atproto.space.getDelegationToken` JWT for `channel_space_uri`.
+    pub fn mint_channel_delegation_token(
+        &self,
+        channel_space_uri: &str,
+        group_did: &str,
+    ) -> anyhow::Result<String> {
+        Ok(self
+            .sdk
+            .mint_channel_delegation_token(channel_space_uri, group_did)?)
+    }
+
+    /// Read non-blocking Policy B stale-allow outage banner state for `conversation_id`.
+    pub fn get_channel_auth_outage_state(
+        &self,
+        conversation_id: &str,
+    ) -> anyhow::Result<catbird_mls::ChannelAuthOutageState> {
+        Ok(self.sdk.get_channel_auth_outage_state(conversation_id)?)
+    }
+
+    /// Read non-blocking Policy B stale-allow outage banner state for `channel_space_uri`.
+    pub fn get_space_auth_outage_state(
+        &self,
+        channel_space_uri: &str,
+    ) -> anyhow::Result<catbird_mls::ChannelAuthOutageState> {
+        Ok(self.sdk.get_space_auth_outage_state(channel_space_uri)?)
+    }
+
+    /// List all currently active Policy B stale-allow outages across workspace Spaces.
+    pub fn list_active_channel_auth_outages(
+        &self,
+    ) -> anyhow::Result<Vec<catbird_mls::ChannelAuthOutageState>> {
+        Ok(self.sdk.list_active_channel_auth_outages()?)
     }
 }
 
