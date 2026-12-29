@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(unix)]
 
 //! End-to-end integration suite for `catmos bridge` + real isolated `ctl` daemon + live `catmos mcp`.
 //!
@@ -27,23 +28,20 @@ const STRANGER_DID: &str = "did:plc:strangere2e9999999999999";
 const OWL_DID: &str = "did:plc:5vtpgjdbz33ucgqoqmrlxsnf";
 
 fn find_ctl_bin() -> PathBuf {
-    if let Ok(explicit) = std::env::var("CTL_BIN") {
+    if let Some(explicit) = std::env::var_os("CTL_BIN") {
         let p = PathBuf::from(explicit);
-        if p.exists() {
-            return p;
+        assert!(p.is_file(), "CTL_BIN must point to a real CTL executable");
+        return p;
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join("ctl");
+            if p.is_file() {
+                return p;
+            }
         }
     }
-    let candidates = [
-        PathBuf::from("/Users/joshlacalamito/Developer/ctl/target/release/ctl"),
-        PathBuf::from("/Users/joshlacalamito/Developer/ctl/target/debug/ctl"),
-        dirs::home_dir().unwrap_or_default().join(".cargo/bin/ctl"),
-    ];
-    for c in candidates {
-        if c.exists() {
-            return c;
-        }
-    }
-    panic!("could not locate `ctl` binary for isolated bridge_e2e tests");
+    panic!("could not locate real ctl binary; set CTL_BIN for isolated bridge_e2e tests");
 }
 
 struct IsolatedCtlDaemon {

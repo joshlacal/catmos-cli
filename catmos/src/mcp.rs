@@ -13,6 +13,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -31,7 +32,9 @@ pub const SUPPORTED_MCP_VERSIONS: &[&str] = &[
 /// Exact set of allowed read-only tool names.
 pub const READONLY_TOOL_NAMES: &[&str] = &["mls_health", "partridge_status", "mls_inspect_convo"];
 
+#[cfg(unix)]
 const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Read-only IPC request sent from `catmos mcp` to `catmos bridge` over `bridge.sock`.

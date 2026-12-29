@@ -100,6 +100,20 @@ def smoke(binary):
         raise ValueError("Packaged CLI did not refuse the legacy fixture")
     if (legacy / "native-chat").exists() or marker.read_bytes() != b"designated legacy fixture":
         raise ValueError("Legacy profile changed")
+    if os.name == "nt":
+        # The bridge requires CTL's Unix socket. The portable CLI must still
+        # package, and an unsupported bridge must refuse without creating state.
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "missing-config.toml"
+            socket = Path(directory) / "missing-ctl.sock"
+            refusal = subprocess.run(
+                [binary, "bridge", "--config", config, "--ctl-socket", socket],
+                text=True, capture_output=True, check=False,
+            )
+            if not refusal.returncode or "catmos bridge requires a Unix host" not in refusal.stderr:
+                raise ValueError("Windows bridge did not fail closed")
+            if any(Path(directory).iterdir()):
+                raise ValueError("Unsupported Windows bridge created state")
 
 
 def package():

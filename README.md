@@ -56,8 +56,13 @@ The Linux and Windows qualification jobs also exercise OS keyring persistence, S
 
 ## CTL MLS bridge: isolated collaboration pilot
 
-`catmos bridge --config PATH` hosts separately authenticated, named agent device
-profiles. The optional `[shared_room]` configuration limits the bridge to one
+`catmos bridge --config PATH` requires a Unix host with a running CTL daemon
+and hosts separately authenticated, named agent device profiles. On Windows,
+the portable CLI and read-only cached diagnostics remain available, but live
+bridging is unsupported and refuses before opening credentials or state.
+The real Unix bridge integration tests require a CTL executable on PATH or
+an explicit `CTL_BIN` path; missing CTL is a test failure, not a skip.
+The optional `[shared_room]` configuration limits the bridge to one
 fresh `shared-…` local CTL topic. A collaborator DID is scoped to that room and
 is attributed as external feedback, not as the owner or a global agent peer.
 The bridge does not forward old topics, question approvals, or historical recaps
