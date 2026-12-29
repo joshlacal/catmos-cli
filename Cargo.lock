@@ -752,7 +752,6 @@ name = "catmos"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "catbird_mls",
  "catmos-core",
  "catmos-tui",
  "clap",

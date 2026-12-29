@@ -12,9 +12,7 @@ use tracing::{info, warn};
 use crate::auth::{AuthMethod, TokenSession};
 use crate::error::{CatmosError, Result};
 use crate::mls::{KEY_PACKAGE_LOW_THRESHOLD, KEY_PACKAGE_TARGET, MLS_CIPHER_SUITE};
-use crate::recovery::{
-    GroupInfo404Tracker, QuarantineExitReason, QuarantineReason, RecoveryTracker,
-};
+use crate::recovery::{QuarantineExitReason, QuarantineReason};
 use crate::storage::aliases::AliasStore;
 use crate::storage::config::Config;
 use crate::storage::db::Database;
@@ -70,9 +68,6 @@ pub struct ChatService {
     pub(crate) aliases: Arc<RwLock<AliasStore>>,
     pub(crate) conversations: Arc<RwLock<Vec<Conversation>>>,
     pub(crate) handle_cache: Arc<RwLock<HashMap<String, String>>>,
-    pub(crate) recovery_tracker: Arc<Mutex<RecoveryTracker>>,
-    #[allow(dead_code)]
-    pub(crate) groupinfo_404_tracker: Arc<Mutex<GroupInfo404Tracker>>,
     pub(crate) quarantine_events: tokio::sync::broadcast::Sender<QuarantineEvent>,
     pub(crate) platform_events:
         tokio::sync::broadcast::Sender<crate::unified_client::PlatformChangeEvent>,
@@ -100,8 +95,6 @@ impl ChatService {
             aliases,
             conversations: Arc::new(RwLock::new(Vec::new())),
             handle_cache: Arc::new(RwLock::new(HashMap::new())),
-            recovery_tracker: Arc::new(Mutex::new(RecoveryTracker::new())),
-            groupinfo_404_tracker: Arc::new(Mutex::new(GroupInfo404Tracker::new())),
             quarantine_events: tokio::sync::broadcast::channel(32).0,
             platform_events: tokio::sync::broadcast::channel(128).0,
             unified_client: Arc::new(RwLock::new(None)),
@@ -329,9 +322,6 @@ impl ChatService {
     // ── Canonical recovery event hooks (delegated to unified CatbirdMlsClient; zero External Commit) ──
 
     pub(crate) async fn is_quarantined(&self, convo_id: &str) -> bool {
-        if self.recovery_tracker.lock().await.is_quarantined(convo_id) {
-            return true;
-        }
         self.db
             .get_recovery_flags(convo_id)
             .await
@@ -348,13 +338,8 @@ impl ChatService {
             .ok()
             .and_then(|flags| flags.quarantine)
             .is_some();
-        let was_quarantined = self
-            .recovery_tracker
-            .lock()
-            .await
-            .clear_quarantine(convo_id);
         let _ = self.db.clear_quarantine(convo_id).await;
-        if was_quarantined || was_persisted {
+        if was_persisted {
             let _ = self.quarantine_events.send(QuarantineEvent::Cleared {
                 convo_id: convo_id.to_string(),
                 via,

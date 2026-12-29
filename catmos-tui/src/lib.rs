@@ -2508,4 +2508,112 @@ mod tui_event_tests {
         html.push_str("</pre></body></html>");
         std::fs::write(out, html).expect("write synthetic terminal preview");
     }
+
+    #[tokio::test]
+    async fn sidebar_renders_printable_avatar_placeholder_on_kitty_terminal() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl EnvGuard {
+            fn set(key: &'static str, val: &str) -> Self {
+                let prev = std::env::var_os(key);
+                std::env::set_var(key, val);
+                Self { key, prev }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let _term_guard = EnvGuard::set("TERM", "xterm-kitty");
+        let _kitty_guard = EnvGuard::set("KITTY_WINDOW_ID", "1");
+
+        let suffix = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-avatar-test-{}-{suffix}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir test root");
+
+        let db = Arc::new(
+            Database::open(
+                &root.join("tui-avatar-test.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .expect("open db"),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: "did:plc:z72i7hdynmk6r22z27h6tvur".to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock-session".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+
+        let mut convo = sample_convo("avatar-room");
+        convo.description = None;
+        // Synthetic PNG header bytes -> base64 "iVBORw0KGgo=".
+        convo.avatar_bytes = Some(vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        convo.avatar_content_type = Some("image/png".to_string());
+
+        #[cfg(feature = "terminal-images")]
+        {
+            assert_eq!(
+                widgets::avatar::detect_protocol(),
+                widgets::avatar::AvatarProtocol::Kitty
+            );
+            let raw_inline = widgets::avatar::render_inline(
+                convo.avatar_bytes.as_deref(),
+                convo.avatar_content_type.as_deref(),
+            )
+            .expect("render_inline should emit Kitty command in Kitty environment");
+            assert!(
+                raw_inline.starts_with("\x1b_Ga=T,f=100,m=0;"),
+                "expected Kitty graphics command from render_inline, got: {raw_inline:?}"
+            );
+            assert!(
+                raw_inline.contains("iVBORw0KGgo="),
+                "expected base64 payload in render_inline output"
+            );
+        }
+
+        let mut app = App::new(service, true, false);
+        app.conversations = vec![convo];
+
+        let rendered = screen_text(&app);
+        assert!(
+            rendered.contains("[avatar image/png]"),
+            "sidebar should render legible printable placeholder, got:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("\x1b_G")
+                && !rendered.contains("_Ga=T")
+                && !rendered.contains("a=T,f=100")
+                && !rendered.contains("iVBORw0KGgo="),
+            "sidebar must not leak Kitty graphics commands or base64 bytes, got:\n{rendered}"
+        );
+
+        // Empty avatar bytes should not render a stale placeholder.
+        app.conversations[0].avatar_bytes = Some(Vec::new());
+        let rendered_empty = screen_text(&app);
+        assert!(
+            !rendered_empty.contains("[avatar"),
+            "empty avatar bytes should not render placeholder"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
