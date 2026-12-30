@@ -96,7 +96,9 @@ impl CallbackState {
     }
 }
 
-const MAX_OAUTH_RESPONSE_BYTES: usize = 16 * 1024;
+#[cfg(test)]
+const MAX_OAUTH_RESPONSE_BYTES: usize =
+    crate::http_policy::ResponseSizeProfile::AuthControl.max_bytes();
 
 fn generate_browser_nonce() -> Result<String> {
     let mut bytes = [0_u8; 32];
@@ -112,8 +114,28 @@ fn build_login_url(
     redirect_to: &str,
     browser_nonce: &str,
 ) -> Result<Url> {
-    let mut url = Url::parse(&format!("{}/auth/login", nest_url.trim_end_matches('/')))
-        .map_err(|e| CatmosError::Network(format!("invalid Nest URL: {e}")))?;
+    build_login_url_with_policy(
+        nest_url,
+        handle,
+        redirect_to,
+        browser_nonce,
+        crate::http_policy::default_allow_loopback(),
+    )
+}
+
+fn build_login_url_with_policy(
+    nest_url: &str,
+    handle: &str,
+    redirect_to: &str,
+    browser_nonce: &str,
+    allow_loopback: bool,
+) -> Result<Url> {
+    let base = crate::http_policy::validate_endpoint_url(nest_url, allow_loopback)?;
+    let mut url = Url::parse(&format!(
+        "{}/auth/login",
+        base.as_str().trim_end_matches('/')
+    ))
+    .map_err(|e| CatmosError::Config(format!("invalid Nest URL: {e}")))?;
     url.query_pairs_mut()
         .append_pair("identifier", handle)
         .append_pair("client", "catmos")
@@ -123,37 +145,26 @@ fn build_login_url(
 }
 
 fn build_oauth_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(tokio::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| CatmosError::Network(format!("failed to build HTTP client: {e}")))
+    crate::http_policy::build_http_client(crate::http_policy::HttpClientProfile::AuthControl)
 }
 
-async fn read_bounded_response(mut response: reqwest::Response) -> Result<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_OAUTH_RESPONSE_BYTES as u64)
-    {
-        return Err(CatmosError::AuthFailed(
-            "OAuth response exceeded size limit".into(),
-        ));
-    }
-
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| CatmosError::Network(format!("failed to read OAuth exchange response: {e}")))?
-    {
-        if body.len().saturating_add(chunk.len()) > MAX_OAUTH_RESPONSE_BYTES {
-            return Err(CatmosError::AuthFailed(
-                "OAuth response exceeded size limit".into(),
-            ));
+async fn read_bounded_response(response: reqwest::Response) -> Result<Vec<u8>> {
+    crate::http_policy::read_bounded_bytes(
+        response,
+        crate::http_policy::ResponseSizeProfile::AuthControl,
+    )
+    .await
+    .map_err(|err| match err {
+        crate::http_policy::BoundedReadError::TooLarge { .. } => {
+            CatmosError::AuthFailed("OAuth response exceeded size limit".into())
         }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+        crate::http_policy::BoundedReadError::Transport(e) => {
+            CatmosError::Network(format!("failed to read OAuth exchange response: {e}"))
+        }
+        crate::http_policy::BoundedReadError::Json(e) => {
+            CatmosError::AuthFailed(format!("invalid OAuth response: {e}"))
+        }
+    })
 }
 
 async fn fetch_session_info(
@@ -161,8 +172,27 @@ async fn fetch_session_info(
     nest_url: &str,
     session_id: &str,
 ) -> Result<SessionResponse> {
+    fetch_session_info_with_policy(
+        http,
+        nest_url,
+        session_id,
+        crate::http_policy::default_allow_loopback(),
+    )
+    .await
+}
+
+async fn fetch_session_info_with_policy(
+    http: &reqwest::Client,
+    nest_url: &str,
+    session_id: &str,
+    allow_loopback: bool,
+) -> Result<SessionResponse> {
+    let base = crate::http_policy::validate_endpoint_url(nest_url, allow_loopback)?;
     let response = http
-        .get(format!("{}/auth/session", nest_url.trim_end_matches('/')))
+        .get(format!(
+            "{}/auth/session",
+            base.as_str().trim_end_matches('/')
+        ))
         .header("Cookie", format!("catbird_session={session_id}"))
         .send()
         .await
@@ -191,8 +221,31 @@ async fn redeem_exchange(
     code: &str,
     browser_nonce: &str,
 ) -> Result<String> {
+    redeem_exchange_with_policy(
+        http,
+        nest_url,
+        origin,
+        code,
+        browser_nonce,
+        crate::http_policy::default_allow_loopback(),
+    )
+    .await
+}
+
+async fn redeem_exchange_with_policy(
+    http: &reqwest::Client,
+    nest_url: &str,
+    origin: &str,
+    code: &str,
+    browser_nonce: &str,
+    allow_loopback: bool,
+) -> Result<String> {
+    let base = crate::http_policy::validate_endpoint_url(nest_url, allow_loopback)?;
     let response = http
-        .post(format!("{}/auth/exchange", nest_url.trim_end_matches('/')))
+        .post(format!(
+            "{}/auth/exchange",
+            base.as_str().trim_end_matches('/')
+        ))
         .header(reqwest::header::ORIGIN, origin)
         .json(&ExchangeRequest {
             code,
@@ -222,7 +275,11 @@ impl OAuthAuth {
     /// 3. Wait up to 2 minutes for the callback with an opaque exchange code
     /// 4. Redeem the code and locally retained nonce, then fetch session identity
     pub async fn login(handle: &str, nest_url: &str) -> Result<Self> {
-        let nest_url = nest_url.trim_end_matches('/');
+        let validated_nest = crate::http_policy::validate_endpoint_url(
+            nest_url,
+            crate::http_policy::default_allow_loopback(),
+        )?;
+        let nest_url = validated_nest.as_str().trim_end_matches('/');
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| CatmosError::Network(format!("failed to bind loopback listener: {e}")))?;
@@ -731,5 +788,72 @@ mod tests {
                 .contains("restored OAuth session DID mismatch"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn oauth_rejects_non_https_remote_and_non_http_schemes_before_network_or_open() {
+        for bad_url in [
+            "http://api.catbird.blue",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://api.catbird.blue",
+        ] {
+            let err = build_login_url(
+                bad_url,
+                "alice.test",
+                "http://127.0.0.1:49152/callback",
+                "nonce",
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, CatmosError::Config(_)),
+                "build_login_url should reject {bad_url}: {err}"
+            );
+
+            let login_err = OAuthAuth::login("alice.test", bad_url)
+                .await
+                .err()
+                .expect("login must reject unsafe nest_url");
+            assert!(
+                matches!(login_err, CatmosError::Config(_)),
+                "OAuthAuth::login should reject {bad_url}: {login_err}"
+            );
+
+            let client = build_oauth_http_client().unwrap();
+            let session_err = fetch_session_info_with_policy(&client, bad_url, "cookie", true)
+                .await
+                .unwrap_err();
+            assert!(matches!(session_err, CatmosError::Config(_)));
+
+            let exchange_err = redeem_exchange_with_policy(
+                &client,
+                bad_url,
+                "http://127.0.0.1:49152",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "nonce",
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(exchange_err, CatmosError::Config(_)));
+        }
+
+        // Loopback HTTP is rejected when allow_loopback=false and allowed when true.
+        assert!(build_login_url_with_policy(
+            "http://127.0.0.1:8080",
+            "alice.test",
+            "http://127.0.0.1:49152/callback",
+            "nonce",
+            false,
+        )
+        .is_err());
+        assert!(build_login_url_with_policy(
+            "http://127.0.0.1:8080",
+            "alice.test",
+            "http://127.0.0.1:49152/callback",
+            "nonce",
+            true,
+        )
+        .is_ok());
     }
 }

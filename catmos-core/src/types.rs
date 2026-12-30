@@ -66,7 +66,11 @@ pub enum MessageContent {
         emoji: String,
         action: ReactionAction,
     },
+    /// Locally-originated system notice (never constructed from peer-authored JSON).
     System(String),
+    /// Locally-recorded decryption failure / pre-join history boundary.
+    /// Cannot be constructed from peer-authored decrypted JSON payloads.
+    LocalDecryptionFailure,
     Unknown,
 }
 

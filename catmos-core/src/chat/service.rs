@@ -61,6 +61,8 @@ type ReadStateOverrideFn = dyn Fn(&str, u64) -> Result<crate::MailboxReadStateRe
 #[derive(Clone)]
 pub struct ChatService {
     pub(crate) http: reqwest::Client,
+    pub(crate) allow_loopback: bool,
+    pub(crate) max_response_bytes: usize,
     pub(crate) auth: AuthMethod,
     pub(crate) token_session: Option<TokenSession>,
     pub db: Arc<Database>,
@@ -79,15 +81,19 @@ pub struct ChatService {
 }
 
 impl ChatService {
-    pub fn new(
+    pub fn try_new(
         auth: AuthMethod,
         token_session: Option<TokenSession>,
         db: Arc<Database>,
         config: Config,
         aliases: Arc<RwLock<AliasStore>>,
-    ) -> Self {
-        Self {
-            http: reqwest::Client::new(),
+    ) -> Result<Self> {
+        let http =
+            crate::http_policy::build_http_client(crate::http_policy::HttpClientProfile::Xrpc)?;
+        Ok(Self {
+            http,
+            allow_loopback: crate::http_policy::default_allow_loopback(),
+            max_response_bytes: crate::http_policy::ResponseSizeProfile::Xrpc.max_bytes(),
             auth,
             token_session,
             db,
@@ -102,7 +108,34 @@ impl ChatService {
             read_state_override: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             resolve_list_conversations_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        }
+        })
+    }
+
+    pub fn new(
+        auth: AuthMethod,
+        token_session: Option<TokenSession>,
+        db: Arc<Database>,
+        config: Config,
+        aliases: Arc<RwLock<AliasStore>>,
+    ) -> Self {
+        Self::try_new(auth, token_session, db, config, aliases)
+            .expect("failed to construct hardened HTTP client")
+    }
+
+    pub fn with_allow_loopback(mut self, allow: bool) -> Self {
+        self.allow_loopback = allow;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes;
+        self
+    }
+
+    pub(crate) fn allow_loopback(&self) -> bool {
+        self.allow_loopback
+            || matches!(&self.auth, AuthMethod::Cab { auth, .. } if auth.allow_loopback())
     }
 
     pub async fn conversations(&self) -> Vec<Conversation> {
@@ -295,21 +328,44 @@ impl ChatService {
             .await?;
         let sdk = Arc::clone(unified.sdk());
         let cid = canonical_id.clone();
-        let mut rows = tokio::task::spawn_blocking(move || sdk.list_messages(&cid, None, limit))
-            .await
-            .map_err(|e| CatmosError::Other(format!("join unified list_messages: {e}")))?
-            .map_err(|e| CatmosError::Other(e.to_string()))?;
+        let mut rows = tokio::task::spawn_blocking(move || {
+            let rows = sdk.list_messages(&cid, None, limit)?;
+            let undecryptable_flags = sdk.db().read_tx(|tx| {
+                let mut flags = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    let key = format!(
+                        "native.undecryptable:{}:{}",
+                        row.conversation_id, row.message_id
+                    );
+                    flags.push(tx.get_labyrinth_state(&key)?.is_some());
+                }
+                Ok::<_, catbird_mls::MLSError>(flags)
+            })?;
+            Ok::<_, catbird_mls::MLSError>(
+                rows.into_iter()
+                    .zip(undecryptable_flags)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await
+        .map_err(|e| CatmosError::Other(format!("join unified list_messages: {e}")))?
+        .map_err(|e| CatmosError::Other(e.to_string()))?;
         rows.reverse();
 
         let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
+        for (row, is_local_decrypt_failure) in rows {
             let created_at = chrono::DateTime::from_timestamp_millis(row.created_at_ms)
                 .unwrap_or_else(chrono::Utc::now);
+            let content = if is_local_decrypt_failure {
+                crate::types::MessageContent::LocalDecryptionFailure
+            } else {
+                super::messages::parse_message_content(&row.plaintext_json)
+            };
             let msg = crate::types::Message {
                 id: row.message_id,
                 convo_id: convo_id.to_string(),
                 sender_did: Some(row.sender_did),
-                content: super::messages::parse_message_content(&row.plaintext_json),
+                content,
                 epoch: row.epoch.max(0) as u64,
                 seq: row.seq.max(0) as u64,
                 created_at,
@@ -573,12 +629,19 @@ impl ChatService {
                 .await
                 .map_err(|e| CatmosError::Network(e.to_string()))?;
             let status = response.status();
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|e| CatmosError::Network(e.to_string()))?;
+            if status.is_redirection() {
+                return Err(CatmosError::Xrpc(format!(
+                    "{nsid} returned unexpected redirect {status}"
+                )));
+            }
+            let bytes = crate::http_policy::read_bounded_bytes_with_limit(
+                response,
+                self.max_response_bytes,
+            )
+            .await
+            .map_err(|e| CatmosError::Network(e.to_string()))?;
             if status.is_success() {
-                return Ok(bytes.to_vec());
+                return Ok(bytes);
             }
             if !retried && self.should_retry_after_refresh(status, &bytes) {
                 self.refresh_bearer().await?;
@@ -587,7 +650,10 @@ impl ChatService {
             }
             return Err(CatmosError::Xrpc(format!(
                 "{nsid} returned {status}: {}",
-                String::from_utf8_lossy(&bytes)
+                crate::http_policy::truncate_error_snippet(
+                    &bytes,
+                    crate::http_policy::MAX_XRPC_ERROR_SNIPPET_BYTES
+                )
             )));
         }
     }
@@ -646,12 +712,14 @@ impl ChatService {
 
                 let proxy = crate::mls::atproto_proxy_header_value();
                 let audience = proxy.split('#').next().unwrap_or(&proxy);
+                let allow_loopback = self.allow_loopback();
                 let result = crate::mls::mint_delivery_service_token(
                     &self.http,
                     pds_url,
                     audience,
                     nsid,
                     &access_token,
+                    allow_loopback,
                 )
                 .await;
                 let result = match result {
@@ -665,7 +733,12 @@ impl ChatService {
                     {
                         let refreshed = self.refresh_bearer().await?;
                         crate::mls::mint_delivery_service_token(
-                            &self.http, pds_url, audience, nsid, &refreshed,
+                            &self.http,
+                            pds_url,
+                            audience,
+                            nsid,
+                            &refreshed,
+                            allow_loopback,
                         )
                         .await
                     }
@@ -1428,11 +1501,6 @@ impl ChatService {
 
     pub(crate) fn build_request(&self, nsid: &str, bearer: &str) -> Result<(String, HeaderMap)> {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {bearer}"))
-                .map_err(|e| CatmosError::AuthFailed(e.to_string()))?,
-        );
 
         let url = match &self.auth {
             AuthMethod::Cab { .. } => {
@@ -1445,7 +1513,9 @@ impl ChatService {
                     .unwrap_or_else(|_| self.config.server.mls_url.clone());
                 format!("{}/xrpc/{nsid}", endpoint.trim_end_matches('/'))
             }
-            AuthMethod::OAuth { nest_url, .. } => format!("{nest_url}/xrpc/{nsid}"),
+            AuthMethod::OAuth { nest_url, .. } => {
+                format!("{}/xrpc/{nsid}", nest_url.trim_end_matches('/'))
+            }
             AuthMethod::AppPassword { pds_url, .. } => {
                 if crate::mls::is_delivery_service_method(nsid) {
                     let proxy_val = crate::mls::atproto_proxy_header_value();
@@ -1464,7 +1534,15 @@ impl ChatService {
             }
         };
 
-        Ok((url, headers))
+        let validated_url = crate::http_policy::validate_endpoint_url(&url, self.allow_loopback())?;
+
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {bearer}"))
+                .map_err(|e| CatmosError::AuthFailed(e.to_string()))?,
+        );
+
+        Ok((validated_url.into(), headers))
     }
 }
 
@@ -1929,6 +2007,158 @@ mod tests {
             &[("convo-1".to_string(), 9)]
         );
         service.db.close().await;
+    }
+
+    #[tokio::test]
+    async fn chat_service_enforces_https_redirects_bounded_reads_and_truncated_xrpc_errors() {
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            Database::open(&tmp.path().join("policy.db"), "test-db-key")
+                .await
+                .unwrap(),
+        );
+
+        // 1. build_request rejects non-HTTPS remote and non-HTTP schemes.
+        for bad_url in [
+            "http://api.catbird.blue",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            let oauth_svc = ChatService::new(
+                AuthMethod::OAuth {
+                    did: "did:plc:test".into(),
+                    nest_url: bad_url.into(),
+                    session_cookie: "secret-cookie".into(),
+                },
+                None,
+                Arc::clone(&db),
+                Config::default(),
+                Arc::new(RwLock::new(AliasStore::default())),
+            );
+            assert!(
+                matches!(
+                    oauth_svc.build_request("com.atproto.server.getSession", "secret"),
+                    Err(CatmosError::Config(_))
+                ),
+                "expected Config error for OAuth nest_url {bad_url}"
+            );
+
+            let ap_svc = ChatService::new(
+                AuthMethod::AppPassword {
+                    did: "did:plc:test".into(),
+                    handle: "alice.test".into(),
+                    pds_url: bad_url.into(),
+                },
+                None,
+                Arc::clone(&db),
+                Config::default(),
+                Arc::new(RwLock::new(AliasStore::default())),
+            );
+            assert!(
+                matches!(
+                    ap_svc.build_request("com.atproto.server.getSession", "secret"),
+                    Err(CatmosError::Config(_))
+                ),
+                "expected Config error for AppPassword pds_url {bad_url}"
+            );
+        }
+
+        // Loopback is rejected when explicitly disabled.
+        let strict_loopback_svc = ChatService::new(
+            AuthMethod::OAuth {
+                did: "did:plc:test".into(),
+                nest_url: "http://127.0.0.1:8080".into(),
+                session_cookie: "secret-cookie".into(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        )
+        .with_allow_loopback(false);
+        assert!(matches!(
+            strict_loopback_svc.build_request("com.atproto.server.getSession", "secret"),
+            Err(CatmosError::Config(_))
+        ));
+
+        // 2. xrpc_exchange rejects redirects, enforces size caps, and truncates error snippets.
+        let sink_hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&sink_hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/xrpc/com.atproto.test.redirect",
+                get(|| async { (StatusCode::FOUND, [("location", "/sink")]) }),
+            )
+            .route(
+                "/sink",
+                get(move || {
+                    let counter = Arc::clone(&counter);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        "redirected"
+                    }
+                }),
+            )
+            .route(
+                "/xrpc/com.atproto.test.oversized",
+                get(|| async { "x".repeat(256) }),
+            )
+            .route(
+                "/xrpc/com.atproto.test.longError",
+                get(|| async { (StatusCode::BAD_REQUEST, "E".repeat(4096)) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let svc = ChatService::new(
+            AuthMethod::OAuth {
+                did: "did:plc:test".into(),
+                nest_url: format!("http://{addr}"),
+                session_cookie: "secret-cookie".into(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        )
+        .with_allow_loopback(true);
+
+        // Redirect rejected and never followed.
+        let redir_err = svc
+            .xrpc_exchange("com.atproto.test.redirect", &[], None)
+            .await
+            .unwrap_err();
+        assert!(redir_err.to_string().contains("redirect"), "{redir_err}");
+        assert_eq!(sink_hits.load(Ordering::SeqCst), 0);
+
+        // Oversized response rejected when exceeding cap.
+        let capped_svc = svc.clone().with_max_response_bytes(128);
+        let size_err = capped_svc
+            .xrpc_exchange("com.atproto.test.oversized", &[], None)
+            .await
+            .unwrap_err();
+        assert!(size_err.to_string().contains("size limit"), "{size_err}");
+
+        // Long upstream error body is truncated in CatmosError::Xrpc.
+        let long_err = svc
+            .xrpc_exchange("com.atproto.test.longError", &[], None)
+            .await
+            .unwrap_err();
+        let msg = long_err.to_string();
+        assert!(msg.ends_with("..."), "expected truncated error: {msg}");
+        assert!(
+            msg.len() < crate::http_policy::MAX_XRPC_ERROR_SNIPPET_BYTES + 128,
+            "error snippet was not bounded: len={}",
+            msg.len()
+        );
+
+        server.abort();
+        db.close().await;
     }
 
     #[tokio::test]

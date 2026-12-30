@@ -255,6 +255,9 @@ fn serialize_content(content: &MessageContent) -> (String, String) {
             .to_string(),
         ),
         MessageContent::System(text) => ("system".into(), text.clone()),
+        MessageContent::LocalDecryptionFailure => {
+            ("local_decryption_failure".into(), String::new())
+        }
         MessageContent::Unknown => ("unknown".into(), String::new()),
     }
 }
@@ -278,6 +281,7 @@ fn deserialize_content(content_type: &str, content_json: &str) -> MessageContent
             }
         }
         "system" => MessageContent::System(content_json.to_string()),
+        "local_decryption_failure" => MessageContent::LocalDecryptionFailure,
         _ => MessageContent::Unknown,
     }
 }

@@ -4,6 +4,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem};
 use ratatui::Frame;
 
+use catmos_core::sanitize::sanitize_single_line;
+
 use crate::app::{short_prefix, App};
 
 /// Render the conversation sidebar.
@@ -70,17 +72,19 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
                 // groups without metadata don't get a stray blank row.
                 let mut lines = vec![Line::from(title_spans)];
                 let dim = Style::default().fg(Color::DarkGray);
-                let detail_text =
-                    match (convo.description.as_deref(), convo.avatar_bytes.as_deref()) {
-                        (Some(desc), _) if !desc.is_empty() => {
-                            Some(truncate_for_sidebar(desc, area.width as usize))
-                        }
-                        (_, avatar_bytes) => crate::widgets::avatar::render_placeholder(
-                            avatar_bytes,
-                            convo.avatar_content_type.as_deref(),
-                        )
-                        .map(|label| truncate_for_sidebar(&label, area.width as usize)),
-                    };
+                let clean_desc = convo
+                    .description
+                    .as_deref()
+                    .map(sanitize_single_line)
+                    .filter(|d| !d.trim().is_empty());
+                let detail_text = match (clean_desc.as_deref(), convo.avatar_bytes.as_deref()) {
+                    (Some(desc), _) => Some(truncate_for_sidebar(desc, area.width as usize)),
+                    (None, avatar_bytes) => crate::widgets::avatar::render_placeholder(
+                        avatar_bytes,
+                        convo.avatar_content_type.as_deref(),
+                    )
+                    .map(|label| truncate_for_sidebar(&label, area.width as usize)),
+                };
                 if let Some(detail) = detail_text {
                     lines.push(Line::from(vec![Span::raw("  "), Span::styled(detail, dim)]));
                 }
@@ -123,6 +127,16 @@ mod tests {
         // budget = 10 - 4 = 6; output must be at most 6 chars including ellipsis.
         assert!(out.chars().count() <= 6);
     }
+
+    #[test]
+    fn truncate_sanitizes_escapes_and_bidi_before_measuring_width() {
+        let out = truncate_for_sidebar("\x1b[31mhi\x1b[0m\u{202E}", 10);
+        assert_eq!(out, "hi");
+        let clipped = truncate_for_sidebar("\x1b]52;c;cHduZWQ=\x07\x1b[31mabcdefghijkl\x1b[0m", 10);
+        assert!(clipped.ends_with('\u{2026}'));
+        assert!(!clipped.contains('\x1b'));
+        assert!(clipped.starts_with("abcde"));
+    }
 }
 
 /// Trim `s` to fit roughly within the sidebar's width, accounting for the
@@ -133,9 +147,10 @@ fn truncate_for_sidebar(s: &str, width: usize) -> String {
     if budget == 0 {
         return String::new();
     }
-    let text = Span::raw(s);
+    let sanitized = sanitize_single_line(s);
+    let text = Span::raw(sanitized.as_str());
     if text.width() <= budget {
-        return s.to_string();
+        return sanitized;
     }
     let mut out = String::with_capacity(budget);
     let mut used = 0;

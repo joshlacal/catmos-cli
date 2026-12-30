@@ -4,6 +4,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem};
 use ratatui::Frame;
 
+use catmos_core::sanitize::sanitize_single_line;
+
 use crate::app::App;
 
 /// Render the member panel on the right side.
@@ -22,7 +24,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         members
             .iter()
             .map(|member| {
-                let display = app.display_name(&member.user_did);
+                let display = sanitize_single_line(&app.display_name(&member.user_did));
 
                 let mut spans = vec![Span::styled(display, Style::default().fg(Color::White))];
 

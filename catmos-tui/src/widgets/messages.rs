@@ -4,6 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
+use catmos_core::sanitize::{sanitize_multiline, sanitize_single_line};
 use catmos_core::types::MessageContent;
 
 use crate::app::{App, InlineNoticeSeverity};
@@ -54,9 +55,10 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
     let mut shown_join_marker = false;
 
     for msg in &app.messages {
-        // Skip decryption failures (pre-join messages we can't read)
+        // Skip locally-recorded decryption failures (pre-join messages we can't read).
+        // Peer-authored JSON payloads can never construct `LocalDecryptionFailure`.
         match &msg.content {
-            MessageContent::System(text) if text.contains("Decryption failed") => {
+            MessageContent::LocalDecryptionFailure => {
                 if !shown_join_marker {
                     shown_join_marker = true;
                     // We'll add the join marker after skipping all old messages
@@ -83,7 +85,7 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         let sender_display = if bare_sender == my_did {
             "you".to_string()
         } else {
-            app.display_name(bare_sender)
+            sanitize_single_line(&app.display_name(bare_sender))
         };
 
         let color = if bare_sender == my_did {
@@ -93,22 +95,30 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         };
 
         let content_text = match &msg.content {
-            MessageContent::Text(text) => text.clone(),
-            MessageContent::Reaction { emoji, .. } => format!("[reaction: {emoji}]"),
-            MessageContent::System(text) => text.clone(),
+            MessageContent::Text(text) => sanitize_multiline(text),
+            MessageContent::Reaction { emoji, .. } => {
+                format!("[reaction: {}]", sanitize_single_line(emoji))
+            }
+            MessageContent::System(text) => sanitize_single_line(text),
             _ => continue,
         };
 
-        let line = Line::from(vec![
+        let mut content_lines = content_text.split('\n');
+        let first_line = content_lines.next().unwrap_or_default().to_string();
+        lines.push(Line::from(vec![
             Span::styled(
                 format!("{timestamp} "),
                 Style::default().fg(Color::DarkGray),
             ),
             Span::styled(format!("{sender_display}: "), Style::default().fg(color)),
-            Span::raw(content_text),
-        ]);
-
-        lines.push(line);
+            Span::raw(first_line),
+        ]));
+        for continuation in content_lines {
+            lines.push(Line::from(vec![
+                Span::raw("      "),
+                Span::raw(continuation.to_string()),
+            ]));
+        }
     }
 
     // If all messages were undecryptable, still show the join marker
@@ -135,18 +145,18 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
             ),
             InlineNoticeSeverity::Info => ("[NOTICE] ", Style::default().fg(Color::LightYellow)),
         };
+        let clean_ts = sanitize_single_line(&notice.timestamp);
+        let clean_text = sanitize_single_line(&notice.text);
         lines.push(Line::from(vec![
-            Span::styled(
-                format!("{} ", notice.timestamp),
-                Style::default().fg(Color::DarkGray),
-            ),
+            Span::styled(format!("{clean_ts} "), Style::default().fg(Color::DarkGray)),
             Span::styled(badge, style),
-            Span::styled(notice.text, style),
+            Span::styled(clean_text, style),
         ]));
         if let Some(hint) = notice.action_hint {
+            let clean_hint = sanitize_single_line(&hint);
             lines.push(Line::from(vec![
                 Span::styled("      ↳ ", Style::default().fg(Color::DarkGray)),
-                Span::styled(hint, style),
+                Span::styled(clean_hint, style),
             ]));
         }
     }

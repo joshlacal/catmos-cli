@@ -47,11 +47,13 @@ pub fn detect_protocol() -> AvatarProtocol {
     AvatarProtocol::None
 }
 
+use catmos_core::sanitize::sanitize_single_line;
+
 /// Build a one-line placeholder string for terminals that do not support
 /// inline images, or for builds without the `terminal-images` feature.
 pub fn placeholder_label(content_type: Option<&str>) -> String {
-    match content_type {
-        Some(ct) if !ct.is_empty() => format!("[avatar {ct}]"),
+    match content_type.map(sanitize_single_line) {
+        Some(ct) if !ct.trim().is_empty() => format!("[avatar {}]", ct.trim()),
         _ => "[avatar]".to_string(),
     }
 }
@@ -143,6 +145,11 @@ mod tests {
         assert_eq!(placeholder_label(Some("image/png")), "[avatar image/png]");
         assert_eq!(placeholder_label(None), "[avatar]");
         assert_eq!(placeholder_label(Some("")), "[avatar]");
+        assert_eq!(
+            placeholder_label(Some("\x1b[31mimage/png\x1b[0m\u{202E}")),
+            "[avatar image/png]"
+        );
+        assert_eq!(placeholder_label(Some("\x1b[31m\u{202E}")), "[avatar]");
     }
 
     #[test]
