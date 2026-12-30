@@ -11,6 +11,7 @@ use catmos_core::auth::{restore_saved_auth, AuthMethod};
 use catmos_core::groups::{
     CatmosGroupService, GroupHostConfig, GroupJoinPolicy, GroupRoomDirectory,
 };
+use catmos_core::sanitize::sanitize_single_line;
 use catmos_core::storage::config::Config;
 use catmos_core::storage::db::Database;
 
@@ -154,7 +155,8 @@ pub async fn handle_group_command(cmd: GroupCommands) -> anyhow::Result<()> {
             } else {
                 println!(
                     "Linked Atmosphere Group {} -> MLS room {} (metadata pointer only; MLS membership remains server-blind and invite-verified)",
-                    link.group_did, link.conversation_id
+                    sanitize_single_line(&link.group_did),
+                    sanitize_single_line(&link.conversation_id)
                 );
             }
             Ok(())
@@ -177,9 +179,17 @@ pub async fn handle_group_command(cmd: GroupCommands) -> anyhow::Result<()> {
                     }))?
                 );
             } else if removed {
-                println!("Unlinked MLS room {convo} from Atmosphere Group {group_did}");
+                println!(
+                    "Unlinked MLS room {} from Atmosphere Group {}",
+                    sanitize_single_line(&convo),
+                    sanitize_single_line(&group_did)
+                );
             } else {
-                println!("No link found for Atmosphere Group {group_did} and MLS room {convo}");
+                println!(
+                    "No link found for Atmosphere Group {} and MLS room {}",
+                    sanitize_single_line(&group_did),
+                    sanitize_single_line(&convo)
+                );
             }
             Ok(())
         }
@@ -196,16 +206,17 @@ pub async fn handle_group_command(cmd: GroupCommands) -> anyhow::Result<()> {
                     let label = link
                         .label
                         .as_deref()
-                        .map(|l| format!(" [{l}]"))
+                        .map(|l| format!(" [{}]", sanitize_single_line(l)))
                         .unwrap_or_default();
                     let host = link
                         .host_url
                         .as_deref()
-                        .map(|h| format!(" ({h})"))
+                        .map(|h| format!(" ({})", sanitize_single_line(h)))
                         .unwrap_or_default();
                     println!(
                         "  {} -> {}{label}{host}",
-                        link.group_did, link.conversation_id
+                        sanitize_single_line(&link.group_did),
+                        sanitize_single_line(&link.conversation_id)
                     );
                 }
             }
@@ -225,22 +236,9 @@ pub async fn handle_group_command(cmd: GroupCommands) -> anyhow::Result<()> {
                 .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&listing)?);
-            } else if listing.groups.is_empty() {
-                println!("No Atmosphere Groups found on {}.", listing.host_origin);
             } else {
-                for g in &listing.groups {
-                    let title = g.display_name.as_deref().unwrap_or(g.handle.as_str());
-                    let count = g.member_count.unwrap_or(0);
-                    println!(
-                        "  {} (@{}, members={}, did={})",
-                        title,
-                        g.handle.as_str(),
-                        count,
-                        g.did.as_str()
-                    );
-                }
-                if let Some(ref next) = listing.cursor {
-                    println!("Next cursor: {next}");
+                for line in format_group_list_lines(&listing) {
+                    println!("{line}");
                 }
             }
             Ok(())
@@ -257,33 +255,8 @@ pub async fn handle_group_command(cmd: GroupCommands) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&info)?);
             } else {
-                println!(
-                    "Group:       {}",
-                    info.group
-                        .display_name
-                        .as_deref()
-                        .unwrap_or(info.group.handle.as_str())
-                );
-                println!("Handle:      @{}", info.group.handle.as_str());
-                println!("DID:         {}", info.group_did);
-                if let Some(ref desc) = info.group.description {
-                    println!("Description: {desc}");
-                }
-                if let Some(ref url) = info.console_url {
-                    println!("Console:     {url}");
-                }
-                println!("Roles:       {}", info.roles.len());
-                println!("Members:     {}", info.members.len());
-                if !info.linked_mls_rooms.is_empty() {
-                    println!("Linked MLS rooms (local metadata pointers only):");
-                    for link in &info.linked_mls_rooms {
-                        let label = link
-                            .label
-                            .as_deref()
-                            .map(|l| format!(" [{l}]"))
-                            .unwrap_or_default();
-                        println!("  {}{label}", link.conversation_id);
-                    }
+                for line in format_group_inspect_lines(&info) {
+                    println!("{line}");
                 }
             }
             Ok(())
@@ -308,14 +281,8 @@ pub async fn handle_group_command(cmd: GroupCommands) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&created)?);
             } else {
-                println!(
-                    "Provisioned Atmosphere Group @{} ({})",
-                    created.handle, created.did
-                );
-                println!("  Meta space:    {}", created.meta_space);
-                println!("  Members space: {}", created.members_space);
-                if let Some(ref url) = created.console_url {
-                    println!("  Console:       {url}");
+                for line in format_group_create_lines(&created) {
+                    println!("{line}");
                 }
             }
             Ok(())
@@ -336,11 +303,7 @@ pub async fn handle_group_command(cmd: GroupCommands) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&joined)?);
             } else {
-                println!(
-                    "Atmosphere Group {} succeeded (status={})",
-                    joined.mode,
-                    joined.status.as_deref().unwrap_or("ok")
-                );
+                println!("{}", format_group_join_line(&joined));
             }
             Ok(())
         }
@@ -377,5 +340,186 @@ async fn open_group_service(
         _ => anyhow::bail!(
             "Atmosphere Groups requires a Petrel OAuth/CAB session. Run `catmos login` to sign in."
         ),
+    }
+}
+
+fn format_group_list_lines(listing: &catmos_core::groups::ActorGroupsListing) -> Vec<String> {
+    if listing.groups.is_empty() {
+        return vec![format!(
+            "No Atmosphere Groups found on {}.",
+            sanitize_single_line(&listing.host_origin)
+        )];
+    }
+    let mut out = Vec::new();
+    for g in &listing.groups {
+        let title = sanitize_single_line(g.display_name.as_deref().unwrap_or(g.handle.as_str()));
+        let count = g.member_count.unwrap_or(0);
+        out.push(format!(
+            "  {} (@{}, members={}, did={})",
+            title,
+            sanitize_single_line(g.handle.as_str()),
+            count,
+            sanitize_single_line(g.did.as_str())
+        ));
+    }
+    if let Some(ref next) = listing.cursor {
+        out.push(format!("Next cursor: {}", sanitize_single_line(next)));
+    }
+    out
+}
+
+fn format_group_inspect_lines(info: &catmos_core::groups::GroupInspection) -> Vec<String> {
+    let title = sanitize_single_line(
+        info.group
+            .display_name
+            .as_deref()
+            .unwrap_or(info.group.handle.as_str()),
+    );
+    let mut out = vec![
+        format!("Group:       {title}"),
+        format!(
+            "Handle:      @{}",
+            sanitize_single_line(info.group.handle.as_str())
+        ),
+        format!("DID:         {}", sanitize_single_line(&info.group_did)),
+    ];
+    if let Some(ref desc) = info.group.description {
+        out.push(format!("Description: {}", sanitize_single_line(desc)));
+    }
+    if let Some(ref url) = info.console_url {
+        out.push(format!("Console:     {}", sanitize_single_line(url)));
+    }
+    out.push(format!("Roles:       {}", info.roles.len()));
+    out.push(format!("Members:     {}", info.members.len()));
+    if !info.linked_mls_rooms.is_empty() {
+        out.push("Linked MLS rooms (local metadata pointers only):".to_string());
+        for link in &info.linked_mls_rooms {
+            let label = link
+                .label
+                .as_deref()
+                .map(|l| format!(" [{}]", sanitize_single_line(l)))
+                .unwrap_or_default();
+            out.push(format!(
+                "  {}{label}",
+                sanitize_single_line(&link.conversation_id)
+            ));
+        }
+    }
+    out
+}
+
+fn format_group_create_lines(created: &catmos_core::groups::GroupCreatedSummary) -> Vec<String> {
+    let mut out = vec![
+        format!(
+            "Provisioned Atmosphere Group @{} ({})",
+            sanitize_single_line(&created.handle),
+            sanitize_single_line(&created.did)
+        ),
+        format!(
+            "  Meta space:    {}",
+            sanitize_single_line(&created.meta_space)
+        ),
+        format!(
+            "  Members space: {}",
+            sanitize_single_line(&created.members_space)
+        ),
+    ];
+    if let Some(ref url) = created.console_url {
+        out.push(format!("  Console:       {}", sanitize_single_line(url)));
+    }
+    out
+}
+
+fn format_group_join_line(joined: &catmos_core::groups::GroupJoinSummary) -> String {
+    format!(
+        "Atmosphere Group {} succeeded (status={})",
+        sanitize_single_line(&joined.mode),
+        sanitize_single_line(joined.status.as_deref().unwrap_or("ok"))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catmos_core::groups::{
+        ActorGroupsListing, GroupCreatedSummary, GroupInspection, GroupJoinSummary,
+    };
+
+    #[test]
+    fn group_formatters_strip_escapes_and_bidi_while_json_stays_canonical() {
+        let listing: ActorGroupsListing = serde_json::from_value(serde_json::json!({
+            "hostOrigin": "https://groups.test",
+            "actorDid": "did:plc:actor001",
+            "cursor": "cur\x1b[31m123\u{202E}",
+            "groups": [{
+                "did": "did:plc:grp001",
+                "handle": "team.groups.test",
+                "displayName": "\x1b[31mTeam\x1b[0m \x1b]52;c;cHduZWQ=\x07Alpha\u{202E}",
+                "memberCount": 7
+            }]
+        }))
+        .unwrap();
+
+        let rendered = format_group_list_lines(&listing).join("\n");
+        assert!(rendered.contains("Team Alpha (@team.groups.test, members=7, did=did:plc:grp001)"));
+        assert!(rendered.contains("Next cursor: cur123"));
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\u{202E}'));
+
+        // JSON serialization retains canonical raw values.
+        let json_out = serde_json::to_string(&listing).unwrap();
+        assert!(json_out.contains("\\u001b[31mTeam"));
+
+        let inspection: GroupInspection = serde_json::from_value(serde_json::json!({
+            "hostOrigin": "https://groups.test",
+            "groupDid": "did:plc:grp001",
+            "consoleUrl": "https://groups.test/\x1b]8;;evil\x07console\x1b]8;;\x07",
+            "group": {
+                "did": "did:plc:grp001",
+                "handle": "team.groups.test",
+                "displayName": "\x1b[32mTeam\x1b[0m",
+                "description": "Line1\r\n\u{009B}2JLine2\u{202E}"
+            },
+            "roles": [],
+            "spaces": [],
+            "members": [],
+            "linkedMlsRooms": []
+        }))
+        .unwrap();
+        let inspect_rendered = format_group_inspect_lines(&inspection).join("\n");
+        assert!(inspect_rendered.contains("Group:       Team"));
+        assert!(inspect_rendered.contains("Description: Line1 Line2"));
+        assert!(inspect_rendered.contains("Console:     https://groups.test/console"));
+        assert!(!inspect_rendered.contains('\x1b'));
+        assert!(!inspect_rendered.contains('\u{009B}'));
+
+        let created = GroupCreatedSummary {
+            host_origin: "https://groups.test".to_string(),
+            did: "did:plc:grp002".to_string(),
+            handle: "g.test\x1b[31m".to_string(),
+            meta_space: "space://meta\u{202E}".to_string(),
+            members_space: "space://members\x1b[0m".to_string(),
+            approving_member_did: None,
+            console_url: Some("https://groups.test/c\x1b]0;title\x07".to_string()),
+        };
+        let created_rendered = format_group_create_lines(&created).join("\n");
+        assert!(created_rendered.contains("@g.test (did:plc:grp002)"));
+        assert!(created_rendered.contains("Meta space:    space://meta"));
+        assert!(created_rendered.contains("Members space: space://members"));
+        assert!(created_rendered.contains("Console:       https://groups.test/c"));
+        assert!(!created_rendered.contains('\x1b'));
+        assert!(!created_rendered.contains('\u{202E}'));
+
+        let joined = GroupJoinSummary {
+            host_origin: "https://groups.test".to_string(),
+            mode: "open\x1b[31m".to_string(),
+            group_did: None,
+            status: Some("accepted\u{202E}\x07".to_string()),
+            admission_issuer: None,
+        };
+        assert_eq!(
+            format_group_join_line(&joined),
+            "Atmosphere Group open succeeded (status=accepted)"
+        );
     }
 }

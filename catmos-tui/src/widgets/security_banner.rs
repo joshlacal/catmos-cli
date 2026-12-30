@@ -4,6 +4,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
+use catmos_core::sanitize::sanitize_single_line;
+
 use crate::app::{App, SecurityBannerSeverity};
 
 /// Render the persistent, non-dismissible top-level P0 S4 security alert banner.
@@ -38,14 +40,14 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
         }
     };
 
+    let clean_headline = sanitize_single_line(&banner.headline);
+    let clean_hint = sanitize_single_line(&banner.action_hint);
+
     let line1 = Line::from(Span::styled(
-        pad(&format!(" ! {}", banner.headline)),
+        pad(&format!(" ! {clean_headline}")),
         head_style,
     ));
-    let line2 = Line::from(Span::styled(
-        pad(&format!("   {}", banner.action_hint)),
-        hint_style,
-    ));
+    let line2 = Line::from(Span::styled(pad(&format!("   {clean_hint}")), hint_style));
 
     let widget = Paragraph::new(vec![line1, line2]);
     frame.render_widget(widget, area);

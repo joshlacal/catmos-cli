@@ -2510,6 +2510,181 @@ mod tui_event_tests {
     }
 
     #[tokio::test]
+    async fn tui_widgets_sanitize_control_sequences_and_gate_join_marker_on_local_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-sanitize-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Arc::new(
+            Database::open(&root.join("catmos.db"), "test-encryption-key")
+                .await
+                .unwrap(),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: "did:plc:self001".into(),
+                nest_url: "http://127.0.0.1:9".into(),
+                session_cookie: "fixture".into(),
+            },
+            None,
+            db.clone(),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+        let mut app = App::new(service, true, true);
+        app.handle_cache.insert(
+            "did:plc:mallory".to_string(),
+            "\x1b[31mmallory.test\x1b[0m\u{202E}".to_string(),
+        );
+        app.set_status("\x1b]52;c;cHduZWQ=\x07Connected\u{202E}");
+        app.registered_devices = vec![make_registered_device(
+            "dev\x1b[31m99\u{202E}",
+            "pending_approval",
+            false,
+            false,
+        )];
+        let now = chrono::Utc::now();
+        app.conversations = vec![Conversation {
+            conversation_id: "c1".to_string(),
+            group_id: "g1".to_string(),
+            name: Some("\x1b[31mEvil\x1b[0m Room\u{202E}".to_string()),
+            description: Some(
+                "\x1b]8;;https://evil.test\x07Desc\x1b]8;;\x07\u{009B}2J".to_string(),
+            ),
+            creator: "did:plc:self001".to_string(),
+            epoch: 1,
+            cipher_suite: "MLS_128".to_string(),
+            members: vec![catmos_core::types::Member {
+                did: "did:plc:mallory".to_string(),
+                user_did: "did:plc:mallory".to_string(),
+                device_id: None,
+                device_name: None,
+                is_admin: false,
+                is_moderator: false,
+                joined_at: now,
+            }],
+            created_at: now,
+            last_message_at: Some(now),
+            unread_count: 0,
+            alias: None,
+            metadata_version: None,
+            metadata_blob_locator: None,
+            avatar_blob_locator: None,
+            avatar_bytes: None,
+            avatar_content_type: None,
+        }];
+        app.inline_security_notices.insert(
+            "c1".to_string(),
+            vec![crate::app::InlineSecurityNotice {
+                timestamp: "12:00".to_string(),
+                severity: crate::app::InlineNoticeSeverity::Warning,
+                text: "\x1b[31mNotice\x1b[0m\u{202E}".to_string(),
+                action_hint: Some("\x1b]52;c;xx\x07Check device".to_string()),
+                repin_peer_did: None,
+            }],
+        );
+        // Spoofed System("Decryption failed") must NOT show the join marker.
+        app.messages = vec![
+            Message {
+                id: "m1".to_string(),
+                convo_id: "c1".to_string(),
+                sender_did: Some("did:plc:mallory".to_string()),
+                content: MessageContent::System("Decryption failed".to_string()),
+                epoch: 1,
+                seq: 1,
+                created_at: now,
+            },
+            Message {
+                id: "m2".to_string(),
+                convo_id: "c1".to_string(),
+                sender_did: Some("did:plc:mallory".to_string()),
+                content: MessageContent::Text(
+                    "\x1b[31mHello\x1b[0m 🚀\x1b]52;c;cHduZWQ=\x07\rWorld\u{202E}".to_string(),
+                ),
+                epoch: 1,
+                seq: 2,
+                created_at: now,
+            },
+            Message {
+                id: "m3".to_string(),
+                convo_id: "c1".to_string(),
+                sender_did: Some("did:plc:mallory".to_string()),
+                content: MessageContent::Reaction {
+                    target_message_id: "m2".to_string(),
+                    emoji: "\x1b[31m👍\x1b[0m\u{202E}".to_string(),
+                    action: catmos_core::types::ReactionAction::Add,
+                },
+                epoch: 1,
+                seq: 3,
+                created_at: now,
+            },
+        ];
+
+        let rendered = screen_text(&app);
+        assert!(rendered.contains("Evil Room"));
+        assert!(rendered.contains("mallory.test"));
+        // Ratatui TestBackend stores 2-column emojis as the glyph cell followed by a space continuation cell.
+        assert!(rendered.contains("Hello 🚀 World"));
+        assert!(rendered.contains("[reaction: 👍 ]"));
+        assert!(rendered.contains("Notice"));
+        assert!(rendered.contains("Check device"));
+        assert!(rendered.contains("Connected"));
+        assert!(
+            !rendered.contains("You joined this conversation"),
+            "spoofed System message must not trigger join divider"
+        );
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\u{202E}'));
+        assert!(!rendered.contains('\u{009B}'));
+
+        // Genuine LocalDecryptionFailure DOES render the join marker once before the first readable message.
+        app.messages = vec![
+            Message {
+                id: "g1".to_string(),
+                convo_id: "c1".to_string(),
+                sender_did: Some("did:plc:mallory".to_string()),
+                content: MessageContent::LocalDecryptionFailure,
+                epoch: 0,
+                seq: 1,
+                created_at: now,
+            },
+            Message {
+                id: "g2".to_string(),
+                convo_id: "c1".to_string(),
+                sender_did: Some("did:plc:mallory".to_string()),
+                content: MessageContent::LocalDecryptionFailure,
+                epoch: 0,
+                seq: 2,
+                created_at: now,
+            },
+            Message {
+                id: "g3".to_string(),
+                convo_id: "c1".to_string(),
+                sender_did: Some("did:plc:mallory".to_string()),
+                content: MessageContent::Text("Readable after join".to_string()),
+                epoch: 1,
+                seq: 3,
+                created_at: now,
+            },
+        ];
+        let rendered_genuine = screen_text(&app);
+        assert_eq!(
+            rendered_genuine
+                .matches("You joined this conversation")
+                .count(),
+            1
+        );
+        assert!(rendered_genuine.contains("Readable after join"));
+
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn sidebar_renders_printable_avatar_placeholder_on_kitty_terminal() {
         struct EnvGuard {
             key: &'static str,

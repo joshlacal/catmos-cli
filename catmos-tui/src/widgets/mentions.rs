@@ -4,6 +4,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem};
 use ratatui::Frame;
 
+use catmos_core::sanitize::sanitize_single_line;
+
 use crate::app::App;
 
 /// Maximum number of suggestion rows shown simultaneously in the mention popup.
@@ -31,9 +33,11 @@ pub fn popup_rect(app: &App, middle_area: Rect, input_area: Rect) -> Option<Rect
         .suggestions
         .iter()
         .map(|c| {
-            let mut len = 3 + c.handle.chars().count(); // "▸ @" + handle
+            let clean_handle = sanitize_single_line(&c.handle);
+            let mut len = 3 + clean_handle.chars().count(); // "▸ @" + handle
             if let Some(ref name) = c.display_name {
-                len += 2 + name.chars().count();
+                let clean_name = sanitize_single_line(name);
+                len += 2 + clean_name.chars().count();
             }
             len
         })
@@ -154,14 +158,28 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let count = s.chars().count();
+    let sanitized = sanitize_single_line(s);
+    let count = sanitized.chars().count();
     if count <= max_chars {
-        return s.to_string();
+        return sanitized;
     }
     if max_chars == 1 {
         return "\u{2026}".to_string();
     }
-    let mut out: String = s.chars().take(max_chars - 1).collect();
+    let mut out: String = sanitized.chars().take(max_chars - 1).collect();
     out.push('\u{2026}');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_chars;
+
+    #[test]
+    fn truncate_chars_sanitizes_before_truncating() {
+        let out = truncate_chars("\x1b[31m@alice.bsky.social\x1b[0m\u{202E}", 8);
+        assert_eq!(out, "@alice.…");
+        assert!(!out.contains('\x1b'));
+        assert!(!out.contains('\u{202E}'));
+    }
 }
