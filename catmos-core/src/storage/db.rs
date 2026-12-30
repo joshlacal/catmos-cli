@@ -1652,6 +1652,105 @@ mod reset_pending_tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn disposable_sqlcipher_database_compatibility_across_sqlx_and_rusqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let sqlx_path = dir.path().join("sqlx-compat.db");
+        let key = "disposable-sqlcipher-compat-key";
+        let convo_id = "convo-sqlcipher-compat";
+
+        // 1. Open encrypted SQLCipher DB via sqlx, check WAL + cipher_version, write & close.
+        {
+            let db = Database::open(&sqlx_path, key).await.unwrap();
+            let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+            assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+            let cipher_version: String = sqlx::query_scalar("PRAGMA cipher_version")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+            assert!(
+                !cipher_version.trim().is_empty(),
+                "SQLCipher cipher_version pragma must report an active version"
+            );
+            db.store_conversation(&fixture_convo(convo_id, "group-sqlcipher-compat"))
+                .await
+                .unwrap();
+            db.update_decrypted_metadata(
+                convo_id,
+                Some("Compat Room"),
+                Some("SQLCipher 4.20 check"),
+                Some(1),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            db.close().await;
+        }
+
+        // 2. Wrong key must fail closed on reopen.
+        assert!(
+            Database::open(&sqlx_path, "wrong-key").await.is_err(),
+            "encrypted SQLCipher DB must reject wrong key"
+        );
+
+        // 3. Correct key reopens and preserves written rows.
+        {
+            let db = Database::open(&sqlx_path, key).await.unwrap();
+            let row = db
+                .list_conversations()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|c| c.conversation_id == convo_id)
+                .expect("persisted conversation must survive SQLCipher reopen");
+            assert_eq!(row.name.as_deref(), Some("Compat Room"));
+            assert_eq!(row.description.as_deref(), Some("SQLCipher 4.20 check"));
+            db.close().await;
+        }
+
+        // 4. Verify rusqlite 0.43 against the same bundled libsqlite3-sys 0.40 SQLCipher library.
+        let rusqlite_path = dir.path().join("rusqlite-compat.db");
+        {
+            let conn = rusqlite::Connection::open(&rusqlite_path).unwrap();
+            conn.pragma_update(None, "key", key).unwrap();
+            let cipher_version: String = conn
+                .pragma_query_value(None, "cipher_version", |row| row.get(0))
+                .unwrap();
+            assert!(!cipher_version.trim().is_empty());
+            conn.execute_batch(
+                "CREATE TABLE compat_check (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+                 INSERT INTO compat_check (id, val) VALUES (1, 'ok');",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&rusqlite_path).unwrap();
+            conn.pragma_update(None, "key", "wrong-key").unwrap();
+            assert!(
+                conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r
+                    .get::<_, i64>(0))
+                    .is_err(),
+                "rusqlite SQLCipher DB must reject wrong key"
+            );
+        }
+        {
+            let conn = rusqlite::Connection::open(&rusqlite_path).unwrap();
+            conn.pragma_update(None, "key", key).unwrap();
+            let val: String = conn
+                .query_row("SELECT val FROM compat_check WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(val, "ok");
+        }
+    }
 }
 
 #[cfg(test)]
