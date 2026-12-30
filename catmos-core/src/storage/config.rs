@@ -253,6 +253,21 @@ impl Config {
         saved_accounts: &[SavedAccountInfo],
         resolver_base_urls: &[String],
     ) -> Result<String> {
+        Self::resolve_switch_target_with_policy(
+            input,
+            saved_accounts,
+            resolver_base_urls,
+            crate::http_policy::default_allow_loopback(),
+        )
+        .await
+    }
+
+    pub(crate) async fn resolve_switch_target_with_policy(
+        input: &str,
+        saved_accounts: &[SavedAccountInfo],
+        resolver_base_urls: &[String],
+        allow_loopback: bool,
+    ) -> Result<String> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return Err(CatmosError::Config(
@@ -279,11 +294,9 @@ impl Config {
                 .map_err(|e| CatmosError::Config(format!("Invalid saved DID: {e}")));
         }
 
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| CatmosError::Network(format!("Build HTTP client: {e}")))?;
+        let http = crate::http_policy::build_http_client(
+            crate::http_policy::HttpClientProfile::AuthControl,
+        )?;
 
         let mut last_err: Option<String> = None;
         for base in resolver_base_urls {
@@ -291,7 +304,18 @@ impl Config {
             if trimmed_base.is_empty() {
                 continue;
             }
-            let url = format!("{trimmed_base}/xrpc/com.atproto.identity.resolveHandle");
+            let validated_base =
+                match crate::http_policy::validate_endpoint_url(trimmed_base, allow_loopback) {
+                    Ok(url) => url,
+                    Err(err) => {
+                        last_err = Some(format!("{trimmed_base}: {err}"));
+                        continue;
+                    }
+                };
+            let url = format!(
+                "{}/xrpc/com.atproto.identity.resolveHandle",
+                validated_base.as_str().trim_end_matches('/')
+            );
             match http
                 .get(&url)
                 .query(&[("handle", clean_handle)])
@@ -299,18 +323,37 @@ impl Config {
                 .await
             {
                 Ok(resp) if resp.status().is_success() => {
-                    if let Ok(json) = resp.json::<serde_json::Value>().await {
-                        if let Some(did) = json.get("did").and_then(|v| v.as_str()) {
-                            return catbird_mls::client::normalize_account_did(did).map_err(|e| {
-                                CatmosError::Config(format!(
-                                    "Resolver returned invalid DID `{did}`: {e}"
-                                ))
-                            });
+                    match crate::http_policy::read_bounded_json::<serde_json::Value>(
+                        resp,
+                        crate::http_policy::ResponseSizeProfile::AuthControl,
+                    )
+                    .await
+                    {
+                        Ok(json) => {
+                            if let Some(did) = json.get("did").and_then(|v| v.as_str()) {
+                                return catbird_mls::client::normalize_account_did(did).map_err(
+                                    |e| {
+                                        CatmosError::Config(format!(
+                                            "Resolver returned invalid DID `{did}`: {e}"
+                                        ))
+                                    },
+                                );
+                            }
+                            last_err = Some(format!(
+                                "{trimmed_base} returned malformed resolveHandle JSON"
+                            ));
+                        }
+                        Err(crate::http_policy::BoundedReadError::TooLarge { limit }) => {
+                            last_err = Some(format!(
+                                "{trimmed_base} resolveHandle response exceeded {limit}-byte limit"
+                            ));
+                        }
+                        Err(_) => {
+                            last_err = Some(format!(
+                                "{trimmed_base} returned malformed resolveHandle JSON"
+                            ));
                         }
                     }
-                    last_err = Some(format!(
-                        "{trimmed_base} returned malformed resolveHandle JSON"
-                    ));
                 }
                 Ok(resp) => {
                     last_err = Some(format!(
@@ -585,5 +628,121 @@ mod profile_tests {
                 profile_keychain_service(service, Some("device-b"))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_switch_target_enforces_https_redirects_and_bounded_json() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let sink_hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&sink_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/xrpc/com.atproto.identity.resolveHandle",
+                get(
+                    |axum::extract::Query(q): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| async move {
+                        match q.get("handle").map(String::as_str) {
+                            Some("redirect.test") => (
+                                StatusCode::FOUND,
+                                [("location", "/sink")],
+                                Json(serde_json::json!({"did": "did:plc:redirect"})),
+                            ),
+                            Some("oversized.test") => (
+                                StatusCode::OK,
+                                [("location", "")],
+                                Json(serde_json::json!({
+                                    "did": "did:plc:z72i7hdynmk6r22z27h6tvur",
+                                    "pad": "x".repeat(20 * 1024),
+                                })),
+                            ),
+                            _ => (
+                                StatusCode::OK,
+                                [("location", "")],
+                                Json(
+                                    serde_json::json!({"did": "did:plc:z72i7hdynmk6r22z27h6tvur"}),
+                                ),
+                            ),
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/sink",
+                get(move || {
+                    let counter = Arc::clone(&counter);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({"did": "did:plc:stolen"}))
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        // Rejects non-HTTPS remote resolver.
+        let remote_err = Config::resolve_switch_target_with_policy(
+            "alice.test",
+            &[],
+            &["http://resolver.example".to_string()],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(remote_err.to_string().contains("https://"), "{remote_err}");
+
+        // Rejects loopback when allow_loopback=false.
+        assert!(Config::resolve_switch_target_with_policy(
+            "alice.test",
+            &[],
+            std::slice::from_ref(&base),
+            false,
+        )
+        .await
+        .is_err());
+
+        // Rejects redirect without hitting sink.
+        let redir_err = Config::resolve_switch_target_with_policy(
+            "redirect.test",
+            &[],
+            std::slice::from_ref(&base),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(redir_err.to_string().contains("HTTP 302"), "{redir_err}");
+        assert_eq!(sink_hits.load(Ordering::SeqCst), 0);
+
+        // Rejects oversized JSON (> 16 KiB).
+        let size_err = Config::resolve_switch_target_with_policy(
+            "oversized.test",
+            &[],
+            std::slice::from_ref(&base),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(size_err.to_string().contains("limit"), "{size_err}");
+
+        // Succeeds on valid loopback resolver.
+        let did = Config::resolve_switch_target_with_policy(
+            "alice.test",
+            &[],
+            std::slice::from_ref(&base),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(did, "did:plc:z72i7hdynmk6r22z27h6tvur");
+
+        server.abort();
     }
 }

@@ -279,6 +279,8 @@ struct MockDsState {
     send_counters: std::collections::BTreeMap<(String, String, String, u64, u64), u64>,
     omit_next_control_receipt: bool,
     enrollment_requires_approval: bool,
+    fail_approve_device: bool,
+    approve_device_calls: Vec<String>,
     reject_diagnostic_reads: bool,
     receipt_sk: p256::ecdsa::SigningKey,
 }
@@ -298,6 +300,8 @@ impl MockDsState {
             send_counters: std::collections::BTreeMap::new(),
             omit_next_control_receipt: false,
             enrollment_requires_approval: false,
+            fail_approve_device: false,
+            approve_device_calls: Vec::new(),
             reject_diagnostic_reads: false,
             conversations: std::collections::BTreeMap::new(),
             receipt_sk,
@@ -320,6 +324,8 @@ pub struct CliPlatformTransport {
     pds_endpoint: RwLock<String>,
     home_ds_endpoint: RwLock<String>,
     home_ds_did: RwLock<String>,
+    allow_loopback: RwLock<bool>,
+    max_response_bytes: usize,
     #[cfg(test)]
     offline_spaces_probe_override: Option<bool>,
     #[cfg(test)]
@@ -452,33 +458,81 @@ fn mock_control_sequencer_receipt(
     })
 }
 impl CliPlatformTransport {
-    pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
+    pub fn try_new() -> crate::error::Result<Self> {
+        let http = crate::http_policy::build_http_client(
+            crate::http_policy::HttpClientProfile::UnifiedTransport,
+        )?;
+        Ok(Self {
             http,
             auth: RwLock::new(None),
             pds_endpoint: RwLock::new("https://swan.place".to_string()),
             home_ds_endpoint: RwLock::new("https://chat.catbird.blue".to_string()),
             home_ds_did: RwLock::new("did:web:chat.catbird.blue".to_string()),
+            allow_loopback: RwLock::new(crate::http_policy::default_allow_loopback()),
+            max_response_bytes: crate::http_policy::ResponseSizeProfile::UnifiedTransport
+                .max_bytes(),
             #[cfg(test)]
             offline_spaces_probe_override: None,
             #[cfg(test)]
             mock_space_store: None,
             #[cfg(test)]
             offline_archive_for_test: false,
+        })
+    }
+
+    pub fn new() -> Self {
+        Self::try_new().expect("failed to construct hardened HTTP client")
+    }
+
+    pub fn set_allow_loopback(&self, allow: bool) {
+        if let Ok(mut g) = self.allow_loopback.write() {
+            *g = allow;
         }
     }
 
     #[cfg(test)]
-    fn new_mock(supports_spaces: bool, offline_archive_for_test: bool) -> Self {
+    pub(crate) fn set_max_response_bytes(&mut self, max_bytes: usize) {
+        self.max_response_bytes = max_bytes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_mock(supports_spaces: bool, offline_archive_for_test: bool) -> Self {
         let mut transport = Self::new();
         transport.offline_spaces_probe_override = Some(supports_spaces);
         transport.mock_space_store = Some(Mutex::new(MockDsState::new()));
         transport.offline_archive_for_test = offline_archive_for_test;
         transport
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mock_enrollment_requires_approval(&self, required: bool) {
+        self.mock_space_store
+            .as_ref()
+            .expect("mock state")
+            .lock()
+            .expect("mock state lock")
+            .enrollment_requires_approval = required;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mock_fail_approve_device(&self, fail: bool) {
+        self.mock_space_store
+            .as_ref()
+            .expect("mock state")
+            .lock()
+            .expect("mock state lock")
+            .fail_approve_device = fail;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_approve_device_calls(&self) -> Vec<String> {
+        self.mock_space_store
+            .as_ref()
+            .expect("mock state")
+            .lock()
+            .expect("mock state lock")
+            .approve_device_calls
+            .clone()
     }
 
     #[cfg(test)]
@@ -706,11 +760,16 @@ impl CliPlatformTransport {
             let did = decode_query_param(query, "did").unwrap_or_default();
             let col = decode_query_param(query, "collection").unwrap_or_default();
             let rkey = decode_query_param(query, "rkey").unwrap_or_default();
-            if let Some(val) = state
+            if state
                 .pds_records
-                .get(&(did.clone(), col.clone(), rkey.clone()))
+                .contains_key(&(did.clone(), col.clone(), rkey.clone()))
             {
-                let (_, dagcbor) = mock_record_cid_and_dagcbor(val)?;
+                let mut repo_records: Vec<(String, Vec<u8>)> = Vec::new();
+                for ((_, c, rk), val) in state.pds_records.iter().filter(|((r, _, _), _)| r == &did)
+                {
+                    let (_, dagcbor) = mock_record_cid_and_dagcbor(val)?;
+                    repo_records.push((format!("{c}/{rk}"), dagcbor));
+                }
                 let signing_key = atproto_spaces::tokens::SpaceSigningKey::from_p256_secret(
                     &mock_did_p256_secret(&did),
                     "#atproto",
@@ -718,7 +777,7 @@ impl CliPlatformTransport {
                 let (_, car_bytes) = catbird_mls::labyrinth::repo_proof::build_repo_proof_car_v1(
                     &did,
                     "3lb2zzzzzzzzz",
-                    &[(format!("{col}/{rkey}"), dagcbor)],
+                    &repo_records,
                     &signing_key,
                 )
                 .map_err(|e| MLSError::Internal(format!("build mock CARv1 proof: {e}")))?;
@@ -1134,13 +1193,36 @@ impl CliPlatformTransport {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
-            if let Some(dev) = state.enrolled_devices.get_mut(&(did, target)) {
-                dev["status"] = serde_json::json!("active");
+            state.approve_device_calls.push(target.clone());
+            if state.fail_approve_device {
+                return Ok(PlatformHttpResponse {
+                    status: 409,
+                    headers: Vec::new(),
+                    body: b"{\"error\":\"TargetKeyMismatch\"}".to_vec(),
+                });
             }
+            let device = if let Some(dev) = state.enrolled_devices.get_mut(&(did, target.clone())) {
+                dev["status"] = serde_json::json!("active");
+                dev["verificationTier"] = serde_json::json!("verified");
+                dev.clone()
+            } else {
+                serde_json::json!({
+                    "deviceId": target,
+                    "keyId": body["targetKeyId"],
+                    "signaturePublicKey": body["targetSignaturePublicKey"],
+                    "authGeneration": body["targetAuthGeneration"],
+                    "status": "active",
+                    "verificationTier": "verified",
+                })
+            };
             return Ok(PlatformHttpResponse {
                 status: 200,
                 headers: Vec::new(),
-                body: b"{\"status\":\"active\"}".to_vec(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "device": device,
+                    "status": "active",
+                }))
+                .unwrap_or_default(),
             });
         }
 
@@ -1692,6 +1774,12 @@ impl PlatformTransport for CliPlatformTransport {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "did:web:chat.catbird.blue".to_string());
+        let allow_loopback = self.allow_loopback.read().map(|g| *g).unwrap_or(false)
+            || matches!(
+                &auth,
+                Some(PlatformAuth::Cab { auth, .. }) if auth.allow_loopback()
+            );
+        let max_response_bytes = self.max_response_bytes;
 
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -1699,9 +1787,12 @@ impl PlatformTransport for CliPlatformTransport {
                 .build()
                 .map_err(|e| MLSError::Internal(format!("build runtime: {e}")))?;
             rt.block_on(async move {
+                let validated_url =
+                    crate::http_policy::validate_endpoint_url(&request.url, allow_loopback)
+                        .map_err(|e| MLSError::invalid_input(e.to_string()))?;
                 let method = reqwest::Method::from_bytes(request.method.as_bytes())
                     .map_err(|e| MLSError::invalid_input(format!("invalid HTTP method: {e}")))?;
-                let mut builder = http.request(method, &request.url);
+                let mut builder = http.request(method, validated_url.as_str());
                 let mut has_auth = false;
                 for h in &request.headers {
                     if h.name.eq_ignore_ascii_case("authorization") {
@@ -1710,11 +1801,11 @@ impl PlatformTransport for CliPlatformTransport {
                     builder = builder.header(&h.name, &h.value);
                 }
                 if !has_auth {
-                    let req_origin = origin_key(&request.url);
+                    let req_origin = origin_key(validated_url.as_str());
                     let at_delivery =
                         req_origin.is_some() && req_origin == origin_key(&home_ds_endpoint);
                     let at_pds = req_origin.is_some() && req_origin == origin_key(&pds_endpoint);
-                    let method = extract_xrpc_nsid(&request.url);
+                    let method = extract_xrpc_nsid(validated_url.as_str());
                     let delivery_method = method
                         .as_deref()
                         .filter(|nsid| at_delivery && crate::mls::is_delivery_service_method(nsid));
@@ -1745,6 +1836,7 @@ impl PlatformTransport for CliPlatformTransport {
                                 &home_ds_did,
                                 nsid,
                                 &token,
+                                allow_loopback,
                             )
                             .await
                             .map_err(|e| {
@@ -1766,6 +1858,11 @@ impl PlatformTransport for CliPlatformTransport {
                     .await
                     .map_err(|e| MLSError::Internal(format!("HTTP transport failed: {e}")))?;
                 let status = resp.status().as_u16();
+                if resp.status().is_redirection() {
+                    return Err(MLSError::Internal(format!(
+                        "HTTP redirect ({status}) rejected"
+                    )));
+                }
                 let headers = resp
                     .headers()
                     .iter()
@@ -1776,11 +1873,10 @@ impl PlatformTransport for CliPlatformTransport {
                         })
                     })
                     .collect();
-                let body = resp
-                    .bytes()
-                    .await
-                    .map_err(|e| MLSError::Internal(format!("read HTTP body: {e}")))?
-                    .to_vec();
+                let body =
+                    crate::http_policy::read_bounded_bytes_with_limit(resp, max_response_bytes)
+                        .await
+                        .map_err(|e| MLSError::Internal(format!("read HTTP body: {e}")))?;
                 Ok(PlatformHttpResponse {
                     status,
                     headers,
@@ -1873,7 +1969,7 @@ impl CliUnifiedMlsClient {
             home_ds_endpoint,
             pds_endpoint,
             Arc::new(CliPlatformKeyStore::new_os_keyring()),
-            Arc::new(CliPlatformTransport::new()),
+            Arc::new(CliPlatformTransport::try_new()?),
         )
     }
 
@@ -1910,7 +2006,7 @@ impl CliUnifiedMlsClient {
             "http://127.0.0.1:9".into(),
             "http://127.0.0.1:9".into(),
             Arc::clone(&keystore),
-            Arc::new(CliPlatformTransport::new()),
+            Arc::new(CliPlatformTransport::try_new()?),
         )?;
         let key = keystore.load_or_create_db_key(client.did_hash.clone())?;
         let db = MlsAccountDb::open_native(
@@ -1952,6 +2048,23 @@ impl CliUnifiedMlsClient {
             "https://swan.place".to_string(),
             Arc::new(CliPlatformKeyStore::new_in_memory()),
             Arc::new(CliPlatformTransport::new_mock(pds_supports_spaces, false)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_for_testing_with_transport(
+        storage_root: PathBuf,
+        account_did: &str,
+        transport: Arc<CliPlatformTransport>,
+    ) -> anyhow::Result<Self> {
+        Self::open_inner(
+            storage_root,
+            account_did,
+            "did:web:chat.catbird.blue".to_string(),
+            "https://chat.catbird.blue".to_string(),
+            "https://swan.place".to_string(),
+            Arc::new(CliPlatformKeyStore::new_in_memory()),
+            transport,
         )
     }
 
@@ -2771,5 +2884,110 @@ mod tests {
         assert!(store
             .delete_account_keys("0123456789abcdef".to_string())
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn platform_transport_enforces_https_redirects_and_bounded_reads() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink_hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&sink_hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/xrpc/com.atproto.test.redirect",
+                get(|| async { (StatusCode::FOUND, [("location", "/sink")]) }),
+            )
+            .route(
+                "/sink",
+                get(move || {
+                    let counter = Arc::clone(&counter);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        "redirected"
+                    }
+                }),
+            )
+            .route(
+                "/xrpc/com.atproto.test.oversized",
+                get(|| async { "x".repeat(256) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}");
+
+        // 1. Non-HTTPS remote URL rejected before network or auth attachment.
+        let transport = CliPlatformTransport::try_new().unwrap();
+        transport.set_bearer_token(Some("secret-token".into()));
+        let remote_err = tokio::task::spawn_blocking(move || {
+            transport.execute_http(PlatformHttpRequest {
+                method: "GET".into(),
+                url: "http://remote.example/xrpc/com.atproto.server.getSession".into(),
+                headers: Vec::new(),
+                body: None,
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(remote_err.to_string().contains("https://"), "{remote_err}");
+
+        // 2. Loopback rejected when allow_loopback is explicitly disabled.
+        let transport = CliPlatformTransport::try_new().unwrap();
+        transport.set_allow_loopback(false);
+        let base_clone = base.clone();
+        let loopback_err = tokio::task::spawn_blocking(move || {
+            transport.execute_http(PlatformHttpRequest {
+                method: "GET".into(),
+                url: format!("{base_clone}/xrpc/com.atproto.test.oversized"),
+                headers: Vec::new(),
+                body: None,
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            loopback_err.to_string().contains("loopback"),
+            "{loopback_err}"
+        );
+
+        // 3. Redirect rejected without following to /sink.
+        let transport = CliPlatformTransport::try_new().unwrap();
+        let base_clone = base.clone();
+        let redir_err = tokio::task::spawn_blocking(move || {
+            transport.execute_http(PlatformHttpRequest {
+                method: "GET".into(),
+                url: format!("{base_clone}/xrpc/com.atproto.test.redirect"),
+                headers: Vec::new(),
+                body: None,
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(redir_err.to_string().contains("redirect"), "{redir_err}");
+        assert_eq!(sink_hits.load(Ordering::SeqCst), 0);
+
+        // 4. Oversized response rejected when exceeding cap.
+        let mut transport = CliPlatformTransport::try_new().unwrap();
+        transport.set_max_response_bytes(128);
+        let size_err = tokio::task::spawn_blocking(move || {
+            transport.execute_http(PlatformHttpRequest {
+                method: "GET".into(),
+                url: format!("{base}/xrpc/com.atproto.test.oversized"),
+                headers: Vec::new(),
+                body: None,
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(size_err.to_string().contains("size limit"), "{size_err}");
+
+        server.abort();
     }
 }

@@ -33,11 +33,8 @@ pub fn generate_binding_nonce() -> Result<String> {
 
 /// Sanitize a display device label to valid UTF-8 printable characters within 128 bytes.
 pub fn sanitize_device_label(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|&c| c >= ' ' && c != '\x7f')
-        .collect();
+    let sanitized = crate::sanitize::sanitize_single_line(raw);
+    let cleaned = sanitized.trim();
     if cleaned.is_empty() {
         return "catmos-cli".to_string();
     }
@@ -243,12 +240,34 @@ impl QrLinkResponderSession {
         &self.responder.offer
     }
 
-    pub fn device_label(&self) -> Option<&str> {
-        self.responder.offer.device_label.as_deref()
+    /// Sanitized single-line device label for safe terminal display.
+    /// Use [`Self::offer`] if the raw protocol value is needed.
+    pub fn device_label(&self) -> Option<String> {
+        self.responder
+            .offer
+            .device_label
+            .as_deref()
+            .map(|raw| {
+                crate::sanitize::sanitize_single_line(raw)
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
     }
 
-    pub fn client_id(&self) -> Option<&str> {
-        self.responder.offer.client_id.as_deref()
+    /// Sanitized single-line client ID for safe terminal display.
+    /// Use [`Self::offer`] if the raw protocol value is needed.
+    pub fn client_id(&self) -> Option<String> {
+        self.responder
+            .offer
+            .client_id
+            .as_deref()
+            .map(|raw| {
+                crate::sanitize::sanitize_single_line(raw)
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
     }
 
     pub fn jkt_new(&self) -> &str {
@@ -327,8 +346,78 @@ pub fn build_handoff_bundle(
     }
 }
 
+/// Approve `target_device_id` on the delivery service (cross-verifying against PDS via
+/// [`CliUnifiedMlsClient::approve_device`], persisting local sibling recognition and the
+/// canonical `#siblingLeafApproval` certificate atomically) and build a [`PartridgeAppHandoff`]
+/// from the persisted certificate.
+///
+/// Fails closed if approval is rejected by the delivery service, if no issued certificate was
+/// persisted, or if the issued certificate's target device ID, signing key, or auth generation
+/// differs from the device details confirmed with the user.
+pub fn approve_and_build_partridge_app_handoff(
+    client: &CliUnifiedMlsClient,
+    target_device_id: &str,
+    expected_signature_public_key: &[u8],
+    expected_auth_generation: i64,
+    epoch_root: Option<&[u8; 32]>,
+) -> Result<PartridgeAppHandoff> {
+    // Re-verify live DS device key and auth generation BEFORE submitting approveDevice
+    // so a key rotation or substitution between prompt and confirmation fails closed
+    // without approving an unconfirmed key on the delivery service.
+    let canonical_target = target_device_id.trim();
+    let live_target = client
+        .list_devices()
+        .context("refresh device list before approving target device")?
+        .into_iter()
+        .find(|d| d.device_id.eq_ignore_ascii_case(canonical_target))
+        .ok_or_else(|| {
+            anyhow!("target device {canonical_target} no longer present in device list")
+        })?;
+    ensure!(
+        live_target.signature_public_key.as_slice() == expected_signature_public_key,
+        "live target device {canonical_target} requesterSigningPublicKey changed since confirmation"
+    );
+    ensure!(
+        live_target.auth_generation == expected_auth_generation,
+        "live target device {canonical_target} requesterAuthGeneration {} changed from confirmed {}",
+        live_target.auth_generation,
+        expected_auth_generation
+    );
+
+    client
+        .approve_device(canonical_target)
+        .context("approve target device on delivery service before QR handoff")?;
+    let sibling_leaf_cert_json = client
+        .issued_sibling_leaf_approval(canonical_target)
+        .context("load issued blue.catbird.chat.defs#siblingLeafApproval")?
+        .ok_or_else(|| {
+            anyhow!(
+                "device {canonical_target} was approved but no issued siblingLeafApproval certificate was persisted"
+            )
+        })?;
+    verify_issued_cert_matches_target(
+        &sibling_leaf_cert_json,
+        canonical_target,
+        expected_signature_public_key,
+        expected_auth_generation,
+    )?;
+    let sig_bytes = extract_cert_signature_bytes(&sibling_leaf_cert_json)?;
+    Ok(PartridgeAppHandoff {
+        partridge_epoch_root: epoch_root
+            .map(|r| URL_SAFE_NO_PAD.encode(r))
+            .unwrap_or_default(),
+        sibling_approve_sig: URL_SAFE_NO_PAD.encode(sig_bytes),
+        sibling_leaf_cert_json,
+    })
+}
+
 /// Build a [`PartridgeAppHandoff`] on an existing active device by signing a canonical
-/// `blue.catbird.chat.defs#siblingLeafApproval` certificate for the target device.
+/// `blue.catbird.chat.defs#siblingLeafApproval` certificate locally without submitting
+/// `blue.catbird.chat.approveDevice`.
+///
+/// Live linking flows (such as `catmos partridge link --target-device-id`) MUST call
+/// [`approve_and_build_partridge_app_handoff`] so the target device is approved on the
+/// delivery service and recognized locally before sealing the handoff bundle.
 pub fn build_partridge_app_handoff(
     client: &CliUnifiedMlsClient,
     target_device_id: &str,
@@ -353,22 +442,58 @@ pub fn build_partridge_app_handoff(
     })
 }
 
-fn extract_cert_signature_bytes(cert_json: &str) -> Result<Vec<u8>> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(cert_json).context("parse siblingLeafApproval JSON")?;
-    let sig_field = parsed
-        .get("signature")
-        .ok_or_else(|| anyhow!("siblingLeafApproval missing signature field"))?;
-    let encoded = sig_field
+fn decode_lexicon_bytes_field(value: &serde_json::Value, field: &str) -> Result<Vec<u8>> {
+    let raw = value
+        .get(field)
+        .ok_or_else(|| anyhow!("siblingLeafApproval missing {field} field"))?;
+    let encoded = raw
         .get("$bytes")
         .and_then(serde_json::Value::as_str)
-        .or_else(|| sig_field.as_str())
-        .ok_or_else(|| anyhow!("siblingLeafApproval signature is not bytes/string"))?;
-    let decoded = STANDARD
+        .or_else(|| raw.as_str())
+        .ok_or_else(|| anyhow!("siblingLeafApproval {field} is not bytes/string"))?;
+    STANDARD
         .decode(encoded)
         .or_else(|_| STANDARD_NO_PAD.decode(encoded))
         .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))
-        .context("decode siblingLeafApproval signature")?;
+        .with_context(|| format!("decode siblingLeafApproval {field}"))
+}
+
+fn verify_issued_cert_matches_target(
+    cert_json: &str,
+    expected_device_id: &str,
+    expected_signature_public_key: &[u8],
+    expected_auth_generation: i64,
+) -> Result<()> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(cert_json).context("parse siblingLeafApproval JSON")?;
+    let cert_device_id = parsed
+        .get("requesterDeviceId")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("siblingLeafApproval missing requesterDeviceId field"))?;
+    ensure!(
+        cert_device_id.eq_ignore_ascii_case(expected_device_id.trim()),
+        "issued siblingLeafApproval requesterDeviceId {cert_device_id} did not match confirmed target {expected_device_id}"
+    );
+    let cert_pk = decode_lexicon_bytes_field(&parsed, "requesterSigningPublicKey")?;
+    ensure!(
+        cert_pk.as_slice() == expected_signature_public_key,
+        "issued siblingLeafApproval requesterSigningPublicKey did not match confirmed target key"
+    );
+    let cert_auth_gen = parsed
+        .get("requesterAuthGeneration")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| anyhow!("siblingLeafApproval missing requesterAuthGeneration field"))?;
+    ensure!(
+        cert_auth_gen == expected_auth_generation,
+        "issued siblingLeafApproval requesterAuthGeneration {cert_auth_gen} did not match confirmed generation {expected_auth_generation}"
+    );
+    Ok(())
+}
+
+fn extract_cert_signature_bytes(cert_json: &str) -> Result<Vec<u8>> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(cert_json).context("parse siblingLeafApproval JSON")?;
+    let decoded = decode_lexicon_bytes_field(&parsed, "signature")?;
     ensure!(
         decoded.len() == 64,
         "expected 64-byte Ed25519 signature, got {} bytes",
@@ -639,7 +764,7 @@ mod tests {
         // Existing device scans QR JSON, verifies `k`, and posts Stage-2 `kem_accept`.
         let responder = QrLinkResponderSession::accept_qr_payload(relay.as_ref(), &offer.qr_json)
             .expect("responder accept QR payload");
-        assert_eq!(responder.device_label(), Some("MacBook Pro CLI"));
+        assert_eq!(responder.device_label().as_deref(), Some("MacBook Pro CLI"));
         assert_eq!(responder.jkt_new(), binding_nonce);
 
         // New device polls Stage-2 `kem_accept` and derives identical 2-digit check code.
@@ -767,5 +892,246 @@ mod tests {
             .await
             .expect_err("new device must see cancelled/deleted channel");
         assert!(wait_err.to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn sanitize_device_label_strips_ansi_c1_and_bidi_controls() {
+        assert_eq!(
+            sanitize_device_label(
+                "  \x1b[31mMacBook\x1b[0m \x1b]52;c;cHduZWQ=\x07\u{009B}32mPro\u{202E}CLI  "
+            ),
+            "MacBook ProCLI"
+        );
+        assert_eq!(
+            sanitize_device_label("\x1b[31m\u{202E}\u{0090}x\u{009C}"),
+            "catmos-cli"
+        );
+        assert_eq!(
+            sanitize_device_label("開発用 Laptop 🚀"),
+            "開発用 Laptop 🚀"
+        );
+    }
+
+    #[test]
+    fn responder_getters_sanitize_malicious_relay_offer_fields() {
+        let relay = MockRelayTransport::new("https://relay.catmos.test");
+        let binding_nonce = generate_binding_nonce().unwrap();
+        // Bypass initiator-side sanitize_device_label by building a raw protocol offer directly
+        // (simulating an untrusted peer/relay supplying malicious Stage-1 fields).
+        let malicious_label =
+            "\x1b[31mEvil\x1b]8;;https://phish.test\x07Laptop\x1b]8;;\x07\u{202E}\u{009B}2J";
+        let malicious_client_id = "https://evil.test/\x1b]52;c;cHduZWQ=\x07client\r\nspoof";
+        let initiator = QrRendezvousInitiator::start(
+            &binding_nonce,
+            Some(malicious_client_id),
+            Some(malicious_label),
+        )
+        .unwrap();
+        let channel = relay_http::post_rendezvous_offer(
+            &relay,
+            "https://relay.catmos.test",
+            &initiator.offer_bytes,
+        )
+        .unwrap();
+        let qr_json = initiator
+            .qr_payload(&channel.url)
+            .unwrap()
+            .to_qr_json()
+            .unwrap();
+
+        let responder = QrLinkResponderSession::accept_qr_payload(&relay, &qr_json).unwrap();
+        assert_eq!(responder.device_label().as_deref(), Some("EvilLaptop"));
+        assert_eq!(
+            responder.client_id().as_deref(),
+            Some("https://evil.test/client spoof")
+        );
+        // Canonical raw offer remains untouched.
+        assert_eq!(
+            responder.offer().device_label.as_deref(),
+            Some(malicious_label)
+        );
+    }
+
+    #[test]
+    fn p2_qr_approve_and_build_handoff_approves_on_ds_persists_cert_and_applies_on_new_device() {
+        let shared_transport = Arc::new(crate::unified_client::CliPlatformTransport::new_mock(
+            true, true,
+        ));
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+
+        let dev_a_dir = tempfile::tempdir().unwrap();
+        let dev_a = CliUnifiedMlsClient::open_for_testing_with_transport(
+            dev_a_dir.path().to_path_buf(),
+            did,
+            shared_transport.clone(),
+        )
+        .unwrap();
+        dev_a.enroll_with_fixture_grant().unwrap();
+
+        shared_transport.set_mock_enrollment_requires_approval(true);
+        let dev_b_dir = tempfile::tempdir().unwrap();
+        let dev_b = CliUnifiedMlsClient::open_for_testing_with_transport(
+            dev_b_dir.path().to_path_buf(),
+            did,
+            shared_transport.clone(),
+        )
+        .unwrap();
+        dev_b.enroll_with_fixture_grant().unwrap();
+        assert!(dev_b.is_device_pending_approval().unwrap());
+
+        let listed_b = dev_a
+            .list_devices()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.device_id == dev_b.device_id())
+            .expect("pending device B visible in list_devices");
+        assert_eq!(listed_b.status, "pending_approval");
+        assert!(shared_transport.mock_approve_device_calls().is_empty());
+
+        let handoff = approve_and_build_partridge_app_handoff(
+            &dev_a,
+            &listed_b.device_id,
+            &listed_b.signature_public_key,
+            listed_b.auth_generation,
+            Some(&[0xBBu8; 32]),
+        )
+        .expect("approve target device on DS and build PartridgeAppHandoff");
+
+        assert_eq!(
+            shared_transport.mock_approve_device_calls(),
+            vec![listed_b.device_id.clone()],
+            "QR handoff MUST call blue.catbird.chat.approveDevice on the DS"
+        );
+        let listed_b_after = dev_a
+            .list_devices()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.device_id == dev_b.device_id())
+            .expect("device B still visible after approval");
+        assert_eq!(listed_b_after.status, "active");
+
+        let persisted_cert = dev_a
+            .issued_sibling_leaf_approval(&listed_b.device_id)
+            .unwrap()
+            .expect("issued siblingLeafApproval must be persisted after approval");
+        assert_eq!(handoff.sibling_leaf_cert_json, persisted_cert);
+
+        let applied = apply_partridge_app_handoff(&dev_b, &handoff)
+            .expect("apply approved PartridgeAppHandoff on new device");
+        assert!(applied.admission_proof_stored);
+        assert!(applied.has_epoch_root);
+        assert!(applied.has_sibling_approve_sig);
+    }
+
+    #[test]
+    fn p2_qr_approve_and_build_handoff_fails_closed_when_ds_rejects_approval() {
+        let shared_transport = Arc::new(crate::unified_client::CliPlatformTransport::new_mock(
+            true, true,
+        ));
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+
+        let dev_a_dir = tempfile::tempdir().unwrap();
+        let dev_a = CliUnifiedMlsClient::open_for_testing_with_transport(
+            dev_a_dir.path().to_path_buf(),
+            did,
+            shared_transport.clone(),
+        )
+        .unwrap();
+        dev_a.enroll_with_fixture_grant().unwrap();
+
+        shared_transport.set_mock_enrollment_requires_approval(true);
+        let dev_b_dir = tempfile::tempdir().unwrap();
+        let dev_b = CliUnifiedMlsClient::open_for_testing_with_transport(
+            dev_b_dir.path().to_path_buf(),
+            did,
+            shared_transport.clone(),
+        )
+        .unwrap();
+        dev_b.enroll_with_fixture_grant().unwrap();
+
+        let listed_b = dev_a
+            .list_devices()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.device_id == dev_b.device_id())
+            .unwrap();
+
+        shared_transport.set_mock_fail_approve_device(true);
+        let err = approve_and_build_partridge_app_handoff(
+            &dev_a,
+            &listed_b.device_id,
+            &listed_b.signature_public_key,
+            listed_b.auth_generation,
+            None,
+        )
+        .expect_err("DS rejection of approveDevice MUST fail closed");
+        assert!(err
+            .to_string()
+            .contains("approve target device on delivery service"));
+        assert_eq!(
+            shared_transport.mock_approve_device_calls(),
+            vec![listed_b.device_id.clone()]
+        );
+        assert!(
+            dev_a
+                .issued_sibling_leaf_approval(&listed_b.device_id)
+                .unwrap()
+                .is_none(),
+            "no siblingLeafApproval certificate may be persisted when approveDevice fails"
+        );
+    }
+
+    #[test]
+    fn p2_qr_approve_and_build_handoff_rejects_mismatched_expected_key() {
+        let shared_transport = Arc::new(crate::unified_client::CliPlatformTransport::new_mock(
+            true, true,
+        ));
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+
+        let dev_a_dir = tempfile::tempdir().unwrap();
+        let dev_a = CliUnifiedMlsClient::open_for_testing_with_transport(
+            dev_a_dir.path().to_path_buf(),
+            did,
+            shared_transport.clone(),
+        )
+        .unwrap();
+        dev_a.enroll_with_fixture_grant().unwrap();
+
+        shared_transport.set_mock_enrollment_requires_approval(true);
+        let dev_b_dir = tempfile::tempdir().unwrap();
+        let dev_b = CliUnifiedMlsClient::open_for_testing_with_transport(
+            dev_b_dir.path().to_path_buf(),
+            did,
+            shared_transport.clone(),
+        )
+        .unwrap();
+        dev_b.enroll_with_fixture_grant().unwrap();
+
+        let listed_b = dev_a
+            .list_devices()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.device_id == dev_b.device_id())
+            .unwrap();
+
+        let mut wrong_key = listed_b.signature_public_key.clone();
+        wrong_key[0] ^= 0xff;
+        let err = approve_and_build_partridge_app_handoff(
+            &dev_a,
+            &listed_b.device_id,
+            &wrong_key,
+            listed_b.auth_generation,
+            None,
+        )
+        .expect_err("key mismatch against confirmed target MUST fail closed");
+        assert!(err.to_string().contains("requesterSigningPublicKey"));
+        assert!(
+            shared_transport.mock_approve_device_calls().is_empty(),
+            "key mismatch MUST fail closed before calling approveDevice on the DS"
+        );
+        assert!(dev_a
+            .issued_sibling_leaf_approval(&listed_b.device_id)
+            .unwrap()
+            .is_none());
     }
 }

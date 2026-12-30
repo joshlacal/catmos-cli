@@ -17,10 +17,11 @@ use catmos_core::chat::ChatService;
 use catmos_core::mls::MLS_CIPHER_SUITE;
 use catmos_core::qr::{format_otc_pairing_uri, parse_otc_pairing_uri, render_terminal_qr};
 use catmos_core::qr_login::{
-    apply_partridge_app_handoff, build_handoff_bundle, build_partridge_app_handoff,
+    apply_partridge_app_handoff, approve_and_build_partridge_app_handoff, build_handoff_bundle,
     default_device_label, generate_binding_nonce, sanitize_device_label, QrLinkResponderSession,
     QrLoginOfferState,
 };
+use catmos_core::sanitize::{sanitize_multiline, sanitize_single_line};
 use catmos_core::storage::aliases::AliasStore;
 use catmos_core::storage::config::Config;
 use catmos_core::storage::db::Database;
@@ -622,8 +623,9 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
 
                 let login_target = handle.as_deref().unwrap_or(&bundle.did);
                 println!(
-                    "QR handoff received for {}. Continuing with standard ATProto OAuth sign-in for {login_target}...",
-                    bundle.did
+                    "QR handoff received for {}. Continuing with standard ATProto OAuth sign-in for {}...",
+                    sanitize_single_line(&bundle.did),
+                    sanitize_single_line(login_target)
                 );
                 let account = auth.login(login_target).await?;
 
@@ -633,13 +635,18 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 let mut config = Config::load()?;
                 config.default_account = Some(account.did.clone());
                 config.save()?;
-                println!("Logged in as {} ({})", account.handle, account.did);
+                println!(
+                    "Logged in as {} ({})",
+                    sanitize_single_line(&account.handle),
+                    sanitize_single_line(&account.did)
+                );
 
                 if let Some(ref app_handoff) = bundle.app_handoff {
                     if !account.did.eq_ignore_ascii_case(&bundle.did) {
                         eprintln!(
                             "Warning: signed-in DID ({}) differs from QR handoff DID ({}); skipping Partridge handoff.",
-                            account.did, bundle.did
+                            sanitize_single_line(&account.did),
+                            sanitize_single_line(&bundle.did)
                         );
                     } else {
                         match open_unified_with_grant(&config, &account.did).await {
@@ -653,7 +660,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                                 if let Ok((receipt, _)) = client.enable_and_enroll(&grants) {
                                     println!(
                                         "Enrolled device {} (pending_approval={})",
-                                        receipt.device_id,
+                                        sanitize_single_line(&receipt.device_id),
                                         client.is_device_pending_approval().unwrap_or(false)
                                     );
                                 }
@@ -716,7 +723,11 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             let mut config = Config::load()?;
             config.default_account = Some(did.clone());
             config.save()?;
-            println!("Logged in as {saved_handle} ({did})");
+            println!(
+                "Logged in as {} ({})",
+                sanitize_single_line(&saved_handle),
+                sanitize_single_line(&did)
+            );
         }
 
         Commands::Logout => {
@@ -767,10 +778,14 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     };
                     match acct.handle.as_deref() {
                         Some(handle) => {
-                            println!("  {} (@{}){active_marker}", acct.did, handle);
+                            println!(
+                                "  {} (@{}){active_marker}",
+                                sanitize_single_line(&acct.did),
+                                sanitize_single_line(handle)
+                            );
                         }
                         None => {
-                            println!("  {}{active_marker}", acct.did);
+                            println!("  {}{active_marker}", sanitize_single_line(&acct.did));
                         }
                     }
                 }
@@ -789,7 +804,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             let canonical_did = Config::resolve_switch_target(&handle, &saved, &resolvers).await?;
             config.default_account = Some(canonical_did.clone());
             config.save()?;
-            println!("Switched to {canonical_did}");
+            println!("Switched to {}", sanitize_single_line(&canonical_did));
         }
 
         // ── Data commands ────────────────────────────────────────────────
@@ -803,13 +818,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             }
 
             for c in &convos {
-                let name = c.name.as_deref().unwrap_or("<unnamed>");
-                println!(
-                    "  {name}  members={} epoch={} id={}",
-                    c.members.len(),
-                    c.epoch,
-                    catmos_tui::app::short_prefix(&c.group_id, 12)
-                );
+                println!("{}", format_convo_list_line(c));
             }
         }
 
@@ -835,48 +844,8 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 return Ok(());
             }
 
-            let mut shown_join = false;
-            for m in &messages {
-                // Skip decryption failures
-                if let MessageContent::System(t) = &m.content {
-                    if t.contains("Decryption failed") {
-                        shown_join = true;
-                        continue;
-                    }
-                }
-                if matches!(&m.content, MessageContent::Unknown) {
-                    continue;
-                }
-
-                if shown_join {
-                    shown_join = false;
-                    println!("  ── You joined this conversation ──");
-                }
-
-                let sender_did = m.sender_did.as_deref().unwrap_or("unknown");
-                let bare_sender = sender_did.split('#').next().unwrap_or(sender_did);
-                let sender = if bare_sender == my_did {
-                    "you".to_string()
-                } else if let Some(handle) = handle_cache.get(bare_sender) {
-                    handle.clone()
-                } else {
-                    bare_sender
-                        .rsplit(':')
-                        .next()
-                        .unwrap_or(bare_sender)
-                        .to_string()
-                };
-                let ts = m.created_at.format("%H:%M");
-                let body = match &m.content {
-                    MessageContent::Text(t) => t.clone(),
-                    MessageContent::Reaction { emoji, .. } => format!("[reaction: {emoji}]"),
-                    MessageContent::System(t) => t.clone(),
-                    MessageContent::Unknown => continue,
-                };
-                println!("[{ts}] {sender}: {body}");
-            }
-            if shown_join {
-                println!("  ── You joined this conversation ──");
+            for line in format_message_history_lines(&messages, &my_did, &handle_cache) {
+                println!("{line}");
             }
         }
 
@@ -906,22 +875,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
 
             let handle_cache = svc.handle_cache().await;
             for m in &convo_data.members {
-                let role = if m.is_admin {
-                    " [admin]"
-                } else if m.is_moderator {
-                    " [mod]"
-                } else {
-                    ""
-                };
-                let device = m
-                    .device_name
-                    .as_deref()
-                    .unwrap_or_else(|| m.device_id.as_deref().unwrap_or("?"));
-                let display = handle_cache
-                    .get(&m.user_did)
-                    .map(|h| h.as_str())
-                    .unwrap_or(&m.user_did);
-                println!("  {display} ({device}){role}");
+                println!("{}", format_member_list_line(m, &handle_cache));
             }
         }
 
@@ -959,21 +913,9 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     .find(|c| c.group_id == convo_id || c.conversation_id == convo_id)
                     .ok_or_else(|| anyhow::anyhow!("Conversation not found"))?;
 
-                println!("Name:         {}", c.name.as_deref().unwrap_or("<unnamed>"));
-                println!("Convo ID:     {}", c.conversation_id);
-                println!("Group ID:     {}", c.group_id);
-                println!("Creator:      {}", c.creator);
-                println!("Epoch:        {}", c.epoch);
-                println!("Cipher suite: {}", c.cipher_suite);
-                println!("Members:      {}", c.members.len());
-                println!("Created:      {}", c.created_at);
-                if let Some(ref desc) = c.description {
-                    println!("Description:  {desc}");
+                for line in format_convo_info_lines(c) {
+                    println!("{line}");
                 }
-                if let Some(last) = c.last_message_at {
-                    println!("Last message: {last}");
-                }
-                println!("Unread:       {}", c.unread_count);
             }
 
             ConvoCommands::Join { convo_id } => {
@@ -1096,11 +1038,12 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 if json {
                     println!("{}", serde_json::to_string(&info)?);
                 } else if let Some(ref url) = info.invite_url {
-                    println!("{url}");
+                    println!("{}", sanitize_single_line(url));
                 } else {
                     println!(
                         "Created invite link {} for conversation {}",
-                        info.invite_link_id, info.conversation_id
+                        sanitize_single_line(&info.invite_link_id),
+                        sanitize_single_line(&info.conversation_id)
                     );
                 }
             }
@@ -1113,7 +1056,9 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 } else {
                     println!(
                         "Redeemed invite link {} for conversation {} (outcome={:?})",
-                        result.invite_link_id, result.conversation_id, result.outcome
+                        sanitize_single_line(&result.invite_link_id),
+                        sanitize_single_line(&result.conversation_id),
+                        result.outcome
                     );
                 }
             }
@@ -1129,63 +1074,8 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 if devices.is_empty() {
                     println!("No devices registered.");
                 } else {
-                    let mut alert_lines: Vec<String> = Vec::new();
-                    if local_pending {
-                        alert_lines.push(
-                            "This device is PENDING APPROVAL — approve from an active sibling (`catmos device approve <id>`) or pair with `catmos partridge otc-start`."
-                                .to_string(),
-                        );
-                    }
-                    for d in &devices {
-                        let name = d.device_name.as_deref().unwrap_or(&d.device_id);
-                        let mut tags = vec![format!("[{}]", d.status)];
-                        if d.is_current_device {
-                            tags.push("[current]".to_string());
-                        }
-                        if d.unrecognized {
-                            tags.push("[UNRECOGNIZED]".to_string());
-                        }
-                        if d.status == "pds_only" {
-                            tags.push("[PDS_ONLY - ghost device]".to_string());
-                        } else if d.status == "witness_only" {
-                            tags.push("[WITNESS_ONLY - split-view anomaly]".to_string());
-                        } else if d.status == "ds_unavailable" {
-                            tags.push("[DS_UNAVAILABLE - PDS verified]".to_string());
-                        } else if d.status == "pending_approval" {
-                            tags.push("[PENDING_APPROVAL]".to_string());
-                        }
-                        println!(
-                            "  {} {} (did={}#{}, id={})",
-                            name,
-                            tags.join(" "),
-                            self_did,
-                            d.device_id,
-                            d.device_id
-                        );
-                        if !d.is_current_device && d.status == "pending_approval" {
-                            alert_lines.push(format!(
-                                "Pending sibling device {} — approve (`catmos device approve {}`) or revoke (`catmos device remove {}`).",
-                                d.device_id, d.device_id, d.device_id
-                            ));
-                        } else if d.unrecognized
-                            || matches!(d.status.as_str(), "pds_only" | "witness_only")
-                        {
-                            alert_lines.push(format!(
-                                "UNRECOGNIZED device {} (status={}) — revoke immediately: `catmos device remove {}`",
-                                d.device_id, d.status, d.device_id
-                            ));
-                        } else if d.status == "ds_unavailable" {
-                            alert_lines.push(
-                                "Home delivery service unavailable; device inventory verified from PDS CARv1 records."
-                                    .to_string(),
-                            );
-                        }
-                    }
-                    if !alert_lines.is_empty() {
-                        println!("\nSECURITY ALERTS:");
-                        for alert in alert_lines {
-                            println!("  ! {alert}");
-                        }
+                    for line in format_device_list_lines(&self_did, &devices, local_pending) {
+                        println!("{line}");
                     }
                 }
             }
@@ -1459,7 +1349,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     println!("(no blocks)");
                 } else {
                     for did in blocks {
-                        println!("{did}");
+                        println!("{}", sanitize_single_line(&did));
                     }
                 }
             }
@@ -1658,14 +1548,17 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                 PartridgeCommands::PeerRepin { peer_did, yes } => {
                     let client = open_unified_for_did(&config, &did).await?;
                     let proposal = client.propose_peer_repin(&peer_did)?;
-                    println!("Peer mailbox re-pin proposal for {}:", proposal.did);
+                    let clean_did = sanitize_single_line(&proposal.did);
+                    let clean_head = sanitize_single_line(&proposal.offered_head_hex);
+                    let clean_sn = sanitize_single_line(&proposal.safety_number);
+                    println!("Peer mailbox re-pin proposal for {clean_did}:");
                     println!("  Previous epoch:    {:?}", proposal.previous_seq);
                     if let Some(ref old_sn) = proposal.old_safety_number {
-                        println!("  Old safety number: {old_sn}");
+                        println!("  Old safety number: {}", sanitize_single_line(old_sn));
                     }
                     println!("  Offered epoch:     {}", proposal.offered_seq);
-                    println!("  Offered head:      {}", proposal.offered_head_hex);
-                    println!("  New safety number: {}", proposal.safety_number);
+                    println!("  Offered head:      {clean_head}");
+                    println!("  New safety number: {clean_sn}");
                     if proposal.hold_remaining_ms > 0 {
                         println!(
                             "  72-hour hold remaining: {} ms (re-pin may be rejected until hold expires)",
@@ -1674,8 +1567,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     }
                     if !yes {
                         eprint!(
-                            "Confirm re-pinning {} to safety number `{}`? [y/N]: ",
-                            proposal.did, proposal.safety_number
+                            "Confirm re-pinning {clean_did} to safety number `{clean_sn}`? [y/N]: ",
                         );
                         let mut answer = String::new();
                         std::io::stdin().read_line(&mut answer)?;
@@ -1691,8 +1583,8 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     let confirmed_head = hex::decode(&proposal.offered_head_hex)?;
                     client.repin_peer(&peer_did, confirmed_head)?;
                     println!(
-                        "Re-pinned peer {} to epoch {} (safety number {}).",
-                        proposal.did, proposal.offered_seq, proposal.safety_number
+                        "Re-pinned peer {clean_did} to epoch {} (safety number {clean_sn}).",
+                        proposal.offered_seq
                     );
                 }
                 PartridgeCommands::SetWitness { endpoint, clear } => {
@@ -1781,26 +1673,20 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         None
                     };
 
-                    println!("New device requesting link:");
-                    println!(
-                        "  Device label: {}",
-                        session.device_label().unwrap_or("<unspecified>")
-                    );
-                    if let Some(cid) = session.client_id() {
-                        println!("  Client ID:    {cid}");
-                    }
-                    println!("  Session bind: {}", session.jkt_new());
-                    if let Some(ref target) = explicit_target {
-                        println!(
-                            "  Target device: {} ({}, status={})",
-                            target.device_id,
-                            target.device_name.as_deref().unwrap_or("<unnamed>"),
-                            target.status
-                        );
+                    for line in format_qr_link_prompt_lines(
+                        session.device_label().as_deref(),
+                        session.client_id().as_deref(),
+                        session.jkt_new(),
+                        explicit_target.as_ref(),
+                    ) {
+                        println!("{line}");
                     }
 
                     if !yes {
-                        eprint!("Approve linking this device to {did}? [y/N]: ");
+                        eprint!(
+                            "Approve linking this device to {}? [y/N]: ",
+                            sanitize_single_line(&did)
+                        );
                         let mut answer = String::new();
                         if let Some(ref mut reader) = stdin_handle {
                             reader.read_line(&mut answer)?;
@@ -1837,10 +1723,11 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         );
                     }
 
-                    // Build PartridgeAppHandoff ONLY when `--target-device-id` was explicitly
-                    // specified and confirmed above (never auto-approve an unconfirmed pending device).
+                    // Approve target device on DS and build PartridgeAppHandoff ONLY when
+                    // `--target-device-id` was explicitly specified and confirmed above
+                    // (never auto-approve an unconfirmed pending device).
                     let app_handoff = if let Some(ref target) = explicit_target {
-                        match build_partridge_app_handoff(
+                        match approve_and_build_partridge_app_handoff(
                             &client,
                             &target.device_id,
                             &target.signature_public_key,
@@ -1859,7 +1746,11 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
 
                     let bundle = build_handoff_bundle(&did, app_handoff);
                     session.confirm_and_send_handoff(&transport, &entered_code, &bundle)?;
-                    println!("Sent encrypted handoff bundle to the new device.");
+                    if explicit_target.is_some() {
+                        println!("Approved target device and sent encrypted handoff bundle to the new device.");
+                    } else {
+                        println!("Sent encrypted handoff bundle to the new device.");
+                    }
                 }
                 PartridgeCommands::Reindex { convo } => {
                     let client = open_unified_for_did(&config, &did).await?;
@@ -1913,6 +1804,234 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+fn format_convo_list_line(c: &catmos_core::types::Conversation) -> String {
+    let name = c
+        .name
+        .as_deref()
+        .map(sanitize_single_line)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "<unnamed>".to_string());
+    let group_id = sanitize_single_line(catmos_tui::app::short_prefix(&c.group_id, 12));
+    format!(
+        "  {name}  members={} epoch={} id={group_id}",
+        c.members.len(),
+        c.epoch,
+    )
+}
+
+fn format_message_history_lines(
+    messages: &[catmos_core::types::Message],
+    my_did: &str,
+    handle_cache: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut shown_join = false;
+    for m in messages {
+        // Only locally-originated decryption failures can trigger the join divider.
+        if matches!(&m.content, MessageContent::LocalDecryptionFailure) {
+            shown_join = true;
+            continue;
+        }
+        if matches!(&m.content, MessageContent::Unknown) {
+            continue;
+        }
+
+        if shown_join {
+            shown_join = false;
+            out.push("  ── You joined this conversation ──".to_string());
+        }
+
+        let sender_did = m.sender_did.as_deref().unwrap_or("unknown");
+        let bare_sender = sender_did.split('#').next().unwrap_or(sender_did);
+        let raw_sender = if bare_sender == my_did {
+            "you".to_string()
+        } else if let Some(handle) = handle_cache.get(bare_sender) {
+            handle.clone()
+        } else {
+            bare_sender
+                .rsplit(':')
+                .next()
+                .unwrap_or(bare_sender)
+                .to_string()
+        };
+        let sender = sanitize_single_line(&raw_sender);
+        let ts = m.created_at.format("%H:%M");
+        let body = match &m.content {
+            MessageContent::Text(t) => sanitize_multiline(t),
+            MessageContent::Reaction { emoji, .. } => {
+                format!("[reaction: {}]", sanitize_single_line(emoji))
+            }
+            MessageContent::System(t) => sanitize_single_line(t),
+            MessageContent::LocalDecryptionFailure | MessageContent::Unknown => continue,
+        };
+        out.push(format!("[{ts}] {sender}: {body}"));
+    }
+    if shown_join {
+        out.push("  ── You joined this conversation ──".to_string());
+    }
+    out
+}
+
+fn format_member_list_line(
+    m: &catmos_core::types::Member,
+    handle_cache: &std::collections::HashMap<String, String>,
+) -> String {
+    let role = if m.is_admin {
+        " [admin]"
+    } else if m.is_moderator {
+        " [mod]"
+    } else {
+        ""
+    };
+    let raw_device = m
+        .device_name
+        .as_deref()
+        .unwrap_or_else(|| m.device_id.as_deref().unwrap_or("?"));
+    let raw_display = handle_cache
+        .get(&m.user_did)
+        .map(|h| h.as_str())
+        .unwrap_or(&m.user_did);
+    let display = sanitize_single_line(raw_display);
+    let device = sanitize_single_line(raw_device);
+    format!("  {display} ({device}){role}")
+}
+
+fn format_convo_info_lines(c: &catmos_core::types::Conversation) -> Vec<String> {
+    let name = c
+        .name
+        .as_deref()
+        .map(sanitize_single_line)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "<unnamed>".to_string());
+    let mut out = vec![
+        format!("Name:         {name}"),
+        format!("Convo ID:     {}", sanitize_single_line(&c.conversation_id)),
+        format!("Group ID:     {}", sanitize_single_line(&c.group_id)),
+        format!("Creator:      {}", sanitize_single_line(&c.creator)),
+        format!("Epoch:        {}", c.epoch),
+        format!("Cipher suite: {}", sanitize_single_line(&c.cipher_suite)),
+        format!("Members:      {}", c.members.len()),
+        format!("Created:      {}", c.created_at),
+    ];
+    if let Some(ref desc) = c.description {
+        out.push(format!("Description:  {}", sanitize_single_line(desc)));
+    }
+    if let Some(last) = c.last_message_at {
+        out.push(format!("Last message: {last}"));
+    }
+    out.push(format!("Unread:       {}", c.unread_count));
+    out
+}
+
+fn format_device_list_lines(
+    self_did: &str,
+    devices: &[catmos_core::unified_client::RegisteredDeviceInfo],
+    local_pending: bool,
+) -> Vec<String> {
+    let clean_self_did = sanitize_single_line(self_did);
+    let mut out = Vec::new();
+    let mut alert_lines: Vec<String> = Vec::new();
+    if local_pending {
+        alert_lines.push(
+            "This device is PENDING APPROVAL — approve from an active sibling (`catmos device approve <id>`) or pair with `catmos partridge otc-start`."
+                .to_string(),
+        );
+    }
+    for d in devices {
+        let clean_id = sanitize_single_line(&d.device_id);
+        let clean_status = sanitize_single_line(&d.status);
+        let name = d
+            .device_name
+            .as_deref()
+            .map(sanitize_single_line)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| clean_id.clone());
+        let mut tags = vec![format!("[{clean_status}]")];
+        if d.is_current_device {
+            tags.push("[current]".to_string());
+        }
+        if d.unrecognized {
+            tags.push("[UNRECOGNIZED]".to_string());
+        }
+        if d.status == "pds_only" {
+            tags.push("[PDS_ONLY - ghost device]".to_string());
+        } else if d.status == "witness_only" {
+            tags.push("[WITNESS_ONLY - split-view anomaly]".to_string());
+        } else if d.status == "ds_unavailable" {
+            tags.push("[DS_UNAVAILABLE - PDS verified]".to_string());
+        } else if d.status == "pending_approval" {
+            tags.push("[PENDING_APPROVAL]".to_string());
+        }
+        out.push(format!(
+            "  {} {} (did={}#{}, id={})",
+            name,
+            tags.join(" "),
+            clean_self_did,
+            clean_id,
+            clean_id
+        ));
+        if !d.is_current_device && d.status == "pending_approval" {
+            alert_lines.push(format!(
+                "Pending sibling device {clean_id} — approve (`catmos device approve {clean_id}`) or revoke (`catmos device remove {clean_id}`)."
+            ));
+        } else if d.unrecognized || matches!(d.status.as_str(), "pds_only" | "witness_only") {
+            alert_lines.push(format!(
+                "UNRECOGNIZED device {clean_id} (status={clean_status}) — revoke immediately: `catmos device remove {clean_id}`"
+            ));
+        } else if d.status == "ds_unavailable" {
+            alert_lines.push(
+                "Home delivery service unavailable; device inventory verified from PDS CARv1 records."
+                    .to_string(),
+            );
+        }
+    }
+    if !alert_lines.is_empty() {
+        out.push("\nSECURITY ALERTS:".to_string());
+        for alert in alert_lines {
+            out.push(format!("  ! {alert}"));
+        }
+    }
+    out
+}
+
+fn format_qr_link_prompt_lines(
+    device_label: Option<&str>,
+    client_id: Option<&str>,
+    jkt_new: &str,
+    explicit_target: Option<&catmos_core::unified_client::RegisteredDeviceInfo>,
+) -> Vec<String> {
+    let clean_label = device_label
+        .map(sanitize_single_line)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "<unspecified>".to_string());
+    let mut out = vec![
+        "New device requesting link:".to_string(),
+        format!("  Device label: {clean_label}"),
+    ];
+    if let Some(cid) = client_id
+        .map(sanitize_single_line)
+        .filter(|s| !s.trim().is_empty())
+    {
+        out.push(format!("  Client ID:    {cid}"));
+    }
+    out.push(format!("  Session bind: {}", sanitize_single_line(jkt_new)));
+    if let Some(target) = explicit_target {
+        let target_name = target
+            .device_name
+            .as_deref()
+            .map(sanitize_single_line)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "<unnamed>".to_string());
+        out.push(format!(
+            "  Target device: {} ({}, status={})",
+            sanitize_single_line(&target.device_id),
+            target_name,
+            sanitize_single_line(&target.status)
+        ));
+    }
+    out
 }
 
 /// Validate and normalize a user-supplied AT Protocol handle or DID on `catmos login`.
@@ -2357,5 +2476,170 @@ mod tests {
                 "missing `{expected}` in top-level --help"
             );
         }
+    }
+
+    #[test]
+    fn cli_formatters_strip_terminal_escapes_and_bidi_controls() {
+        let now: catmos_core::types::Conversation = serde_json::from_value(serde_json::json!({
+            "conversation_id": "convo\x1b[31m1",
+            "group_id": "group\u{202E}1234567890",
+            "name": "\x1b[31mRed\x1b[0m \x1b]52;c;cHduZWQ=\x07Room\u{202E}",
+            "description": "Desc\r\x1b]8;;https://evil.test\x07Link\x1b]8;;\x07\u{009B}2J",
+            "creator": "did:plc:creator\x1b[1m",
+            "epoch": 3,
+            "cipher_suite": "MLS_128",
+            "members": [{
+                "did": "did:plc:alice",
+                "user_did": "did:plc:alice",
+                "device_id": "dev-1",
+                "device_name": "\x1b[32mPhone\x1b[0m\u{202E}",
+                "is_admin": true,
+                "is_moderator": false,
+                "joined_at": "2026-12-14T00:00:00Z"
+            }],
+            "created_at": "2026-12-14T00:00:00Z",
+            "last_message_at": null,
+            "unread_count": 0,
+            "alias": null,
+            "metadata_version": null,
+            "metadata_blob_locator": null,
+            "avatar_blob_locator": null,
+            "avatar_content_type": null
+        }))
+        .unwrap();
+
+        let convo_line = format_convo_list_line(&now);
+        assert!(convo_line.contains("Red Room"));
+        assert!(!convo_line.contains('\x1b'));
+        assert!(!convo_line.contains('\u{202E}'));
+
+        let mut handles = std::collections::HashMap::new();
+        handles.insert(
+            "did:plc:alice".to_string(),
+            "\x1b[33malice.test\x1b[0m\u{202E}".to_string(),
+        );
+        let member_line = format_member_list_line(&now.members[0], &handles);
+        assert_eq!(member_line, "  alice.test (Phone) [admin]");
+
+        let info_lines = format_convo_info_lines(&now).join("\n");
+        assert!(info_lines.contains("Name:         Red Room"));
+        assert!(info_lines.contains("Description:  DescLink"));
+        assert!(!info_lines.contains('\x1b'));
+        assert!(!info_lines.contains('\r'));
+        assert!(!info_lines.contains('\u{009B}'));
+
+        let devices: Vec<catmos_core::unified_client::RegisteredDeviceInfo> =
+            vec![serde_json::from_value(serde_json::json!({
+                "device_id": "dev\x1b[31m99",
+                "device_name": "\x1b]52;c;cHduZWQ=\x07Laptop\u{202E}",
+                "signature_public_key": vec![0x11u8; 32],
+                "key_id": "kid-test",
+                "auth_generation": 1,
+                "status": "pending_approval",
+                "created_at": "2026-12-14T00:00:00Z",
+                "last_active_at": null,
+                "dormant_at": null,
+                "labyrinth_device_key_hex": null,
+                "is_current_device": false,
+                "unrecognized": false
+            }))
+            .unwrap()];
+        let dev_lines = format_device_list_lines("did:plc:self", &devices, false).join("\n");
+        assert!(dev_lines.contains("Laptop [pending_approval]"));
+        assert!(dev_lines.contains("dev99"));
+        assert!(!dev_lines.contains('\x1b'));
+        assert!(!dev_lines.contains('\u{202E}'));
+
+        let qr_lines = format_qr_link_prompt_lines(
+            Some("\x1b[31mNewMac\x1b[0m\u{202E}"),
+            Some("https://evil.test/\x1b]8;;x\x07app\x1b]8;;\x07"),
+            "jkt\x1b[2J123",
+            Some(&devices[0]),
+        )
+        .join("\n");
+        assert!(qr_lines.contains("  Device label: NewMac"));
+        assert!(qr_lines.contains("  Client ID:    https://evil.test/app"));
+        assert!(qr_lines.contains("  Session bind: jkt123"));
+        assert!(qr_lines.contains("  Target device: dev99 (Laptop, status=pending_approval)"));
+        assert!(!qr_lines.contains('\x1b'));
+        assert!(!qr_lines.contains('\u{202E}'));
+    }
+
+    #[test]
+    fn cli_messages_only_shows_join_marker_for_local_decryption_failure() {
+        let handles = std::collections::HashMap::new();
+        let make_msg = |id: &str, sender: &str, content: MessageContent, seq: u64| {
+            let mut msg: catmos_core::types::Message = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "convo_id": "c1",
+                "sender_did": sender,
+                "content": "Unknown",
+                "epoch": 1,
+                "seq": seq,
+                "created_at": "2026-12-14T00:00:00Z"
+            }))
+            .unwrap();
+            msg.content = content;
+            msg
+        };
+
+        // A System message containing "Decryption failed" must NOT trigger the join divider.
+        let spoofed = vec![
+            make_msg(
+                "m1",
+                "did:plc:mallory",
+                MessageContent::System("Decryption failed".to_string()),
+                1,
+            ),
+            make_msg(
+                "m2",
+                "did:plc:alice",
+                MessageContent::Text("\x1b[31mHello\x1b[0m\nLine2\rSpoof".to_string()),
+                2,
+            ),
+        ];
+        let lines = format_message_history_lines(&spoofed, "did:plc:me", &handles);
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("You joined this conversation")),
+            "spoofed System message must not emit join divider: {lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("Hello\nLine2Spoof")));
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains('\x1b') && !l.contains('\r')));
+
+        // Genuine LocalDecryptionFailure emits the join divider once before the first readable message.
+        let genuine = vec![
+            make_msg(
+                "g1",
+                "did:plc:alice",
+                MessageContent::LocalDecryptionFailure,
+                1,
+            ),
+            make_msg(
+                "g2",
+                "did:plc:alice",
+                MessageContent::LocalDecryptionFailure,
+                2,
+            ),
+            make_msg(
+                "g3",
+                "did:plc:alice",
+                MessageContent::Text("Welcome!".to_string()),
+                3,
+            ),
+        ];
+        let genuine_lines = format_message_history_lines(&genuine, "did:plc:me", &handles);
+        assert_eq!(
+            genuine_lines
+                .iter()
+                .filter(|l| l.contains("You joined this conversation"))
+                .count(),
+            1
+        );
+        assert!(genuine_lines[0].contains("You joined this conversation"));
+        assert!(genuine_lines[1].contains("Welcome!"));
     }
 }

@@ -345,6 +345,10 @@ pub async fn run() -> anyhow::Result<()> {
         })
     };
 
+    if app.active_conversation().is_some() {
+        app.request_message_load(&event_tx, false);
+    }
+
     let result = main_loop(&mut terminal, &mut app, &mut events, event_tx).await;
 
     // ── 8. Restore terminal ────────────────────────────────────────────
@@ -356,24 +360,32 @@ pub async fn run() -> anyhow::Result<()> {
 }
 
 /// The main draw-handle loop.
-async fn main_loop(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+async fn main_loop<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
     app: &mut App,
     events: &mut EventLoop,
     event_tx: tokio::sync::mpsc::UnboundedSender<AppEvent>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<()>
+where
+    B::Error: Send + Sync + 'static,
+{
+    let mut dirty = true;
     loop {
-        // An independent CLI process can apply an erasure while network sync
-        // is suspended. Render a current local snapshot even on an idle tick.
-        refresh_visible_messages(app).await;
-        // Draw
-        terminal.draw(|frame| {
-            widgets::render(frame, app);
-        })?;
+        if dirty {
+            terminal.draw(|frame| {
+                widgets::render(frame, app);
+            })?;
+            dirty = false;
+        }
 
         // Handle events
-        if let Some(event) = events.next().await {
-            dispatch_app_event(app, event, &event_tx).await;
+        match events.next().await {
+            Some(event) => {
+                if dispatch_app_event(app, event, &event_tx) {
+                    dirty = true;
+                }
+            }
+            None => return Ok(()),
         }
 
         if app.should_quit {
@@ -382,44 +394,128 @@ async fn main_loop(
     }
 }
 
-pub(crate) async fn dispatch_app_event(
+/// Dispatch a single `AppEvent` synchronously against in-memory `App` state.
+///
+/// Returns `true` if visible UI state changed and requires a redraw.
+/// Never awaits SQLCipher queries or HTTP requests.
+pub(crate) fn dispatch_app_event(
     app: &mut App,
     event: AppEvent,
     event_tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
-) {
+) -> bool {
     match event {
         AppEvent::Key(key) => {
             // Only handle key press events (not release/repeat)
             if key.kind != KeyEventKind::Press {
-                return;
+                return false;
             }
 
             match app.screen {
-                Screen::Chat => handle_chat_key(app, key, event_tx).await,
+                Screen::Chat => handle_chat_key(app, key, event_tx),
                 Screen::CommandPalette => match map_key(key) {
-                    Action::Quit => app.should_quit = true,
+                    Action::Quit => {
+                        app.should_quit = true;
+                        true
+                    }
                     Action::Cancel | Action::SendMessage | Action::CommandPalette => {
                         app.screen = Screen::Chat;
+                        true
                     }
-                    _ => {}
+                    _ => false,
                 },
                 Screen::NewConvo => match map_key(key) {
-                    Action::Quit => app.should_quit = true,
+                    Action::Quit => {
+                        app.should_quit = true;
+                        true
+                    }
                     Action::Cancel | Action::SendMessage | Action::NewConvo | Action::JoinConvo => {
                         app.screen = Screen::Chat;
+                        true
                     }
-                    _ => {}
+                    _ => false,
                 },
             }
         }
-        AppEvent::Tick => {}
+        AppEvent::Tick => {
+            // An independent CLI process can apply an erasure while network sync
+            // is suspended. Run a throttled background SQLCipher check without
+            // forcing a redraw on idle ticks.
+            if app.active_conversation().is_some()
+                && app.last_local_check.elapsed() >= app.local_refresh_interval
+            {
+                app.request_message_load(event_tx, false);
+            }
+            false
+        }
+        AppEvent::Resize => true,
+        AppEvent::MessagesLoaded {
+            convo_id,
+            generation,
+            advance_read_state,
+            result,
+        } => {
+            let is_current = generation == app.message_load_generation
+                && app
+                    .active_conversation()
+                    .is_some_and(|c| c.conversation_id == convo_id);
+            if !is_current {
+                debug!(
+                    "Discarding stale MessagesLoaded for {} (gen {}, current {})",
+                    short_prefix(&convo_id, 12),
+                    generation,
+                    app.message_load_generation
+                );
+                return false;
+            }
+            app.in_flight_message_load = None;
+            app.last_local_check = std::time::Instant::now();
+            let should_advance = advance_read_state
+                || app.pending_read_state_convo.as_deref() == Some(convo_id.as_str());
+            app.pending_read_state_convo = None;
+            match result {
+                Ok(msgs) => {
+                    let changed = app.messages != msgs;
+                    if should_advance {
+                        let max_seq =
+                            catmos_core::chat::service::ChatService::max_viewed_message_seq(&msgs);
+                        let status = format!("read · {} messages", msgs.len());
+                        let status_changed = app.status != status;
+                        app.set_status(status);
+                        app.messages = msgs;
+                        if let Some(seq) = max_seq {
+                            app.enqueue_read_state(convo_id, seq);
+                        }
+                        changed || status_changed
+                    } else if changed {
+                        app.messages = msgs;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(e) => {
+                    if should_advance {
+                        app.messages.clear();
+                        error!("Failed to load messages from local DB: {e}");
+                        app.set_status(format!("read unavailable: {e}"));
+                        true
+                    } else if !app.messages.is_empty() {
+                        app.messages.clear();
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
         AppEvent::ChatMessage { convo_id } => {
             if app
                 .active_conversation()
                 .is_some_and(|c| c.conversation_id == convo_id || c.group_id == convo_id)
             {
-                reload_messages(app).await;
+                app.request_message_load(event_tx, true);
             }
+            false
         }
         AppEvent::EpochAdvanced {
             convo_id,
@@ -434,7 +530,7 @@ pub(crate) async fn dispatch_app_event(
                     .active_conversation()
                     .is_some_and(|c| c.conversation_id == convo_id || c.group_id == convo_id);
             if matches_active {
-                reload_messages(app).await;
+                app.request_message_load(event_tx, true);
             }
             let svc = Arc::clone(&app.service);
             let tx = event_tx.clone();
@@ -443,13 +539,15 @@ pub(crate) async fn dispatch_app_event(
                     let _ = tx.send(AppEvent::ConvoListUpdated(convos));
                 }
             });
+            false
         }
         AppEvent::ConvoListUpdated(convos) => {
             app.set_status(format!("list refreshed · {} conversations", convos.len()));
             app.replace_conversations(convos);
             if app.active_conversation().is_some() {
-                reload_messages(app).await;
+                app.request_message_load(event_tx, true);
             }
+            true
         }
         AppEvent::GroupReset {
             convo_id,
@@ -471,6 +569,7 @@ pub(crate) async fn dispatch_app_event(
                     .await;
             });
             app.set_status("recovery pending · waiting for canonical reset flow");
+            true
         }
         AppEvent::ResetRequested {
             convo_id,
@@ -506,6 +605,7 @@ pub(crate) async fn dispatch_app_event(
                 .await;
             });
             app.set_status("recovery requested · waiting for server transition");
+            true
         }
         AppEvent::TreeDiverged { convo_id } => {
             let label = short_prefix(&convo_id, 12);
@@ -515,6 +615,7 @@ pub(crate) async fn dispatch_app_event(
             tokio::spawn(async move {
                 svc.flag_needs_rejoin(&cid).await;
             });
+            false
         }
         AppEvent::MessageSent { convo_id, seq } => {
             if app
@@ -522,16 +623,19 @@ pub(crate) async fn dispatch_app_event(
                 .is_some_and(|c| c.conversation_id == convo_id || c.group_id == convo_id)
             {
                 app.scroll_offset = 0;
-                reload_messages(app).await;
+                app.request_message_load(event_tx, true);
             }
             app.set_status(format!("sent · seq {seq}"));
+            true
         }
         AppEvent::SendFailed(e) => {
             error!("Send failed: {e}");
             app.set_status(format!("send paused: {e}"));
+            true
         }
         AppEvent::SyncCompleted => {
             // No-op: background sync now sends ConvoListUpdated directly
+            false
         }
         AppEvent::PlatformChange(platform_event) => {
             let needs_device_refresh = matches!(
@@ -553,12 +657,14 @@ pub(crate) async fn dispatch_app_event(
                     }
                 });
             }
+            true
         }
         AppEvent::DevicesUpdated {
             devices,
             local_pending,
         } => {
             app.update_device_inventory(devices, local_pending);
+            true
         }
         AppEvent::PeerRepinProposed(proposal) => {
             app.set_status(format!(
@@ -567,20 +673,22 @@ pub(crate) async fn dispatch_app_event(
                 proposal.safety_number
             ));
             app.pending_repin_proposal = Some(proposal);
+            true
         }
         AppEvent::Error(e) => {
             error!("Event error: {e}");
             app.set_status(e);
+            true
         }
     }
 }
 
-/// Handle a key event in the Chat screen.
-async fn handle_chat_key(
+/// Handle a key event in the Chat screen. Returns `true` if UI state became dirty.
+fn handle_chat_key(
     app: &mut App,
     key: crossterm::event::KeyEvent,
     event_tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
-) {
+) -> bool {
     let action = map_key_with_mentions(key, app.is_mention_popup_open());
 
     match action {
@@ -663,22 +771,23 @@ async fn handle_chat_key(
         }
         Action::NextConvo => {
             app.next_conversation();
-            reload_messages(app).await;
+            app.request_message_load(event_tx, true);
         }
         Action::PrevConvo => {
             app.prev_conversation();
-            reload_messages(app).await;
+            app.request_message_load(event_tx, true);
         }
         Action::SendMessage => {
             if app.input.trim().is_empty() {
                 if !app.input.is_empty() {
                     app.clear_input();
+                    return true;
                 }
-                return;
+                return false;
             }
             let Some(convo) = app.active_conversation() else {
                 app.set_status("no active conversation — press ^N for create/join commands");
-                return;
+                return true;
             };
             let convo_id = convo.conversation_id.clone();
             let text = app.take_input();
@@ -727,50 +836,9 @@ async fn handle_chat_key(
             app.accept_mention();
         }
         Action::MentionDismiss => app.dismiss_mentions(),
-        Action::None => {}
+        Action::None => return false,
     }
-}
-
-/// Refresh from disk even when network sync is suspended. Keep network read
-/// receipts and status messages tied to explicit user or conversation events.
-async fn refresh_visible_messages(app: &mut App) {
-    if let Some(convo) = app.active_conversation() {
-        let cid = convo.conversation_id.clone();
-        app.messages = app
-            .service
-            .load_local_messages(&cid, 50)
-            .await
-            .unwrap_or_default();
-    } else {
-        app.messages.clear();
-    }
-}
-
-/// Reload messages for the currently active conversation.
-///
-/// Replace the entire projection from the native timeline, including deletions.
-async fn reload_messages(app: &mut App) {
-    if let Some(convo) = app.active_conversation() {
-        let convo_id = convo.conversation_id.clone();
-        match app.service.load_local_messages(&convo_id, 50).await {
-            Ok(msgs) => {
-                let max_seq =
-                    catmos_core::chat::service::ChatService::max_viewed_message_seq(&msgs);
-                app.set_status(format!("read · {} messages", msgs.len()));
-                app.messages = msgs;
-                if let Some(seq) = max_seq {
-                    if let Err(e) = app.service.advance_read_state(&convo_id, seq).await {
-                        warn!("Failed to advance readState for {convo_id} to {seq}: {e}");
-                    }
-                }
-            }
-            Err(e) => {
-                app.messages.clear();
-                error!("Failed to load messages from local DB: {e}");
-                app.set_status(format!("read unavailable: {e}"));
-            }
-        }
-    }
+    true
 }
 
 #[cfg(test)]
@@ -819,6 +887,82 @@ mod tui_event_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    async fn drain_next_messages_loaded(
+        app: &mut App,
+        tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let event = tokio::time::timeout(remaining, rx.recv())
+                .await
+                .expect("timed out waiting for MessagesLoaded")
+                .expect("event channel closed");
+            let is_current_loaded = matches!(
+                &event,
+                AppEvent::MessagesLoaded { generation, .. }
+                    if *generation == app.message_load_generation
+            );
+            let dirty = dispatch_app_event(app, event, tx);
+            if is_current_loaded {
+                return dirty;
+            }
+        }
+    }
+
+    async fn drain_epoch_advanced_completions(
+        app: &mut App,
+        tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    ) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_convo_list = false;
+        let mut loaded_after_convo_list = false;
+        while !(saw_convo_list && loaded_after_convo_list) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let event = tokio::time::timeout(remaining, rx.recv())
+                .await
+                .expect("timed out waiting for EpochAdvanced completions")
+                .expect("event channel closed");
+            match &event {
+                AppEvent::ConvoListUpdated(_) => {
+                    saw_convo_list = true;
+                    loaded_after_convo_list = false;
+                }
+                AppEvent::MessagesLoaded { generation, .. }
+                    if *generation == app.message_load_generation =>
+                {
+                    loaded_after_convo_list = true;
+                }
+                _ => {}
+            }
+            dispatch_app_event(app, event, tx);
+            if saw_convo_list && app.in_flight_message_load.is_none() {
+                loaded_after_convo_list = true;
+            }
+        }
+    }
+
+    async fn wait_for_advances(
+        advances: &Arc<std::sync::Mutex<Vec<(String, u64)>>>,
+        expected: &[(String, u64)],
+    ) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if advances.lock().unwrap().as_slice() == expected {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for advances {:?}, got {:?}",
+                expected,
+                advances.lock().unwrap().as_slice()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
@@ -935,26 +1079,23 @@ mod tui_event_tests {
             .await
             .expect("pre-upgrade secondary copy");
 
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
         // ConvoListUpdated reorders convo-beta to index 0; App must preserve selection,
-        // reload convo-beta messages, and advance OwnerMailbox readState to seq=12.
+        // asynchronously reload convo-beta messages, and advance OwnerMailbox readState to seq=12.
         dispatch_app_event(
             &mut app,
             AppEvent::ConvoListUpdated(vec![c2.clone(), c1.clone()]),
             &tx,
-        )
-        .await;
+        );
         assert_eq!(app.active_convo, 0);
+        drain_next_messages_loaded(&mut app, &tx, &mut rx).await;
         assert_eq!(app.messages.len(), 1);
         assert_eq!(app.messages[0].id, "msg-12");
-        assert_eq!(
-            advances.lock().unwrap().as_slice(),
-            &[("convo-beta".to_string(), 12)]
-        );
+        wait_for_advances(&advances, &[("convo-beta".to_string(), 12)]).await;
 
         // Seed a newer message at seq=19 and fire EpochAdvanced for convo-beta:
-        // active thread must immediately reload and advance readState to 19.
+        // active thread must reload asynchronously and advance readState to 19.
         let m19 = Message {
             id: "msg-19".to_string(),
             convo_id: "convo-beta".to_string(),
@@ -973,22 +1114,23 @@ mod tui_event_tests {
                 new_epoch: 19,
             },
             &tx,
-        )
-        .await;
+        );
+        drain_epoch_advanced_completions(&mut app, &tx, &mut rx).await;
         assert_eq!(app.messages.len(), 2);
         assert!(app.messages.iter().any(|m| m.id == "msg-19"));
-        assert_eq!(
-            advances.lock().unwrap().as_slice(),
+        wait_for_advances(
+            &advances,
             &[
                 ("convo-beta".to_string(), 12),
                 ("convo-beta".to_string(), 19),
-            ]
-        );
+            ],
+        )
+        .await;
 
         assert!(screen_text(&app).contains("hello from ConvoListUpdated"));
         assert!(screen_text(&app).contains("hello from EpochAdvanced"));
 
-        // Simulate the native storage commit after verified account erasure.
+        // Simulate the native storage commit after verified account erasure by an external CLI.
         assert_eq!(
             native
                 .write_tx(
@@ -997,7 +1139,17 @@ mod tui_event_tests {
                 .unwrap(),
             1
         );
-        refresh_visible_messages(&mut app).await;
+        let gen_before_tick = app.message_load_generation;
+        // Idle Tick before local_refresh_interval must not trigger a reload, advance generation, or mark dirty.
+        assert!(!dispatch_app_event(&mut app, AppEvent::Tick, &tx));
+        assert_eq!(app.message_load_generation, gen_before_tick);
+        assert!(app.in_flight_message_load.is_none());
+        assert!(rx.try_recv().is_err());
+
+        // Once the throttled interval elapses, idle Tick schedules a background refresh.
+        app.last_local_check = std::time::Instant::now() - app.local_refresh_interval;
+        assert!(!dispatch_app_event(&mut app, AppEvent::Tick, &tx));
+        assert!(drain_next_messages_loaded(&mut app, &tx, &mut rx).await);
         assert_eq!(
             app.messages.iter().map(|row| &row.id).collect::<Vec<_>>(),
             vec![&m19.id]
@@ -1018,12 +1170,22 @@ mod tui_event_tests {
                 seq: 12,
             },
         ] {
-            dispatch_app_event(&mut app, hint, &tx).await;
+            dispatch_app_event(&mut app, hint, &tx);
+            drain_next_messages_loaded(&mut app, &tx, &mut rx).await;
             assert_eq!(
                 app.messages.iter().map(|row| &row.id).collect::<Vec<_>>(),
                 vec![&m19.id, &later.id]
             );
         }
+        wait_for_advances(
+            &advances,
+            &[
+                ("convo-beta".to_string(), 12),
+                ("convo-beta".to_string(), 19),
+                ("convo-beta".to_string(), 24),
+            ],
+        )
+        .await;
         assert!(!screen_text(&app).contains("hello from ConvoListUpdated"));
         assert!(screen_text(&app).contains("after cutoff"));
         let unavailable = Arc::new(ChatService::new(
@@ -1046,8 +1208,10 @@ mod tui_event_tests {
             .await
             .is_err());
         app.service = unavailable;
-        reload_messages(&mut app).await;
+        app.request_message_load(&tx, true);
+        drain_next_messages_loaded(&mut app, &tx, &mut rx).await;
         assert!(app.messages.is_empty());
+        assert!(app.status.starts_with("read unavailable:"));
         assert!(!screen_text(&app).contains("after cutoff"));
         db.close().await;
         let _ = std::fs::remove_dir_all(&root);
@@ -1119,8 +1283,7 @@ mod tui_event_tests {
                 local_pending: false,
             },
             &tx,
-        )
-        .await;
+        );
         assert!(!app.has_security_banner());
 
         // 1. Local device pending_approval -> persistent banner.
@@ -1136,8 +1299,7 @@ mod tui_event_tests {
                 local_pending: true,
             },
             &tx,
-        )
-        .await;
+        );
         assert!(app.has_security_banner());
         let rendered = screen_text(&app);
         assert!(rendered.contains("PENDING APPROVAL"));
@@ -1170,8 +1332,7 @@ mod tui_event_tests {
                 crossterm::event::KeyModifiers::NONE,
             )),
             &tx,
-        )
-        .await;
+        );
         assert!(
             app.has_security_banner(),
             "security alert banner must be non-dismissible"
@@ -1188,8 +1349,7 @@ mod tui_event_tests {
                 local_pending: false,
             },
             &tx,
-        )
-        .await;
+        );
         let rendered_ghost = screen_text(&app);
         assert!(rendered_ghost.contains("PDS-only ghost device"));
         assert!(rendered_ghost.contains("catmos device remove dev-ghost-pds"));
@@ -1207,8 +1367,7 @@ mod tui_event_tests {
                 local_pending: false,
             },
             &tx,
-        )
-        .await;
+        );
         let rendered_ds_down = screen_text(&app);
         assert!(rendered_ds_down.contains("Home delivery service unavailable"));
 
@@ -1220,8 +1379,7 @@ mod tui_event_tests {
                 local_pending: false,
             },
             &tx,
-        )
-        .await;
+        );
         assert!(!app.has_security_banner());
 
         db.close().await;
@@ -1287,8 +1445,7 @@ mod tui_event_tests {
                 device_id: "peer-dev-new-99".to_string(),
             }),
             &tx,
-        )
-        .await;
+        );
         let screen1 = screen_text(&app);
         assert!(screen1.contains("alice.bsky.social added a new device"));
         assert!(screen1.contains("peer-dev-new"));
@@ -1300,8 +1457,7 @@ mod tui_event_tests {
                 peer_did: peer_did.to_string(),
             }),
             &tx,
-        )
-        .await;
+        );
         let screen2 = screen_text(&app);
         assert!(screen2.contains("safety key changed"));
         assert!(screen2.contains("catmos partridge peer-repin"));
@@ -1314,8 +1470,7 @@ mod tui_event_tests {
                 status: "witness_only".to_string(),
             }),
             &tx,
-        )
-        .await;
+        );
         assert!(app.has_security_banner());
         let screen3 = screen_text(&app);
         assert!(screen3.contains("witness split-view ghost device"));
@@ -1329,8 +1484,7 @@ mod tui_event_tests {
                 device_id: "rogue-leaf-42".to_string(),
             }),
             &tx,
-        )
-        .await;
+        );
         let screen4 = screen_text(&app);
         assert!(screen4.contains("Unexpected own MLS leaf"));
         assert!(screen4.contains("Unexpected own device leaf (rogue-leaf-4)"));
@@ -1346,11 +1500,7 @@ mod tui_event_tests {
         AppEvent::Key(crossterm::event::KeyEvent::new(code, modifiers))
     }
 
-    async fn type_str(
-        app: &mut App,
-        text: &str,
-        tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
-    ) {
+    fn type_str(app: &mut App, text: &str, tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>) {
         for ch in text.chars() {
             dispatch_app_event(
                 app,
@@ -1359,8 +1509,7 @@ mod tui_event_tests {
                     crossterm::event::KeyModifiers::NONE,
                 ),
                 tx,
-            )
-            .await;
+            );
         }
     }
 
@@ -1453,11 +1602,11 @@ mod tui_event_tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
 
         // 1. Mid-email input MUST NOT open the popup.
-        type_str(&mut app, "email a@b.com ", &tx).await;
+        type_str(&mut app, "email a@b.com ", &tx);
         assert!(!app.is_mention_popup_open());
 
         // 2. Bare `@` opens popup with all 6 other local members (excluding self & convo2 outsider).
-        type_str(&mut app, "@", &tx).await;
+        type_str(&mut app, "@", &tx);
         assert!(app.is_mention_popup_open());
         assert_eq!(app.mentions.suggestions.len(), 6);
         assert!(app
@@ -1483,34 +1632,32 @@ mod tui_event_tests {
         assert!(!rendered_open.contains("@frank.bsky.social"));
 
         // 3. Down / Up / Ctrl+N / Ctrl+P cycle selection while popup is open; Ctrl+N does NOT open NewConvo.
-        dispatch_app_event(&mut app, key_event(KeyCode::Down, KeyModifiers::NONE), &tx).await;
+        dispatch_app_event(&mut app, key_event(KeyCode::Down, KeyModifiers::NONE), &tx);
         assert_eq!(app.mentions.selected, 1); // bob
         dispatch_app_event(
             &mut app,
             key_event(KeyCode::Char('n'), KeyModifiers::CONTROL),
             &tx,
-        )
-        .await;
+        );
         assert_eq!(app.screen, Screen::Chat);
         assert_eq!(app.mentions.selected, 2); // carol
         dispatch_app_event(
             &mut app,
             key_event(KeyCode::Char('p'), KeyModifiers::CONTROL),
             &tx,
-        )
-        .await;
+        );
         assert_eq!(app.mentions.selected, 1); // bob
-        dispatch_app_event(&mut app, key_event(KeyCode::Up, KeyModifiers::NONE), &tx).await;
+        dispatch_app_event(&mut app, key_event(KeyCode::Up, KeyModifiers::NONE), &tx);
         assert_eq!(app.mentions.selected, 0); // alice
                                               // Wrap around up -> last item (frank, index 5) scrolls popup window to show frank!
-        dispatch_app_event(&mut app, key_event(KeyCode::Up, KeyModifiers::NONE), &tx).await;
+        dispatch_app_event(&mut app, key_event(KeyCode::Up, KeyModifiers::NONE), &tx);
         assert_eq!(app.mentions.selected, 5);
         let rendered_scrolled = screen_text(&app);
         assert!(rendered_scrolled.contains("Mentions (6/6)"));
         assert!(rendered_scrolled.contains("@frank.bsky.social"));
 
         // 4. Enter while open MUST accept mention and NOT send message.
-        dispatch_app_event(&mut app, key_event(KeyCode::Enter, KeyModifiers::NONE), &tx).await;
+        dispatch_app_event(&mut app, key_event(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(!app.is_mention_popup_open());
         assert_eq!(app.input, "email a@b.com @frank.bsky.social ");
         assert_eq!(app.cursor_pos, app.input.len());
@@ -1521,18 +1668,18 @@ mod tui_event_tests {
 
         // 5. Tab while open accepts mention and preserves trailing text, without switching conversations.
         app.clear_input();
-        type_str(&mut app, "hi @bo, check this", &tx).await;
+        type_str(&mut app, "hi @bo, check this", &tx);
         // Move cursor back to right after "@bo" (before ", check this")
         let target_pos = app.input.find(',').unwrap();
         while app.cursor_pos > target_pos {
-            dispatch_app_event(&mut app, key_event(KeyCode::Left, KeyModifiers::NONE), &tx).await;
+            dispatch_app_event(&mut app, key_event(KeyCode::Left, KeyModifiers::NONE), &tx);
         }
         assert!(app.is_mention_popup_open());
         assert_eq!(
             app.mentions.selected_candidate().map(|c| c.handle.as_str()),
             Some("bob.bsky.social")
         );
-        dispatch_app_event(&mut app, key_event(KeyCode::Tab, KeyModifiers::NONE), &tx).await;
+        dispatch_app_event(&mut app, key_event(KeyCode::Tab, KeyModifiers::NONE), &tx);
         assert!(!app.is_mention_popup_open());
         assert_eq!(
             app.active_convo, 0,
@@ -1544,30 +1691,30 @@ mod tui_event_tests {
 
         // 6. Esc while open dismisses popup WITHOUT clearing input; second Esc (closed) clears input.
         app.clear_input();
-        type_str(&mut app, "ping @al", &tx).await;
+        type_str(&mut app, "ping @al", &tx);
         assert!(app.is_mention_popup_open());
-        dispatch_app_event(&mut app, key_event(KeyCode::Esc, KeyModifiers::NONE), &tx).await;
+        dispatch_app_event(&mut app, key_event(KeyCode::Esc, KeyModifiers::NONE), &tx);
         assert!(!app.is_mention_popup_open());
         assert_eq!(app.input, "ping @al");
         // Continuing to type inside the same dismissed `@` token stays dismissed.
-        type_str(&mut app, "i", &tx).await;
+        type_str(&mut app, "i", &tx);
         assert!(!app.is_mention_popup_open());
         assert_eq!(app.input, "ping @ali");
         // Pressing Esc again while popup is closed performs normal Action::Cancel (clears input).
-        dispatch_app_event(&mut app, key_event(KeyCode::Esc, KeyModifiers::NONE), &tx).await;
+        dispatch_app_event(&mut app, key_event(KeyCode::Esc, KeyModifiers::NONE), &tx);
         assert!(app.input.is_empty());
 
         // 7. Closed popup keybinds: Tab switches convo; Enter sends message.
-        dispatch_app_event(&mut app, key_event(KeyCode::Tab, KeyModifiers::NONE), &tx).await;
+        dispatch_app_event(&mut app, key_event(KeyCode::Tab, KeyModifiers::NONE), &tx);
         assert_eq!(app.active_convo, 1);
         // In convo-2, bare `@` only shows convo-2's local member (outsider), never convo-1's.
-        type_str(&mut app, "@", &tx).await;
+        type_str(&mut app, "@", &tx);
         assert_eq!(app.mentions.suggestions.len(), 1);
         assert_eq!(app.mentions.suggestions[0].handle, "outsider.bsky.social");
-        dispatch_app_event(&mut app, key_event(KeyCode::Esc, KeyModifiers::NONE), &tx).await;
+        dispatch_app_event(&mut app, key_event(KeyCode::Esc, KeyModifiers::NONE), &tx);
         assert!(!app.is_mention_popup_open());
         // Enter while closed sends the message and clears input.
-        dispatch_app_event(&mut app, key_event(KeyCode::Enter, KeyModifiers::NONE), &tx).await;
+        dispatch_app_event(&mut app, key_event(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(app.input.is_empty());
         assert_eq!(app.status, "sending · encrypting message");
 
@@ -1612,8 +1759,8 @@ mod tui_event_tests {
         // 1. Empty state without active conversation preserves typed draft on Enter and reports error status.
         assert!(screen_text(&app).contains("No conversations"));
         assert!(screen_text(&app).contains("No conversation selected"));
-        type_str(&mut app, "important unsent draft", &tx).await;
-        dispatch_app_event(&mut app, key_event(KeyCode::Enter, KeyModifiers::NONE), &tx).await;
+        type_str(&mut app, "important unsent draft", &tx);
+        dispatch_app_event(&mut app, key_event(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert_eq!(app.input, "important unsent draft");
         assert!(app.status.starts_with("no active conversation"));
         assert_eq!(
@@ -1638,8 +1785,7 @@ mod tui_event_tests {
             &mut app,
             key_event(KeyCode::Char('d'), KeyModifiers::CONTROL),
             &tx,
-        )
-        .await;
+        );
         assert_eq!(app.input, "important unsent draft");
         assert!(!app.can_restore_unassigned());
 
@@ -1649,7 +1795,7 @@ mod tui_event_tests {
         let pos = app.cursor_pos;
         app.next_conversation();
         assert!(app.input.is_empty());
-        type_str(&mut app, "other room", &tx).await;
+        type_str(&mut app, "other room", &tx);
         app.replace_conversations(vec![second_convo.clone(), preview_convo.clone()]);
         assert_eq!(app.input, "other room");
         app.next_conversation();
@@ -1669,8 +1815,7 @@ mod tui_event_tests {
             &mut app,
             key_event(KeyCode::Char('k'), KeyModifiers::CONTROL),
             &tx,
-        )
-        .await;
+        );
         assert_eq!(app.screen, Screen::CommandPalette);
         assert!(screen_text(&app).contains("Keyboard Shortcuts (Ctrl+K)"));
         if let Ok(html_path) = std::env::var("CATMOS_TUI_SCREENSHOT_HTML") {
@@ -1678,23 +1823,21 @@ mod tui_event_tests {
             snap.draw(|frame| widgets::render(frame, &app)).unwrap();
             write_buffer_html(snap.backend().buffer(), std::path::Path::new(&html_path));
         }
-        dispatch_app_event(&mut app, key_event(KeyCode::Enter, KeyModifiers::NONE), &tx).await;
+        dispatch_app_event(&mut app, key_event(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert_eq!(app.screen, Screen::Chat);
 
         dispatch_app_event(
             &mut app,
             key_event(KeyCode::Char('n'), KeyModifiers::CONTROL),
             &tx,
-        )
-        .await;
+        );
         assert_eq!(app.screen, Screen::NewConvo);
         assert!(screen_text(&app).contains("Create / Join Group (Ctrl+N)"));
         dispatch_app_event(
             &mut app,
             key_event(KeyCode::Char('q'), KeyModifiers::CONTROL),
             &tx,
-        )
-        .await;
+        );
         assert!(
             app.should_quit,
             "Ctrl+Q must quit cleanly even from modal screen"
@@ -1713,8 +1856,7 @@ mod tui_event_tests {
             &mut app,
             "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-TAIL",
             &tx,
-        )
-        .await;
+        );
         let mut narrow = Terminal::new(ratatui::backend::TestBackend::new(48, 18)).unwrap();
         narrow.draw(|frame| widgets::render(frame, &app)).unwrap();
         let narrow_buf: String = narrow
@@ -1732,6 +1874,580 @@ mod tui_event_tests {
         // Rightmost cell of status bar must carry DarkGray background despite multi-byte '·' separators.
         let right_cell = &narrow.backend().buffer()[(47, 0)];
         assert_eq!(right_cell.bg, ratatui::style::Color::DarkGray);
+
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn rapid_convo_switches_drop_stale_message_loads() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let suffix = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-stale-loads-{}-{suffix}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir test root");
+
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let db = Arc::new(
+            Database::open(
+                &root.join("tui-stale.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .expect("open db"),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: did.to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+        let (client, native) =
+            catmos_core::CliUnifiedMlsClient::open_local_fixture(&root.join("native"), did)
+                .expect("open native fixture");
+        service.set_unified_client(Arc::new(client)).await;
+
+        for (idx, cid) in ["convo-a", "convo-b", "convo-c"].iter().enumerate() {
+            let gid = vec![(idx + 1) as u8];
+            native
+                .write_tx(|tx| {
+                    tx.upsert_conversation(&catbird_mls::storage::ConversationRow {
+                        conversation_id: (*cid).to_string(),
+                        group_id: gid.clone(),
+                        epoch: 1,
+                        generation: 0,
+                        last_seq: 0,
+                        sequencer_did: "did:web:localhost".into(),
+                        title: None,
+                        space_uri: None,
+                        unread_count: 0,
+                        updated_at_ms: 1,
+                    })?;
+                    tx.insert_message(&catbird_mls::storage::MessageRow {
+                        message_id: format!("msg-{cid}"),
+                        conversation_id: (*cid).to_string(),
+                        group_id: gid,
+                        epoch: 1,
+                        seq: (idx + 1) as i64,
+                        sender_did: did.to_string(),
+                        sender_device_id: "fixture-device".into(),
+                        plaintext_json: serde_json::json!({"text": format!("body-{cid}"), "messageType": "text"}).to_string(),
+                        created_at_ms: chrono::Utc::now().timestamp_millis(),
+                        is_own: true,
+                    })
+                })
+                .expect("seed convo");
+        }
+
+        let mut app = App::new(Arc::clone(&service), true, false);
+        app.conversations = vec![
+            sample_convo("convo-a"),
+            sample_convo("convo-b"),
+            sample_convo("convo-c"),
+        ];
+        app.select_conversation(0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Rapid NextConvo -> NextConvo -> PrevConvo lands on convo-b immediately.
+        dispatch_app_event(&mut app, key_event(KeyCode::Tab, KeyModifiers::NONE), &tx);
+        let gen_b_first = app.message_load_generation;
+        dispatch_app_event(&mut app, key_event(KeyCode::Tab, KeyModifiers::NONE), &tx);
+        let gen_c = app.message_load_generation;
+        dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::BackTab, KeyModifiers::SHIFT),
+            &tx,
+        );
+        assert_eq!(
+            app.active_conversation()
+                .map(|c| c.conversation_id.as_str()),
+            Some("convo-b")
+        );
+
+        // Stale MessagesLoaded from convo-c (older generation) must be discarded.
+        let stale_from_c = dispatch_app_event(
+            &mut app,
+            AppEvent::MessagesLoaded {
+                convo_id: "convo-c".to_string(),
+                generation: gen_c,
+                advance_read_state: true,
+                result: Ok(vec![Message {
+                    id: "stale-c".to_string(),
+                    convo_id: "convo-c".to_string(),
+                    sender_did: Some(did.to_string()),
+                    content: MessageContent::Text("stale from c".to_string()),
+                    epoch: 1,
+                    seq: 3,
+                    created_at: chrono::Utc::now(),
+                }]),
+            },
+            &tx,
+        );
+        assert!(!stale_from_c);
+        assert!(app.messages.is_empty());
+
+        // Stale MessagesLoaded from an older generation of the SAME convo-b must also be discarded.
+        let stale_old_gen_b = dispatch_app_event(
+            &mut app,
+            AppEvent::MessagesLoaded {
+                convo_id: "convo-b".to_string(),
+                generation: gen_b_first,
+                advance_read_state: true,
+                result: Ok(vec![Message {
+                    id: "stale-b".to_string(),
+                    convo_id: "convo-b".to_string(),
+                    sender_did: Some(did.to_string()),
+                    content: MessageContent::Text("stale from old gen b".to_string()),
+                    epoch: 1,
+                    seq: 1,
+                    created_at: chrono::Utc::now(),
+                }]),
+            },
+            &tx,
+        );
+        assert!(!stale_old_gen_b);
+        assert!(app.messages.is_empty());
+
+        // Drain the real background loader until the newest convo-b generation applies.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.messages.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for convo-b messages"
+            );
+            drain_next_messages_loaded(&mut app, &tx, &mut rx).await;
+        }
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].id, "msg-convo-b");
+
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn slow_advance_read_state_does_not_delay_keys_or_redraws() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let suffix = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-slow-read-state-{}-{suffix}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir test root");
+
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let db = Arc::new(
+            Database::open(
+                &root.join("tui-slow-rs.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .expect("open db"),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: did.to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+
+        let advances = Arc::new(std::sync::Mutex::new(Vec::<(String, u64)>::new()));
+        let advances_ref = Arc::clone(&advances);
+        service
+            .set_read_state_override_for_testing(Some(Arc::new(move |cid, seq| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                advances_ref.lock().unwrap().push((cid.to_string(), seq));
+                Ok(catmos_core::MailboxReadStateRecord {
+                    conversation_id: cid.to_string(),
+                    read_through_seq: seq,
+                    updated_at: "2026-11-14T10:00:00Z".to_string(),
+                })
+            })))
+            .await;
+
+        let mut app = App::new(Arc::clone(&service), true, false);
+        app.conversations = vec![sample_convo("convo-slow")];
+        app.select_conversation(0);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let started = std::time::Instant::now();
+        // Apply a loaded message batch that triggers advance_read_state(seq=10).
+        let gen = app.message_load_generation;
+        dispatch_app_event(
+            &mut app,
+            AppEvent::MessagesLoaded {
+                convo_id: "convo-slow".to_string(),
+                generation: gen,
+                advance_read_state: true,
+                result: Ok(vec![Message {
+                    id: "m10".to_string(),
+                    convo_id: "convo-slow".to_string(),
+                    sender_did: Some(did.to_string()),
+                    content: MessageContent::Text("hello".to_string()),
+                    epoch: 1,
+                    seq: 10,
+                    created_at: chrono::Utc::now(),
+                }]),
+            },
+            &tx,
+        );
+
+        // Enqueue coalesced higher/lower sequences while the worker is busy.
+        app.enqueue_read_state("convo-slow".to_string(), 14);
+        app.enqueue_read_state("convo-slow".to_string(), 25);
+        app.enqueue_read_state("convo-slow".to_string(), 18);
+
+        // Immediately type and redraw — must not wait on the 200ms read-state sleep.
+        type_str(&mut app, "fast typing", &tx);
+        dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::PageUp, KeyModifiers::NONE),
+            &tx,
+        );
+        let rendered = screen_text(&app);
+        let ui_elapsed = started.elapsed();
+
+        assert!(
+            ui_elapsed < std::time::Duration::from_millis(120),
+            "slow advance_read_state blocked key handling/redraw for {ui_elapsed:?}"
+        );
+        assert_eq!(app.input, "fast typing");
+        assert!(rendered.contains("fast typing"));
+
+        // Background worker completes monotonically and coalesced 14/25/18 into 25.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let recorded = advances.lock().unwrap().clone();
+            if recorded.last().map(|(_, seq)| *seq) == Some(25) {
+                // Must be strictly increasing and never regress to 18.
+                assert!(recorded.windows(2).all(|w| w[0].1 < w[1].1));
+                assert!(!recorded.iter().any(|(_, seq)| *seq == 18));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for coalesced read-state advance to 25, got {recorded:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn idle_ticks_do_not_redraw_or_reload_before_interval() {
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let suffix = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-idle-ticks-{}-{suffix}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir test root");
+
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let db = Arc::new(
+            Database::open(
+                &root.join("tui-idle.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .expect("open db"),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: did.to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+        let (client, native) =
+            catmos_core::CliUnifiedMlsClient::open_local_fixture(&root.join("native"), did)
+                .expect("open native fixture");
+        service.set_unified_client(Arc::new(client)).await;
+        native
+            .write_tx(|tx| {
+                tx.upsert_conversation(&catbird_mls::storage::ConversationRow {
+                    conversation_id: "convo-idle".to_string(),
+                    group_id: vec![9],
+                    epoch: 1,
+                    generation: 0,
+                    last_seq: 0,
+                    sequencer_did: "did:web:localhost".into(),
+                    title: None,
+                    space_uri: None,
+                    unread_count: 0,
+                    updated_at_ms: 1,
+                })?;
+                tx.insert_message(&catbird_mls::storage::MessageRow {
+                    message_id: "msg-idle-1".to_string(),
+                    conversation_id: "convo-idle".to_string(),
+                    group_id: vec![9],
+                    epoch: 1,
+                    seq: 1,
+                    sender_did: did.to_string(),
+                    sender_device_id: "fixture-device".into(),
+                    plaintext_json: serde_json::json!({"text": "steady", "messageType": "text"})
+                        .to_string(),
+                    created_at_ms: chrono::Utc::now().timestamp_millis(),
+                    is_own: true,
+                })
+            })
+            .expect("seed idle convo");
+
+        let mut app = App::new(Arc::clone(&service), true, false);
+        app.conversations = vec![sample_convo("convo-idle")];
+        app.select_conversation(0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Initial load populates messages.
+        app.request_message_load(&tx, false);
+        assert!(drain_next_messages_loaded(&mut app, &tx, &mut rx).await);
+        assert_eq!(app.messages.len(), 1);
+
+        // Multiple ticks before local_refresh_interval: no dirty flag, no loader scheduled.
+        for _ in 0..5 {
+            assert!(!dispatch_app_event(&mut app, AppEvent::Tick, &tx));
+        }
+        assert!(rx.try_recv().is_err());
+
+        // After interval elapses, idle refresh runs in background; unchanged snapshot does NOT mark dirty.
+        app.last_local_check = std::time::Instant::now() - app.local_refresh_interval;
+        assert!(!dispatch_app_event(&mut app, AppEvent::Tick, &tx));
+        let dirty_on_unchanged = drain_next_messages_loaded(&mut app, &tx, &mut rx).await;
+        assert!(
+            !dirty_on_unchanged,
+            "unchanged idle refresh must not force a redundant redraw"
+        );
+
+        // Resize event marks dirty without scheduling a DB reload.
+        assert!(dispatch_app_event(&mut app, AppEvent::Resize, &tx));
+        assert!(rx.try_recv().is_err());
+
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn delayed_load_coalesces_idle_ticks_and_discards_after_convo_switch() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use std::sync::atomic::AtomicUsize;
+
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let suffix = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-delayed-load-{}-{suffix}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir test root");
+
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let db = Arc::new(
+            Database::open(
+                &root.join("tui-delayed.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .expect("open db"),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: did.to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+        let (client, native) =
+            catmos_core::CliUnifiedMlsClient::open_local_fixture(&root.join("native"), did)
+                .expect("open native fixture");
+        service.set_unified_client(Arc::new(client)).await;
+
+        for (idx, cid) in ["convo-slow-a", "convo-slow-b"].iter().enumerate() {
+            let gid = vec![(idx + 11) as u8];
+            native
+                .write_tx(|tx| {
+                    tx.upsert_conversation(&catbird_mls::storage::ConversationRow {
+                        conversation_id: (*cid).to_string(),
+                        group_id: gid.clone(),
+                        epoch: 1,
+                        generation: 0,
+                        last_seq: 0,
+                        sequencer_did: "did:web:localhost".into(),
+                        title: None,
+                        space_uri: None,
+                        unread_count: 0,
+                        updated_at_ms: 1,
+                    })?;
+                    tx.insert_message(&catbird_mls::storage::MessageRow {
+                        message_id: format!("msg-{cid}"),
+                        conversation_id: (*cid).to_string(),
+                        group_id: gid,
+                        epoch: 1,
+                        seq: (idx + 1) as i64,
+                        sender_did: did.to_string(),
+                        sender_device_id: "fixture-device".into(),
+                        plaintext_json: serde_json::json!({
+                            "text": format!("body-{cid}"),
+                            "messageType": "text"
+                        })
+                        .to_string(),
+                        created_at_ms: chrono::Utc::now().timestamp_millis(),
+                        is_own: true,
+                    })
+                })
+                .expect("seed delayed convo");
+        }
+
+        let mut app = App::new(Arc::clone(&service), true, false);
+        app.conversations = vec![sample_convo("convo-slow-a"), sample_convo("convo-slow-b")];
+        app.select_conversation(0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Case 1: Slow load exceeds local_refresh_interval on the same conversation.
+        // Repeated idle ticks must coalesce without bumping generation or discarding the result.
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let gate_a = Arc::new(tokio::sync::Notify::new());
+        let load_calls_hook = Arc::clone(&load_calls);
+        let gate_a_hook = Arc::clone(&gate_a);
+        app.set_message_load_hook_for_testing(Some(Arc::new(move |convo_id: &str| {
+            let cid = convo_id.to_string();
+            let started_tx = started_tx.clone();
+            let gate = Arc::clone(&gate_a_hook);
+            load_calls_hook.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let _ = started_tx.send(cid.clone());
+                if cid == "convo-slow-a" {
+                    gate.notified().await;
+                }
+            })
+        })));
+
+        app.request_message_load(&tx, true);
+        let started_cid =
+            tokio::time::timeout(std::time::Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("timed out waiting for slow load to start")
+                .expect("started channel closed");
+        assert_eq!(started_cid, "convo-slow-a");
+
+        let gen_during_slow_load = app.message_load_generation;
+        for _ in 0..3 {
+            app.last_local_check = std::time::Instant::now() - app.local_refresh_interval;
+            assert!(!dispatch_app_event(&mut app, AppEvent::Tick, &tx));
+            assert_eq!(
+                app.message_load_generation, gen_during_slow_load,
+                "idle tick must coalesce and keep generation while same-convo load is in flight"
+            );
+        }
+        assert!(rx.try_recv().is_err());
+
+        // Release the slow load; it must be accepted (not discarded as stale) and clear in-flight state.
+        gate_a.notify_one();
+        let dirty = drain_next_messages_loaded(&mut app, &tx, &mut rx).await;
+        assert!(
+            dirty,
+            "slow load for active convo must apply when completed"
+        );
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].id, "msg-convo-slow-a");
+        assert!(app.in_flight_message_load.is_none());
+        assert_eq!(
+            load_calls.load(Ordering::SeqCst),
+            1,
+            "coalesced idle ticks must not schedule duplicate loads"
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Case 2: Slow load is in flight on convo-slow-a, idle tick coalesces, then user switches
+        // to convo-slow-b. The delayed convo-slow-a result must be discarded as stale, and
+        // convo-slow-b's load must apply.
+        app.last_local_check = std::time::Instant::now() - app.local_refresh_interval;
+        assert!(!dispatch_app_event(&mut app, AppEvent::Tick, &tx));
+        let started_cid =
+            tokio::time::timeout(std::time::Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("timed out waiting for second slow load to start")
+                .expect("started channel closed");
+        assert_eq!(started_cid, "convo-slow-a");
+
+        let gen_before_switch = app.message_load_generation;
+        app.last_local_check = std::time::Instant::now() - app.local_refresh_interval;
+        assert!(!dispatch_app_event(&mut app, AppEvent::Tick, &tx));
+        assert_eq!(app.message_load_generation, gen_before_switch);
+
+        // Actual conversation switch to convo-slow-b must advance generation and queue convo-slow-b.
+        assert!(dispatch_app_event(
+            &mut app,
+            key_event(KeyCode::Tab, KeyModifiers::NONE),
+            &tx,
+        ));
+        assert_eq!(
+            app.active_conversation()
+                .map(|c| c.conversation_id.as_str()),
+            Some("convo-slow-b")
+        );
+        assert_ne!(app.message_load_generation, gen_before_switch);
+        assert!(app.messages.is_empty());
+
+        // Release convo-slow-a's delayed load: it arrives first and must be discarded as stale.
+        gate_a.notify_one();
+        let first_event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for delayed convo-slow-a event")
+            .expect("event channel closed");
+        match &first_event {
+            AppEvent::MessagesLoaded {
+                convo_id,
+                generation,
+                ..
+            } => {
+                assert_eq!(convo_id, "convo-slow-a");
+                assert_eq!(*generation, gen_before_switch);
+            }
+            other => panic!("expected stale MessagesLoaded for convo-slow-a, got {other:?}"),
+        }
+        assert!(
+            !dispatch_app_event(&mut app, first_event, &tx),
+            "delayed load from previous conversation must be discarded after switch"
+        );
+        assert!(app.messages.is_empty());
+
+        // Next, convo-slow-b's load runs and applies cleanly.
+        let started_b = tokio::time::timeout(std::time::Duration::from_secs(5), started_rx.recv())
+            .await
+            .expect("timed out waiting for convo-slow-b load to start")
+            .expect("started channel closed");
+        assert_eq!(started_b, "convo-slow-b");
+        assert!(drain_next_messages_loaded(&mut app, &tx, &mut rx).await);
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].id, "msg-convo-slow-b");
+        assert!(app.in_flight_message_load.is_none());
 
         db.close().await;
         let _ = std::fs::remove_dir_all(&root);
@@ -1791,5 +2507,288 @@ mod tui_event_tests {
         }
         html.push_str("</pre></body></html>");
         std::fs::write(out, html).expect("write synthetic terminal preview");
+    }
+
+    #[tokio::test]
+    async fn tui_widgets_sanitize_control_sequences_and_gate_join_marker_on_local_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-sanitize-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Arc::new(
+            Database::open(&root.join("catmos.db"), "test-encryption-key")
+                .await
+                .unwrap(),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: "did:plc:self001".into(),
+                nest_url: "http://127.0.0.1:9".into(),
+                session_cookie: "fixture".into(),
+            },
+            None,
+            db.clone(),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+        let mut app = App::new(service, true, true);
+        app.handle_cache.insert(
+            "did:plc:mallory".to_string(),
+            "\x1b[31mmallory.test\x1b[0m\u{202E}".to_string(),
+        );
+        app.set_status("\x1b]52;c;cHduZWQ=\x07Connected\u{202E}");
+        app.registered_devices = vec![make_registered_device(
+            "dev\x1b[31m99\u{202E}",
+            "pending_approval",
+            false,
+            false,
+        )];
+        let now = chrono::Utc::now();
+        app.conversations = vec![Conversation {
+            conversation_id: "c1".to_string(),
+            group_id: "g1".to_string(),
+            name: Some("\x1b[31mEvil\x1b[0m Room\u{202E}".to_string()),
+            description: Some(
+                "\x1b]8;;https://evil.test\x07Desc\x1b]8;;\x07\u{009B}2J".to_string(),
+            ),
+            creator: "did:plc:self001".to_string(),
+            epoch: 1,
+            cipher_suite: "MLS_128".to_string(),
+            members: vec![catmos_core::types::Member {
+                did: "did:plc:mallory".to_string(),
+                user_did: "did:plc:mallory".to_string(),
+                device_id: None,
+                device_name: None,
+                is_admin: false,
+                is_moderator: false,
+                joined_at: now,
+            }],
+            created_at: now,
+            last_message_at: Some(now),
+            unread_count: 0,
+            alias: None,
+            metadata_version: None,
+            metadata_blob_locator: None,
+            avatar_blob_locator: None,
+            avatar_bytes: None,
+            avatar_content_type: None,
+        }];
+        app.inline_security_notices.insert(
+            "c1".to_string(),
+            vec![crate::app::InlineSecurityNotice {
+                timestamp: "12:00".to_string(),
+                severity: crate::app::InlineNoticeSeverity::Warning,
+                text: "\x1b[31mNotice\x1b[0m\u{202E}".to_string(),
+                action_hint: Some("\x1b]52;c;xx\x07Check device".to_string()),
+                repin_peer_did: None,
+            }],
+        );
+        // Spoofed System("Decryption failed") must NOT show the join marker.
+        app.messages = vec![
+            Message {
+                id: "m1".to_string(),
+                convo_id: "c1".to_string(),
+                sender_did: Some("did:plc:mallory".to_string()),
+                content: MessageContent::System("Decryption failed".to_string()),
+                epoch: 1,
+                seq: 1,
+                created_at: now,
+            },
+            Message {
+                id: "m2".to_string(),
+                convo_id: "c1".to_string(),
+                sender_did: Some("did:plc:mallory".to_string()),
+                content: MessageContent::Text(
+                    "\x1b[31mHello\x1b[0m 🚀\x1b]52;c;cHduZWQ=\x07\rWorld\u{202E}".to_string(),
+                ),
+                epoch: 1,
+                seq: 2,
+                created_at: now,
+            },
+            Message {
+                id: "m3".to_string(),
+                convo_id: "c1".to_string(),
+                sender_did: Some("did:plc:mallory".to_string()),
+                content: MessageContent::Reaction {
+                    target_message_id: "m2".to_string(),
+                    emoji: "\x1b[31m👍\x1b[0m\u{202E}".to_string(),
+                    action: catmos_core::types::ReactionAction::Add,
+                },
+                epoch: 1,
+                seq: 3,
+                created_at: now,
+            },
+        ];
+
+        let rendered = screen_text(&app);
+        assert!(rendered.contains("Evil Room"));
+        assert!(rendered.contains("mallory.test"));
+        // Ratatui TestBackend stores 2-column emojis as the glyph cell followed by a space continuation cell.
+        assert!(rendered.contains("Hello 🚀 World"));
+        assert!(rendered.contains("[reaction: 👍 ]"));
+        assert!(rendered.contains("Notice"));
+        assert!(rendered.contains("Check device"));
+        assert!(rendered.contains("Connected"));
+        assert!(
+            !rendered.contains("You joined this conversation"),
+            "spoofed System message must not trigger join divider"
+        );
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\u{202E}'));
+        assert!(!rendered.contains('\u{009B}'));
+
+        // Genuine LocalDecryptionFailure DOES render the join marker once before the first readable message.
+        app.messages = vec![
+            Message {
+                id: "g1".to_string(),
+                convo_id: "c1".to_string(),
+                sender_did: Some("did:plc:mallory".to_string()),
+                content: MessageContent::LocalDecryptionFailure,
+                epoch: 0,
+                seq: 1,
+                created_at: now,
+            },
+            Message {
+                id: "g2".to_string(),
+                convo_id: "c1".to_string(),
+                sender_did: Some("did:plc:mallory".to_string()),
+                content: MessageContent::LocalDecryptionFailure,
+                epoch: 0,
+                seq: 2,
+                created_at: now,
+            },
+            Message {
+                id: "g3".to_string(),
+                convo_id: "c1".to_string(),
+                sender_did: Some("did:plc:mallory".to_string()),
+                content: MessageContent::Text("Readable after join".to_string()),
+                epoch: 1,
+                seq: 3,
+                created_at: now,
+            },
+        ];
+        let rendered_genuine = screen_text(&app);
+        assert_eq!(
+            rendered_genuine
+                .matches("You joined this conversation")
+                .count(),
+            1
+        );
+        assert!(rendered_genuine.contains("Readable after join"));
+
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn sidebar_renders_printable_avatar_placeholder_on_kitty_terminal() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl EnvGuard {
+            fn set(key: &'static str, val: &str) -> Self {
+                let prev = std::env::var_os(key);
+                std::env::set_var(key, val);
+                Self { key, prev }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let _term_guard = EnvGuard::set("TERM", "xterm-kitty");
+        let _kitty_guard = EnvGuard::set("KITTY_WINDOW_ID", "1");
+
+        let suffix = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "catmos-tui-avatar-test-{}-{suffix}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir test root");
+
+        let db = Arc::new(
+            Database::open(
+                &root.join("tui-avatar-test.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .expect("open db"),
+        );
+        let service = Arc::new(ChatService::new(
+            AuthMethod::OAuth {
+                did: "did:plc:z72i7hdynmk6r22z27h6tvur".to_string(),
+                nest_url: "http://127.0.0.1:9".to_string(),
+                session_cookie: "mock-session".to_string(),
+            },
+            None,
+            Arc::clone(&db),
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        ));
+
+        let mut convo = sample_convo("avatar-room");
+        convo.description = None;
+        // Synthetic PNG header bytes -> base64 "iVBORw0KGgo=".
+        convo.avatar_bytes = Some(vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        convo.avatar_content_type = Some("image/png".to_string());
+
+        #[cfg(feature = "terminal-images")]
+        {
+            assert_eq!(
+                widgets::avatar::detect_protocol(),
+                widgets::avatar::AvatarProtocol::Kitty
+            );
+            let raw_inline = widgets::avatar::render_inline(
+                convo.avatar_bytes.as_deref(),
+                convo.avatar_content_type.as_deref(),
+            )
+            .expect("render_inline should emit Kitty command in Kitty environment");
+            assert!(
+                raw_inline.starts_with("\x1b_Ga=T,f=100,m=0;"),
+                "expected Kitty graphics command from render_inline, got: {raw_inline:?}"
+            );
+            assert!(
+                raw_inline.contains("iVBORw0KGgo="),
+                "expected base64 payload in render_inline output"
+            );
+        }
+
+        let mut app = App::new(service, true, false);
+        app.conversations = vec![convo];
+
+        let rendered = screen_text(&app);
+        assert!(
+            rendered.contains("[avatar image/png]"),
+            "sidebar should render legible printable placeholder, got:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("\x1b_G")
+                && !rendered.contains("_Ga=T")
+                && !rendered.contains("a=T,f=100")
+                && !rendered.contains("iVBORw0KGgo="),
+            "sidebar must not leak Kitty graphics commands or base64 bytes, got:\n{rendered}"
+        );
+
+        // Empty avatar bytes should not render a stale placeholder.
+        app.conversations[0].avatar_bytes = Some(Vec::new());
+        let rendered_empty = screen_text(&app);
+        assert!(
+            !rendered_empty.contains("[avatar"),
+            "empty avatar bytes should not render placeholder"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
