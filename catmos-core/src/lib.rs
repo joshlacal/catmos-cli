@@ -4,6 +4,7 @@ pub mod auth;
 pub mod chat;
 pub mod error;
 pub mod groups;
+pub(crate) mod http_policy;
 pub mod mls;
 mod native_keyring;
 pub mod qr;
