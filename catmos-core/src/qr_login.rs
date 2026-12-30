@@ -917,7 +917,8 @@ mod tests {
 
     #[test]
     fn responder_getters_sanitize_malicious_relay_offer_fields() {
-        let relay = MockRelayTransport::new("https://relay.catmos.test");
+        let relay = Arc::new(MockRelayTransport::new("https://relay.catmos.test"));
+        let transport = catbird_mls::client::traits::in_memory_public_reads(relay);
         let binding_nonce = generate_binding_nonce().unwrap();
         // Bypass initiator-side sanitize_device_label by building a raw protocol offer directly
         // (simulating an untrusted peer/relay supplying malicious Stage-1 fields).
@@ -931,7 +932,7 @@ mod tests {
         )
         .unwrap();
         let channel = relay_http::post_rendezvous_offer(
-            &relay,
+            transport.as_ref(),
             "https://relay.catmos.test",
             &initiator.offer_bytes,
         )
@@ -942,7 +943,8 @@ mod tests {
             .to_qr_json()
             .unwrap();
 
-        let responder = QrLinkResponderSession::accept_qr_payload(&relay, &qr_json).unwrap();
+        let responder =
+            QrLinkResponderSession::accept_qr_payload(transport.as_ref(), &qr_json).unwrap();
         assert_eq!(responder.device_label().as_deref(), Some("EvilLaptop"));
         assert_eq!(
             responder.client_id().as_deref(),
