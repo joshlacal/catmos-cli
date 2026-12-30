@@ -54,5 +54,5 @@ jobs:
         shell: bash
         run: |
           python -m pip install -r scripts/requirements-ci.txt
-          cargo build --locked --release -p catmos --features catmos-core/vendored-openssl,catbird-mls/fixture-public-reads
+          cargo build --locked --release -p catmos --features catmos-core/vendored-openssl,catmos-core/fixture-public-reads
           python scripts/qualify-packaged-session.py dist/*.zip --loopback-binary target/release/catmos

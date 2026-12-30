@@ -214,7 +214,7 @@ if __name__ == "__main__":
         "--loopback-binary",
         type=Path,
         default=None,
-        help="Optional binary built with catbird-mls/fixture-public-reads for loopback PDS enrollment checks.",
+        help="Optional binary built with catmos-core/fixture-public-reads for loopback PDS enrollment checks.",
     )
     args = parser.parse_args()
     loopback_binary = args.loopback_binary

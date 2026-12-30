@@ -7,6 +7,8 @@ license = "MIT OR Apache-2.0"
 [features]
 # Hermetic per-account SQLCipher fixtures for CLI and TUI integration tests.
 fixture-storage = []
+# Allow plaintext loopback PDS endpoints during CI packaged-session qualification.
+fixture-public-reads = ["catbird-mls/fixture-public-reads"]
 # Keep packaged binaries independent of a runner-specific OpenSSL installation.
 vendored-openssl = ["libsqlite3-sys/bundled-sqlcipher-vendored-openssl"]
 
