@@ -744,9 +744,10 @@ mod tests {
     #[tokio::test]
     async fn p2_qr_handshake_roundtrip_verifies_check_code_deletes_relay_and_applies_handoff() {
         let relay = Arc::new(MockRelayTransport::new("https://relay.catmos.test"));
+        let relay_transport = catbird_mls::client::traits::in_memory_public_reads(relay.clone());
         let binding_nonce = generate_binding_nonce().unwrap();
         let mut offer = QrLoginOfferState::start(
-            relay.as_ref(),
+            relay_transport.as_ref(),
             "https://relay.catmos.test",
             &binding_nonce,
             Some("https://catmos.catbird.blue/oauth/client-metadata.json"),
@@ -762,15 +763,16 @@ mod tests {
         let channel_url = offer.channel.url.clone();
 
         // Existing device scans QR JSON, verifies `k`, and posts Stage-2 `kem_accept`.
-        let responder = QrLinkResponderSession::accept_qr_payload(relay.as_ref(), &offer.qr_json)
-            .expect("responder accept QR payload");
+        let responder =
+            QrLinkResponderSession::accept_qr_payload(relay_transport.as_ref(), &offer.qr_json)
+                .expect("responder accept QR payload");
         assert_eq!(responder.device_label().as_deref(), Some("MacBook Pro CLI"));
         assert_eq!(responder.jkt_new(), binding_nonce);
 
         // New device polls Stage-2 `kem_accept` and derives identical 2-digit check code.
         let (new_check_code, stage2_etag) = offer
             .wait_for_kem_accept(
-                relay.as_ref(),
+                relay_transport.as_ref(),
                 Duration::from_millis(5),
                 Duration::from_secs(2),
             )
@@ -802,13 +804,13 @@ mod tests {
         assert!(bundle.delegated_auth_code.is_none());
 
         responder
-            .confirm_and_send_handoff(relay.as_ref(), &new_check_code, &bundle)
+            .confirm_and_send_handoff(relay_transport.as_ref(), &new_check_code, &bundle)
             .expect("responder seal & send Stage-3 handoff");
 
         // New device polls Stage-3 handoff, deletes channel, and decrypts exact bundle.
         let recovered = offer
             .wait_for_handoff(
-                relay.as_ref(),
+                relay_transport.as_ref(),
                 &stage2_etag,
                 Duration::from_millis(5),
                 Duration::from_secs(2),
@@ -841,9 +843,10 @@ mod tests {
     #[tokio::test]
     async fn p2_qr_check_code_mismatch_aborts_and_deletes_relay_channel() {
         let relay = Arc::new(MockRelayTransport::new("https://relay.catmos.test"));
+        let relay_transport = catbird_mls::client::traits::in_memory_public_reads(relay.clone());
         let binding_nonce = generate_binding_nonce().unwrap();
         let mut offer = QrLoginOfferState::start(
-            relay.as_ref(),
+            relay_transport.as_ref(),
             "https://relay.catmos.test",
             &binding_nonce,
             None,
@@ -853,10 +856,11 @@ mod tests {
         let channel_url = offer.channel.url.clone();
 
         let responder =
-            QrLinkResponderSession::accept_qr_payload(relay.as_ref(), &offer.qr_json).unwrap();
+            QrLinkResponderSession::accept_qr_payload(relay_transport.as_ref(), &offer.qr_json)
+                .unwrap();
         let (good_code, stage2_etag) = offer
             .wait_for_kem_accept(
-                relay.as_ref(),
+                relay_transport.as_ref(),
                 Duration::from_millis(5),
                 Duration::from_secs(2),
             )
@@ -874,7 +878,7 @@ mod tests {
         let bundle = build_handoff_bundle("did:plc:z72i7hdynmk6r22z27h6tvur", None);
 
         let err = responder
-            .confirm_and_send_handoff(relay.as_ref(), &wrong_code, &bundle)
+            .confirm_and_send_handoff(relay_transport.as_ref(), &wrong_code, &bundle)
             .expect_err("wrong 2-digit check code MUST fail");
         assert!(err.to_string().contains("mismatch"));
         assert!(
@@ -884,7 +888,7 @@ mod tests {
 
         let wait_err = offer
             .wait_for_handoff(
-                relay.as_ref(),
+                relay_transport.as_ref(),
                 &stage2_etag,
                 Duration::from_millis(5),
                 Duration::from_secs(2),
@@ -914,7 +918,8 @@ mod tests {
 
     #[test]
     fn responder_getters_sanitize_malicious_relay_offer_fields() {
-        let relay = MockRelayTransport::new("https://relay.catmos.test");
+        let relay = Arc::new(MockRelayTransport::new("https://relay.catmos.test"));
+        let relay_transport = catbird_mls::client::traits::in_memory_public_reads(relay);
         let binding_nonce = generate_binding_nonce().unwrap();
         // Bypass initiator-side sanitize_device_label by building a raw protocol offer directly
         // (simulating an untrusted peer/relay supplying malicious Stage-1 fields).
@@ -928,7 +933,7 @@ mod tests {
         )
         .unwrap();
         let channel = relay_http::post_rendezvous_offer(
-            &relay,
+            relay_transport.as_ref(),
             "https://relay.catmos.test",
             &initiator.offer_bytes,
         )
@@ -939,7 +944,8 @@ mod tests {
             .to_qr_json()
             .unwrap();
 
-        let responder = QrLinkResponderSession::accept_qr_payload(&relay, &qr_json).unwrap();
+        let responder =
+            QrLinkResponderSession::accept_qr_payload(relay_transport.as_ref(), &qr_json).unwrap();
         assert_eq!(responder.device_label().as_deref(), Some("EvilLaptop"));
         assert_eq!(
             responder.client_id().as_deref(),
