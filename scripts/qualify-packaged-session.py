@@ -149,7 +149,7 @@ def profile_config(profile):
     return base / "catmos-cli/profiles" / profile / "config.toml"
 
 
-def run_session(binary, gateway):
+def run_session(binary, gateway, loopback_binary=None):
     profile = "runtime-" + uuid.uuid4().hex
     config = profile_config(profile)
     config.parent.mkdir(parents=True, exist_ok=False)
@@ -158,9 +158,10 @@ def run_session(binary, gateway):
     env = dict(os.environ, CATMOS_MLS_DS_DID=AUDIENCE, CATMOS_MLS_DS_URL=gateway.origin)
     env.pop("CATMOS_TEST_KEYCHAIN_FALLBACK", None)
     args = [str(binary), "--profile", profile]
+    loopback_args = [str(loopback_binary or binary), "--profile", profile]
 
-    def command(*parts):
-        result = subprocess.run([*args, *parts], env=env, capture_output=True, text=True, timeout=60)
+    def command(cmd_args, *parts):
+        result = subprocess.run([*cmd_args, *parts], env=env, capture_output=True, text=True, timeout=60)
         if result.returncode:
             raise RuntimeError(f"{parts[0]} failed ({gateway.error}): {result.stderr.replace(gateway.session, '[fixture session]')[-1200:]}")
         assert gateway.error is None, gateway.error
@@ -190,12 +191,18 @@ def run_session(binary, gateway):
             login.kill()
             login.wait()
         stderr_reader.join(2)
-    assert HANDLE in command("accounts")
-    registered = command("device", "register")
+    assert HANDLE in command(args, "accounts")
+    if loopback_binary is not None:
+        # The shipped release binary must refuse plaintext loopback PDS endpoints (fixture-public-reads off).
+        refusal = subprocess.run([*args, "device", "register"], env=env, capture_output=True, text=True, timeout=60)
+        if not refusal.returncode or "invalid PDS endpoint URL" not in refusal.stderr:
+            raise RuntimeError(f"Expected packaged binary to reject loopback PDS endpoint, got {refusal.stderr[-300:]}")
+        print("Packaged binary loopback PDS refusal:", refusal.stderr.strip().splitlines()[-1])
+    registered = command(loopback_args, "device", "register")
     assert gateway.device["deviceId"] in registered and gateway.uploads == INITIAL_REPLENISH_COUNT
     assert set(gateway.records) == {"blue.catbird.chat.declaration", "blue.catbird.chat.device"}
-    assert f"Key packages: {INITIAL_REPLENISH_COUNT + 2}/" in command("key-package", "status") and gateway.reads > 0
-    assert gateway.device["deviceId"] in command("device", "register") and gateway.uploads == INITIAL_REPLENISH_COUNT
+    assert f"Key packages: {INITIAL_REPLENISH_COUNT + 2}/" in command(loopback_args, "key-package", "status") and gateway.reads > 0
+    assert gateway.device["deviceId"] in command(loopback_args, "device", "register") and gateway.uploads == INITIAL_REPLENISH_COUNT
     print("Packaged CLI opened a fresh profile, signed in through the local gateway, enrolled an active device, "
           "published both repository records, uploaded key packages, and signed its inventory request after restart.")
 
@@ -203,14 +210,30 @@ def run_session(binary, gateway):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("zip", type=Path)
+    parser.add_argument(
+        "--loopback-binary",
+        type=Path,
+        default=None,
+        help="Optional binary built with catmos-core/fixture-public-reads for loopback PDS enrollment checks.",
+    )
     args = parser.parse_args()
+    loopback_binary = args.loopback_binary
+    if loopback_binary is not None:
+        if os.name == "nt" and not loopback_binary.exists() and loopback_binary.with_suffix(".exe").exists():
+            loopback_binary = loopback_binary.with_suffix(".exe")
+        if not loopback_binary.is_file():
+            raise FileNotFoundError(f"Loopback qualification binary not found: {loopback_binary}")
     with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(args.zip) as bundle, Gateway() as gateway:
         exe = "catmos.exe" if os.name == "nt" else "catmos"
         binary = Path(bundle.extract(exe, tmp))
         binary.chmod(0o755)
-        assert hashlib.sha256(binary.read_bytes()).hexdigest() == json.loads(bundle.read("build.json"))["executable_sha256"]
+        packaged_sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+        assert packaged_sha == json.loads(bundle.read("build.json"))["executable_sha256"]
+        if loopback_binary is not None:
+            loopback_sha = hashlib.sha256(loopback_binary.read_bytes()).hexdigest()
+            assert loopback_sha != packaged_sha, "Packaged archive must not ship the fixture-public-reads binary"
         Thread(target=gateway.serve_forever, daemon=True).start()
         try:
-            run_session(binary, gateway)
+            run_session(binary, gateway, loopback_binary=loopback_binary)
         finally:
             gateway.shutdown()

@@ -7,6 +7,8 @@ license = "MIT OR Apache-2.0"
 [features]
 # Hermetic per-account SQLCipher fixtures for CLI and TUI integration tests.
 fixture-storage = []
+# Allow plaintext loopback PDS endpoints during CI packaged-session qualification.
+fixture-public-reads = ["catbird-mls/fixture-public-reads"]
 # Keep packaged binaries independent of a runner-specific OpenSSL installation.
 vendored-openssl = ["libsqlite3-sys/bundled-sqlcipher-vendored-openssl"]
 
@@ -20,7 +22,7 @@ petrel-groups = { workspace = true }
 petrel-catbird = { workspace = true }
 labyrinth-protocol = { workspace = true }
 p256 = { workspace = true }
-url = "2.5.8"
+url = "2.5.9"
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -29,7 +31,7 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 bytes = { workspace = true }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
-libsqlite3-sys = { version = "0.39", features = ["bundled-sqlcipher"], default-features = false }
+libsqlite3-sys = { version = "0.40", features = ["bundled-sqlcipher"], default-features = false }
 keyring = { package = "keyring-core", version = "1.0.1" }
 toml = "0.9.8"
 dirs = "7.0.0"
@@ -41,7 +43,7 @@ ulid = { workspace = true }
 sha2 = "0.11.1"
 subtle = "2.6"
 reqwest = { version = "0.13.5", features = ["query", "json"] }
-rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled-sqlcipher", "cache", "fallible_uint"] }
 axum = "0.8.9"
 open = "5.4.5"
 async-trait = "0.1.92"
@@ -51,6 +53,7 @@ futures-util = "0.3.34"
 hostname = "0.4.2"
 
 [dev-dependencies]
+serde_json = { workspace = true, features = ["raw_value"] }
 petrel-server = { path = "../../Petrel/rust/petrel-server", features = ["axum", "native", "test-support"] }
 petrel-e2e = { path = "../../Petrel/rust/petrel-e2e" }
 serde_ipld_dagcbor = "0.7.0"
