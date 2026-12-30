@@ -64,6 +64,9 @@ tls_codec = "0.5.0"
 # Unit tests open catbird-mls's explicit offline archive harness (`open_offline_archive_for_test`).
 catbird-mls = { workspace = true, features = ["test-utils"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 

@@ -11,60 +11,6 @@ use std::path::Path;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
-/// Platform-specific `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags`
-/// without requiring an external `libc` dependency or `unsafe` code.
-#[cfg(unix)]
-const O_NOFOLLOW: i32 = {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-        )
-    ))]
-    {
-        0o100000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-        ))
-    ))]
-    {
-        0o400000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android",
-    )))]
-    {
-        0
-    }
-};
-
 /// Create `dir` (and any missing parent directories) with `0o700` permissions on Unix.
 ///
 /// Rejects symlinks and non-directory entries at `dir`. If `dir` already exists on Unix
@@ -142,7 +88,7 @@ pub fn write_private_file_atomic(path: &Path, contents: &[u8]) -> io::Result<()>
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o600).custom_flags(O_NOFOLLOW);
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
 
     let mut file = opts.open(&tmp_path)?;
     let write_res = (|| -> io::Result<()> {
@@ -192,7 +138,7 @@ pub fn open_private_file_for_write(path: &Path, truncate: bool) -> io::Result<Fi
         opts.append(true);
     }
     #[cfg(unix)]
-    opts.mode(0o600).custom_flags(O_NOFOLLOW);
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
 
     let file = opts.open(path)?;
     let meta = file.metadata()?;
@@ -232,7 +178,7 @@ pub fn read_private_file(path: &Path) -> io::Result<Vec<u8>> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(O_NOFOLLOW);
+    opts.custom_flags(libc::O_NOFOLLOW);
 
     let mut file = opts.open(path)?;
     let meta = file.metadata()?;

@@ -98,7 +98,7 @@ Startup path (`init_service()` in `catmos/src/main.rs`; mirrored in `catmos_tui:
 
 Auth & Partridge QR handoff (`catmos-core/src/auth/`, `qr.rs`, `qr_login.rs`):
 - **Direct OAuth (default):** Petrel exchanges client assertions via `https://api.catbird.blue/cab/catmos` with loopback callback delivery, persists DPoP-bound tokens in the profile, signs PDS requests directly, and mints method-scoped service auth tokens for `mls-ds`. Required OAuth scopes target the `blue.catbird.partridge.*` lexicon/Spaces namespace (`#23`).
-- **Post-OAuth QR Partridge handoff (`login --qr` / `partridge link`):** Secondary devices complete standard AT Protocol OAuth (the experimental AS device-delegation extension is stripped) and pair via stateless hybrid-PQ QR rendezvous. The approving device must explicitly verify the displayed QR check code before delegating/signing archive material (no implicit `pending[0]` fallback).
+- **Post-OAuth QR Partridge handoff (`login --qr` / `partridge link`):** Secondary devices complete standard AT Protocol OAuth (the experimental AS device-delegation extension is stripped) and pair via stateless hybrid-PQ QR rendezvous. The approving device must explicitly verify the displayed QR check code before delegating/signing archive material (no implicit `pending[0]` fallback). Pairing commands (`partridge link`, `partridge otc-{start,poll,complete,respond}`) read secrets via hidden `/dev/tty` prompts by default or `--stdin` for scripted runs rather than CLI arguments.
 - **Nest OAuth (`--nest`)** and **App-password (`--app-password`)**: Supported for legacy gateway renewals and direct PDS testing.
 
 Default endpoints (`storage/config.rs`, overridable via `config.toml` or `CATMOS_MLS_DS_URL` / `CATMOS_MLS_DS_DID`):

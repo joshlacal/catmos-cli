@@ -36,6 +36,29 @@ Keep the legacy binary and its profile for reading old messages and completing a
 3. Run `catmos --profile my-native-device partridge status`. After approval, run `catmos --profile my-native-device partridge enable`. For a new archive, run `catmos --profile my-native-device partridge recovery-setup` and store the resulting 40-character code privately. For an existing archive, run `catmos --profile my-native-device partridge recovery-restore` and enter the existing code at its hidden prompt (or link via `partridge link` / `partridge otc-*`). Check device approval separately after restoring.
 4. Check `catmos --profile my-native-device device list` and `catmos --profile my-native-device partridge status`, then open an expected conversation and verify its history. Archive recovery covers records previously backed up to Spaces. Old local-only messages, pending sends, and legacy group state stay in the original profile. Keep that profile and its saved login available through the legacy binary.
 
+### Pairing input (hidden prompt and `--stdin`)
+
+To keep pairing secrets out of command-line arguments, process listings, and shell history, `partridge link` and `partridge otc-{start,poll,complete,respond}` do not accept codes, pairing URIs, QR payloads, or check codes as CLI arguments. By default they read secrets from a hidden `/dev/tty` prompt; pass `--stdin` for non-interactive/scripted input (using non-sensitive placeholders below):
+
+```sh
+# Interactive (hidden /dev/tty prompts):
+catmos partridge otc-start
+catmos partridge otc-respond <SESSION_ID>
+catmos partridge otc-poll --wait
+catmos partridge otc-complete
+catmos partridge link
+
+# Scripted / non-interactive (--stdin):
+printf '%s\n' '<SIX_DIGIT_CODE>' | catmos partridge otc-start --stdin
+printf '%s\n' '<SIX_DIGIT_CODE>' | catmos partridge otc-respond <SESSION_ID> --stdin
+printf '%s\n' '<SIX_DIGIT_CODE>' | catmos partridge otc-poll --stdin --wait
+printf '%s\n' '<SIX_DIGIT_CODE>' | catmos partridge otc-complete --stdin
+printf '%s\n' '<PAIRING_URI>' | catmos partridge link --stdin
+printf '%s\n%s\n' '<QR_JSON_PAYLOAD>' '<CHECK_CODE>' | catmos partridge link --stdin --yes
+```
+
+For `catmos partridge link --stdin` without `--yes`, provide the `y` confirmation on line 2 between `<QR_JSON_PAYLOAD>` and `<CHECK_CODE>`. For `catmos partridge otc-respond <SESSION_ID>`, leave the prompt blank (or send an empty line on `--stdin`) to use an active local `otc-initiate` offer.
+
 To switch back, run the legacy binary with the original profile name (omit `--profile` for the default profile). Leave both device registrations and both profiles intact. Copying a device ID, SQLCipher database, or signing key between profiles will corrupt session state.
 
 ## Native package qualification
