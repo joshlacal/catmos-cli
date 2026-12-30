@@ -23,24 +23,37 @@ pub(crate) async fn mint_delivery_service_token(
     audience: &str,
     method: &str,
     access_token: &str,
+    allow_loopback: bool,
 ) -> anyhow::Result<String> {
     #[derive(serde::Deserialize)]
     struct ServiceAuth {
         token: String,
     }
 
+    let validated_pds = crate::http_policy::validate_endpoint_url(pds_url, allow_loopback)?;
     let url = format!(
         "{}/xrpc/com.atproto.server.getServiceAuth",
-        pds_url.trim_end_matches('/')
+        validated_pds.as_str().trim_end_matches('/')
     );
     let response = http
         .get(url)
         .query(&[("aud", audience), ("lxm", method)])
         .bearer_auth(access_token)
         .send()
-        .await?
-        .error_for_status()?;
-    let issued = response.json::<ServiceAuth>().await?.token;
+        .await?;
+    if response.status().is_redirection() {
+        anyhow::bail!(
+            "unexpected HTTP redirect ({}) from getServiceAuth",
+            response.status()
+        );
+    }
+    let response = response.error_for_status()?;
+    let issued = crate::http_policy::read_bounded_json::<ServiceAuth>(
+        response,
+        crate::http_policy::ResponseSizeProfile::AuthControl,
+    )
+    .await?
+    .token;
     let token = issued.trim();
     anyhow::ensure!(
         !token.is_empty() && token != access_token.trim(),
@@ -105,4 +118,132 @@ fn derive_key_from_did(did: &str) -> String {
 
 pub mod context {
     pub use super::get_or_create_db_key;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn mint_delivery_service_token_enforces_https_redirects_and_size_limit() {
+        let sink_hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&sink_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/xrpc/com.atproto.server.getServiceAuth",
+                get(
+                    |axum::extract::Query(q): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| async move {
+                        match q.get("lxm").map(String::as_str) {
+                            Some("blue.catbird.chat.redirect") => (
+                                StatusCode::FOUND,
+                                [("location", "/sink")],
+                                Json(serde_json::json!({"token": "redirect-token"})),
+                            ),
+                            Some("blue.catbird.chat.oversized") => (
+                                StatusCode::OK,
+                                [("location", "")],
+                                Json(serde_json::json!({"token": "x".repeat(20 * 1024)})),
+                            ),
+                            _ => (
+                                StatusCode::OK,
+                                [("location", "")],
+                                Json(serde_json::json!({"token": "minted-service-jwt"})),
+                            ),
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/sink",
+                get(move || {
+                    let counter = Arc::clone(&counter);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({"token": "stolen"}))
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = crate::http_policy::build_http_client(
+            crate::http_policy::HttpClientProfile::AuthControl,
+        )
+        .unwrap();
+        let base = format!("http://{addr}");
+
+        // Non-HTTPS remote rejected even when allow_loopback=true.
+        assert!(mint_delivery_service_token(
+            &client,
+            "http://pds.example",
+            "did:web:chat.catbird.blue",
+            "blue.catbird.chat.ok",
+            "access-token",
+            true,
+        )
+        .await
+        .is_err());
+
+        // Loopback rejected when allow_loopback=false.
+        assert!(mint_delivery_service_token(
+            &client,
+            &base,
+            "did:web:chat.catbird.blue",
+            "blue.catbird.chat.ok",
+            "access-token",
+            false,
+        )
+        .await
+        .is_err());
+
+        // Redirect rejected without hitting sink.
+        let redir_err = mint_delivery_service_token(
+            &client,
+            &base,
+            "did:web:chat.catbird.blue",
+            "blue.catbird.chat.redirect",
+            "access-token",
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(redir_err.to_string().contains("redirect"), "{redir_err}");
+        assert_eq!(sink_hits.load(Ordering::SeqCst), 0);
+
+        // Oversized JSON (> 16 KiB) rejected.
+        let size_err = mint_delivery_service_token(
+            &client,
+            &base,
+            "did:web:chat.catbird.blue",
+            "blue.catbird.chat.oversized",
+            "access-token",
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(size_err.to_string().contains("size limit"), "{size_err}");
+
+        // Valid loopback response succeeds.
+        let token = mint_delivery_service_token(
+            &client,
+            &base,
+            "did:web:chat.catbird.blue",
+            "blue.catbird.chat.ok",
+            "access-token",
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(token, "minted-service-jwt");
+
+        server.abort();
+    }
 }

@@ -182,7 +182,9 @@ impl CabAuth {
     }
 
     pub async fn login(&self, identifier: &str) -> Result<CabAccount> {
+        let allow_loopback = self.allow_loopback;
         self.login_with_opener(identifier, |url| async move {
+            crate::http_policy::validate_endpoint_url(url.as_str(), allow_loopback)?;
             if open::that(url.as_str()).is_err() {
                 eprintln!("Open this URL in your browser to sign in:\n  {url}");
             }
