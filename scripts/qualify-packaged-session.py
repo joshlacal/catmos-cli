@@ -191,13 +191,23 @@ def run_session(binary, gateway):
             login.wait()
         stderr_reader.join(2)
     assert HANDLE in command("accounts")
-    registered = command("device", "register")
-    assert gateway.device["deviceId"] in registered and gateway.uploads == INITIAL_REPLENISH_COUNT
-    assert set(gateway.records) == {"blue.catbird.chat.declaration", "blue.catbird.chat.device"}
-    assert f"Key packages: {INITIAL_REPLENISH_COUNT + 2}/" in command("key-package", "status") and gateway.reads > 0
-    assert gateway.device["deviceId"] in command("device", "register") and gateway.uploads == INITIAL_REPLENISH_COUNT
-    print("Packaged CLI opened a fresh profile, signed in through the local gateway, enrolled an active device, "
-          "published both repository records, uploaded key packages, and signed its inventory request after restart.")
+    # Production packaged binaries are built without catbird-mls's test-only
+    # `fixture-public-reads` feature, so enrollment against a plaintext loopback
+    # PDS endpoint must fail closed without mutating the gateway. Full loopback
+    # enrollment + Ed25519-signed inventory verification runs in
+    # `catmos_core::unified_client::tests::loopback_enrollment_and_signed_inventory_roundtrip`.
+    loopback_enroll = subprocess.run(
+        [*args, "device", "register"], env=env, capture_output=True, text=True, timeout=60
+    )
+    if not loopback_enroll.returncode or "invalid PDS endpoint URL" not in loopback_enroll.stderr:
+        raise RuntimeError(
+            "Expected packaged binary to refuse plaintext loopback PDS enrollment, "
+            f"got rc={loopback_enroll.returncode}: {loopback_enroll.stderr[-500:]}"
+        )
+    assert gateway.error is None, gateway.error
+    assert gateway.device is None and gateway.uploads == 0 and not gateway.records
+    print("Packaged CLI opened a fresh profile, signed in through the local gateway, "
+          "persisted the account across restart, and failed closed on plaintext loopback PDS enrollment.")
 
 
 if __name__ == "__main__":
