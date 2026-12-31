@@ -788,6 +788,7 @@ dependencies = [
  "http",
  "keyring-core",
  "labyrinth-protocol",
+ "libc",
  "libsqlite3-sys",
  "linux-keyutils-keyring-store",
  "open",

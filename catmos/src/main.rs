@@ -147,18 +147,19 @@ enum PartridgeCommands {
     },
     /// Generate a 6-digit hybrid PQ (CPace + ML-KEM-768) One-Time Code on an existing device
     OtcInitiate,
-    /// Start a live 2-device hybrid PQ OTC pairing session (auto-generates a 6-digit code unless --code is given)
+    /// Start a live 2-device hybrid PQ OTC pairing session (auto-generates a 6-digit code by default)
     OtcStart {
-        /// Optional explicit 6-digit code obtained from `catmos partridge otc-initiate`
+        /// Read an explicit 6-digit code from standard input instead of generating one
         #[arg(long)]
-        code: Option<String>,
+        stdin: bool,
     },
     /// List unanswered, unexpired pending OTC pairing sessions in OwnerMailbox
     OtcList,
     /// Poll OwnerMailbox for a responder reply to the active live OTC session
     OtcPoll {
-        /// 6-digit OTC pairing code
-        code: String,
+        /// Read the 6-digit OTC pairing code from standard input instead of /dev/tty
+        #[arg(long)]
+        stdin: bool,
         /// Keep polling every 2 seconds until approved, expired, or timed out
         #[arg(long)]
         wait: bool,
@@ -167,12 +168,17 @@ enum PartridgeCommands {
         timeout_secs: u64,
     },
     /// Complete 6-digit hybrid PQ (CPace + ML-KEM-768) One-Time Code pairing
-    OtcComplete { code: String },
+    OtcComplete {
+        /// Read the 6-digit OTC pairing code from standard input instead of /dev/tty
+        #[arg(long)]
+        stdin: bool,
+    },
     /// Respond to a live 2-device hybrid PQ OTC pairing session
     OtcRespond {
         session_id: String,
+        /// Read the 6-digit OTC pairing code from standard input instead of /dev/tty
         #[arg(long)]
-        code: Option<String>,
+        stdin: bool,
     },
     /// Cancel any local pending OTC initiator state or responder offer
     OtcCancel,
@@ -199,14 +205,12 @@ enum PartridgeCommands {
     },
     /// Link a new device by pasting a P2 QR rendezvous JSON payload or a `catbird-pair://v1` 6-digit URI
     Link {
-        /// Scanned/pasted QR JSON payload (`{"v":1,...}`) or `catbird-pair://v1?s=...&c=...` URI
-        payload: Option<String>,
+        /// Read the pairing payload (and check code for QR linking) from standard input instead of /dev/tty
+        #[arg(long)]
+        stdin: bool,
         /// Skip the interactive device approval prompt
         #[arg(long)]
         yes: bool,
-        /// Explicit 2-digit check code shown on the new device (for non-interactive use)
-        #[arg(long)]
-        check_code: Option<String>,
         /// Optional target pending device UUIDv4 for signing a `#siblingLeafApproval` certificate
         #[arg(long)]
         target_device_id: Option<String>,
@@ -1419,9 +1423,14 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     let offer = client.initiate_otc()?;
                     println!("6-digit hybrid PQ OTC code: {}", offer.formatted_code);
                 }
-                PartridgeCommands::OtcStart { code } => {
+                PartridgeCommands::OtcStart { stdin } => {
                     let client = open_unified_for_did(&config, &did).await?;
-                    if let Some(explicit_code) = code {
+                    if stdin {
+                        let explicit_code = read_secret_input("6-digit OTC pairing code: ", true)?;
+                        anyhow::ensure!(
+                            !explicit_code.is_empty(),
+                            "6-digit OTC pairing code cannot be empty"
+                        );
                         let session = client.start_otc(&explicit_code)?;
                         let uri = format_otc_pairing_uri(&session.session_id_hex, &explicit_code);
                         println!(
@@ -1430,7 +1439,7 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         );
                         println!("Pairing URI: {uri}");
                         println!(
-                            "State persisted in SQLCipher. Run `catmos partridge otc-poll <code>` or `catmos partridge otc-complete <code>` once approved."
+                            "State persisted in SQLCipher. Run `catmos partridge otc-poll` or `catmos partridge otc-complete` once approved (enter the 6-digit code when prompted, or pass `--stdin`)."
                         );
                     } else {
                         let pairing = client.start_otc_with_generated_code()?;
@@ -1447,12 +1456,11 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                             println!("\n{qr_art}\n");
                         }
                         println!(
-                            "Approve from an existing device with `catmos partridge link '{uri}'` or `catmos partridge otc-respond {} --code {}`.",
-                            pairing.session_id_hex, pairing.six_digit_code
+                            "Approve from an existing device with `catmos partridge link` or `catmos partridge otc-respond {}` (enter the pairing URI or 6-digit code when prompted, or pass `--stdin`).",
+                            pairing.session_id_hex
                         );
                         println!(
-                            "Then finish here with `catmos partridge otc-poll {} --wait` or `catmos partridge otc-complete {}`.",
-                            pairing.six_digit_code, pairing.six_digit_code
+                            "Then finish here with `catmos partridge otc-poll --wait` or `catmos partridge otc-complete` (enter the 6-digit code when prompted, or pass `--stdin`)."
                         );
                     }
                 }
@@ -1477,10 +1485,12 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     }
                 }
                 PartridgeCommands::OtcPoll {
-                    code,
+                    stdin,
                     wait,
                     timeout_secs,
                 } => {
+                    let code = read_secret_input("6-digit OTC pairing code: ", stdin)?;
+                    anyhow::ensure!(!code.is_empty(), "6-digit OTC pairing code cannot be empty");
                     let client = open_unified_for_did(&config, &did).await?;
                     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
                     loop {
@@ -1508,7 +1518,9 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         }
                     }
                 }
-                PartridgeCommands::OtcComplete { code } => {
+                PartridgeCommands::OtcComplete { stdin } => {
+                    let code = read_secret_input("6-digit OTC pairing code: ", stdin)?;
+                    anyhow::ensure!(!code.is_empty(), "6-digit OTC pairing code cannot be empty");
                     let client = open_unified_for_did(&config, &did).await?;
                     let done = client.complete_otc(&code)?;
                     println!(
@@ -1518,7 +1530,12 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         done.new_epoch_seq
                     );
                 }
-                PartridgeCommands::OtcRespond { session_id, code } => {
+                PartridgeCommands::OtcRespond { session_id, stdin } => {
+                    let raw_code = read_secret_input(
+                        "6-digit OTC pairing code (leave blank to use active otc-initiate offer): ",
+                        stdin,
+                    )?;
+                    let code = (!raw_code.is_empty()).then_some(raw_code);
                     let client = open_unified_for_did(&config, &did).await?;
                     client.respond_otc(&session_id, code.as_deref())?;
                     println!("Responded to live 2-device OTC session {session_id}");
@@ -1602,20 +1619,25 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                     }
                 }
                 PartridgeCommands::Link {
-                    payload,
+                    stdin,
                     yes,
-                    check_code,
                     target_device_id,
                 } => {
-                    let raw_payload = match payload {
-                        Some(p) => p,
-                        None => {
-                            eprint!("Paste QR JSON payload or `catbird-pair://v1?...` URI: ");
-                            let mut line = String::new();
-                            std::io::stdin().read_line(&mut line)?;
-                            line.trim().to_string()
-                        }
+                    use std::io::BufRead as _;
+
+                    let mut stdin_handle = stdin.then(|| std::io::stdin().lock());
+                    let raw_payload = if let Some(ref mut reader) = stdin_handle {
+                        let mut line = String::new();
+                        reader.read_line(&mut line)?;
+                        line.trim().to_string()
+                    } else {
+                        rpassword::prompt_password(
+                            "Paste QR JSON payload or `catbird-pair://v1?...` URI: ",
+                        )?
+                        .trim()
+                        .to_string()
                     };
+                    anyhow::ensure!(!raw_payload.is_empty(), "Pairing payload cannot be empty");
                     if let Some((session_id, six_digit_code)) = parse_otc_pairing_uri(&raw_payload)?
                     {
                         let client = open_unified_for_did(&config, &did).await?;
@@ -1666,7 +1688,11 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                             sanitize_single_line(&did)
                         );
                         let mut answer = String::new();
-                        std::io::stdin().read_line(&mut answer)?;
+                        if let Some(ref mut reader) = stdin_handle {
+                            reader.read_line(&mut answer)?;
+                        } else {
+                            std::io::stdin().read_line(&mut answer)?;
+                        }
                         if !answer.trim().eq_ignore_ascii_case("y")
                             && !answer.trim().eq_ignore_ascii_case("yes")
                         {
@@ -1676,14 +1702,16 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
                         }
                     }
 
-                    let entered_code = match check_code {
-                        Some(c) => c,
-                        None => {
-                            eprint!("Enter the 2-digit check code shown on the new device: ");
-                            let mut line = String::new();
-                            std::io::stdin().read_line(&mut line)?;
-                            line.trim().to_string()
-                        }
+                    let entered_code = if let Some(ref mut reader) = stdin_handle {
+                        let mut line = String::new();
+                        reader.read_line(&mut line)?;
+                        line.trim().to_string()
+                    } else {
+                        rpassword::prompt_password(
+                            "Enter the 2-digit check code shown on the new device: ",
+                        )?
+                        .trim()
+                        .to_string()
                     };
 
                     // Verify 2-digit check code in constant time BEFORE signing any Partridge
@@ -2021,6 +2049,40 @@ fn normalize_login_handle(raw: &str) -> anyhow::Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// Read a secret line from standard input when `--stdin` is set, or interactively
+/// from `/dev/tty` without echo via `rpassword::prompt_password`.
+fn read_secret_input(prompt: &str, from_stdin: bool) -> anyhow::Result<String> {
+    if from_stdin {
+        use std::io::BufRead as _;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        Ok(line.trim().to_string())
+    } else {
+        Ok(rpassword::prompt_password(prompt)?.trim().to_string())
+    }
+}
+
+/// Default `tracing` filter directive when `RUST_LOG` is unset.
+///
+/// TUI mode logs `catmos_core::chat` at `info` to avoid writing chat debug details
+/// to disk by default unless the user explicitly sets `RUST_LOG`.
+fn default_log_filter(is_tui: bool) -> &'static str {
+    if is_tui {
+        "warn,catmos=info,catmos_core=info,catmos_core::chat=info,catmos_tui=info,openmls=off,openmls_rust_crypto=off,openmls_memory_storage=off"
+    } else {
+        "warn,catmos=info,catmos_core=info,catmos_core::chat=debug,catmos_tui=info,openmls=off,openmls_rust_crypto=off,openmls_memory_storage=off"
+    }
+}
+
+/// Open `catmos.log` inside a `0o700` user data directory with `0o600` and `O_NOFOLLOW`.
+fn open_tui_log_file(data_dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    catmos_core::storage::private_fs::ensure_private_dir(data_dir)?;
+    catmos_core::storage::private_fs::open_private_file_for_write(
+        &data_dir.join("catmos.log"),
+        true,
+    )
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -2030,22 +2092,32 @@ async fn main() -> anyhow::Result<()> {
     let is_tui = matches!(cli.command, None | Some(Commands::Chat));
 
     // Default filter: suppress noisy openmls internals
-    let default_filter = "warn,catmos=info,catmos_core=info,catmos_core::chat=debug,catmos_tui=info,openmls=off,openmls_rust_crypto=off,openmls_memory_storage=off";
+    let default_filter = default_log_filter(is_tui);
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
 
     if is_tui {
-        // TUI mode: log to file to avoid polluting the terminal
-        let log_dir = catmos_core::storage::config::Config::data_dir()
-            .unwrap_or_else(|_| std::path::PathBuf::from("/tmp"));
-        let log_file = std::fs::File::create(log_dir.join("catmos.log")).unwrap_or_else(|_| {
-            std::fs::File::create("/tmp/catmos.log").expect("cannot create log file")
-        });
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::sync::Mutex::new(log_file))
-            .with_ansi(false)
-            .init();
+        // TUI mode: log to a private 0o600 file inside the 0o700 user data directory,
+        // falling back to a no-op sink rather than `/tmp/catmos.log`.
+        let log_file = catmos_core::storage::config::Config::data_dir()
+            .ok()
+            .and_then(|dir| open_tui_log_file(&dir).ok());
+        match log_file {
+            Some(file) => {
+                tracing_subscriber::fmt()
+                    .with_env_filter(filter)
+                    .with_writer(std::sync::Mutex::new(file))
+                    .with_ansi(false)
+                    .init();
+            }
+            None => {
+                tracing_subscriber::fmt()
+                    .with_env_filter(filter)
+                    .with_writer(std::io::sink)
+                    .with_ansi(false)
+                    .init();
+            }
+        }
     } else {
         // CLI mode: log to stderr
         tracing_subscriber::fmt()
@@ -2165,23 +2237,33 @@ mod tests {
         assert!(matches!(
             otc_auto.command,
             Some(Commands::Partridge(PartridgeCommands::OtcStart {
-                code: None
+                stdin: false
             }))
         ));
 
-        let otc_explicit =
-            Cli::try_parse_from(["catmos", "partridge", "otc-start", "--code", "123456"])
-                .expect("parse partridge otc-start --code");
+        let otc_stdin = Cli::try_parse_from(["catmos", "partridge", "otc-start", "--stdin"])
+            .expect("parse partridge otc-start --stdin");
         assert!(matches!(
-            otc_explicit.command,
+            otc_stdin.command,
             Some(Commands::Partridge(PartridgeCommands::OtcStart {
-                code: Some(ref c)
-            })) if c == "123456"
+                stdin: true
+            }))
         ));
 
         for args in [
             vec!["catmos", "partridge", "otc-list"],
-            vec!["catmos", "partridge", "otc-poll", "123456", "--wait"],
+            vec!["catmos", "partridge", "otc-poll", "--wait"],
+            vec!["catmos", "partridge", "otc-poll", "--stdin", "--wait"],
+            vec!["catmos", "partridge", "otc-complete"],
+            vec!["catmos", "partridge", "otc-complete", "--stdin"],
+            vec!["catmos", "partridge", "otc-respond", "0123456789abcdef"],
+            vec![
+                "catmos",
+                "partridge",
+                "otc-respond",
+                "0123456789abcdef",
+                "--stdin",
+            ],
             vec!["catmos", "partridge", "otc-cancel"],
             vec!["catmos", "partridge", "peer-repin", "did:plc:bob"],
             vec![
@@ -2191,15 +2273,92 @@ mod tests {
                 "https://witness.catbird.blue",
             ],
             vec!["catmos", "partridge", "check-witness"],
+            vec!["catmos", "partridge", "link"],
+            vec!["catmos", "partridge", "link", "--stdin", "--yes"],
+        ] {
+            Cli::try_parse_from(args).expect("parse partridge subcommand");
+        }
+    }
+
+    #[test]
+    fn partridge_pairing_commands_reject_cli_secrets() {
+        for rejected in [
+            vec!["catmos", "partridge", "otc-start", "--code", "123456"],
+            vec!["catmos", "partridge", "otc-start", "123456"],
+            vec!["catmos", "partridge", "otc-poll", "123456"],
+            vec!["catmos", "partridge", "otc-poll", "--code", "123456"],
+            vec!["catmos", "partridge", "otc-complete", "123456"],
+            vec!["catmos", "partridge", "otc-complete", "--code", "123456"],
+            vec![
+                "catmos",
+                "partridge",
+                "otc-respond",
+                "0123456789abcdef",
+                "--code",
+                "123456",
+            ],
             vec![
                 "catmos",
                 "partridge",
                 "link",
                 "catbird-pair://v1?s=0123456789abcdef0123456789abcdef&c=123456",
             ],
+            vec!["catmos", "partridge", "link", "--check-code", "42"],
         ] {
-            Cli::try_parse_from(args).expect("parse partridge subcommand");
+            assert!(
+                Cli::try_parse_from(&rejected).is_err(),
+                "expected CLI parser to reject secret args: {rejected:?}"
+            );
         }
+    }
+
+    #[test]
+    fn tui_log_filter_defaults_chat_to_info() {
+        let tui_filter = default_log_filter(true);
+        assert!(tui_filter.contains("catmos_core::chat=info"));
+        assert!(!tui_filter.contains("catmos_core::chat=debug"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tui_log_file_uses_private_permissions_rejects_symlink_and_never_uses_tmp() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let base = std::env::temp_dir().join(format!("catmos-tui-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+
+        let file = open_tui_log_file(&data_dir).expect("open private tui log file");
+        drop(file);
+
+        let log_path = data_dir.join("catmos.log");
+        assert_eq!(
+            std::fs::symlink_metadata(&data_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&log_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Pre-planted symlink at catmos.log must be rejected without touching the target.
+        let outside = base.join("outside.log");
+        std::fs::write(&outside, b"do-not-clobber").unwrap();
+        std::fs::remove_file(&log_path).unwrap();
+        symlink(&outside, &log_path).unwrap();
+
+        assert!(open_tui_log_file(&data_dir).is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"do-not-clobber");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

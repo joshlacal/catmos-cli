@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 static PROFILE: OnceLock<Option<String>> = OnceLock::new();
 
+use super::private_fs;
 use crate::error::{CatmosError, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,7 +98,7 @@ impl Config {
             .ok_or_else(|| CatmosError::Config("Cannot determine config directory".into()))?
             .join("catmos-cli");
         let dir = profile_directory(base, Self::profile());
-        std::fs::create_dir_all(&dir)?;
+        private_fs::ensure_private_dir(&dir)?;
         Ok(dir)
     }
 
@@ -106,7 +107,7 @@ impl Config {
             .ok_or_else(|| CatmosError::Config("Cannot determine data directory".into()))?
             .join("catmos-cli");
         let dir = profile_directory(base, Self::profile());
-        std::fs::create_dir_all(&dir)?;
+        private_fs::ensure_private_dir(&dir)?;
         Ok(dir)
     }
 
@@ -141,7 +142,7 @@ impl Config {
     pub fn account_data_dir_at(data_dir: &Path, did: &str) -> Result<PathBuf> {
         let hash_prefix = Self::account_dir_hash(did);
         let dir = data_dir.join("accounts").join(hash_prefix);
-        std::fs::create_dir_all(&dir)?;
+        private_fs::ensure_private_dir(&dir)?;
         Ok(dir)
     }
 
@@ -186,16 +187,7 @@ impl Config {
         let path = dir.join("account.json");
         let json = serde_json::to_vec_pretty(&meta)
             .map_err(|e| CatmosError::Config(format!("Serialize account metadata: {e}")))?;
-        std::fs::write(&path, json)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(metadata) = std::fs::metadata(&path) {
-                let mut perms = metadata.permissions();
-                perms.set_mode(0o600);
-                let _ = std::fs::set_permissions(&path, perms);
-            }
-        }
+        private_fs::write_private_file_atomic(&path, &json)?;
         Ok(())
     }
 
@@ -462,6 +454,48 @@ mod tests {
                 .await
                 .expect("resolve via HTTP");
         assert_eq!(resolved_http, bob_did);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_account_metadata_at_sets_private_modes_and_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:alice1234567890abcdef";
+        Config::save_account_metadata_at(tmp.path(), did, Some("alice.example"))
+            .expect("save account metadata");
+
+        let dir = tmp
+            .path()
+            .join("accounts")
+            .join(Config::account_dir_hash(did));
+        let path = dir.join("account.json");
+        assert_eq!(
+            std::fs::symlink_metadata(&dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Replace account.json with a symlink and confirm save rejects it without touching target.
+        let outside = tmp.path().join("outside.json");
+        std::fs::write(&outside, b"keep-me").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink(&outside, &path).unwrap();
+
+        assert!(Config::save_account_metadata_at(tmp.path(), did, Some("alice.example")).is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me");
     }
 }
 
