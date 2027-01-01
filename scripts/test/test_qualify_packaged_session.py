@@ -13,10 +13,27 @@ spec.loader.exec_module(qualification)
 
 
 class PackageSessionTest(unittest.TestCase):
+    def test_release_refusal_must_leave_fixture_unchanged(self):
+        gateway = SimpleNamespace(origin="http://127.0.0.1:1", error=None, device={"deviceId": "unexpected"},
+                                  uploads=0, records={})
+        results = [
+            CompletedProcess([], 1, "", "expected a canonical HTTPS or loopback HTTP origin"),
+            CompletedProcess([], 0, qualification.HANDLE, ""),
+            CompletedProcess([], 1, "", "invalid PDS endpoint URL"),
+        ]
+        with (
+            patch.object(qualification, "new_profile", return_value=["release", "--profile", "mock"]),
+            patch.object(qualification, "sign_in"),
+            patch.object(qualification.subprocess, "run", side_effect=results),
+            self.assertRaisesRegex(RuntimeError, "changed the fixture"),
+        ):
+            qualification.run_session("release", gateway, "fixture")
+
     def test_each_binary_reuses_the_right_profile(self):
         for platform in ("darwin", "linux", "win32"):
             with self.subTest(platform=platform), TemporaryDirectory() as temp:
-                gateway = SimpleNamespace(origin="http://127.0.0.1:1", error=None, reads=0, uploads=0)
+                gateway = SimpleNamespace(origin="http://127.0.0.1:1", error=None, reads=0, uploads=0,
+                                          device=None, records={})
                 logins = {}
                 registrations = []
 

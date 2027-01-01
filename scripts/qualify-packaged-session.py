@@ -205,6 +205,8 @@ def run_session(binary, gateway, loopback_binary=None):
         refusal = subprocess.run([*args, "device", "register"], env=env, capture_output=True, text=True, timeout=60)
         if not refusal.returncode or "invalid PDS endpoint URL" not in refusal.stderr:
             raise RuntimeError(f"Expected packaged binary to reject loopback PDS endpoint, got {refusal.stderr[-300:]}")
+        if gateway.error or gateway.device is not None or gateway.uploads or gateway.records:
+            raise RuntimeError("The packaged binary changed the fixture during registration refusal")
         print("Packaged binary loopback PDS refusal:", refusal.stderr.strip().splitlines()[-1])
         if sys.platform == "darwin":
             # Two ad-hoc signed executables have different Keychain identities on macOS.
