@@ -78,3 +78,9 @@ Use **Run workflow** (`workflow_dispatch`) for on-demand qualification; automati
 The package checks exercise encrypted account storage and the confidential OAuth client assertion exchange against local servers. A temporary gateway tests operating system keyring persistence. The extracted CLI must sign in, reopen its saved account, and refuse device registration over plain HTTP. A separate test executable allows the loopback server so the check can exercise device enrollment, the initial upload of 16 key packages, and a signed inventory read after restart.
 
 On macOS, the two ad-hoc signed executables use separate profiles because Keychain can prompt for consent when another executable opens a saved credential. Each executable must reopen its own profile. Linux and Windows retain the shared profile check. Run `python scripts/test/test_qualify_packaged_session.py` after installing `scripts/requirements-ci.txt` to check profile selection without accessing a system keyring.
+
+Run the signed inventory round trip independently with an in-memory key store and a local HTTP server. It opens the temporary profile twice and checks for duplicate key package uploads. The fixture feature below is only for testing. Leave it off when building a distributable CLI.
+
+```sh
+cargo test --locked -p catmos-core --features fixture-public-reads,vendored-openssl --lib loopback_enrollment_and_signed_inventory_roundtrip
+```

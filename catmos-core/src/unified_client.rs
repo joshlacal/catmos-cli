@@ -2531,6 +2531,9 @@ impl CliUnifiedMlsClient {
     }
 }
 
+#[cfg(all(test, feature = "fixture-public-reads"))]
+mod loopback_test;
+
 #[cfg(test)]
 mod tests {
     use super::*;
