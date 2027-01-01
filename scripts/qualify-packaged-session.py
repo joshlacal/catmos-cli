@@ -149,29 +149,16 @@ def profile_config(profile):
     return base / "catmos-cli/profiles" / profile / "config.toml"
 
 
-def run_session(binary, gateway, loopback_binary=None):
+def new_profile(binary, gateway):
     profile = "runtime-" + uuid.uuid4().hex
     config = profile_config(profile)
     config.parent.mkdir(parents=True, exist_ok=False)
     config.write_text(f'[server]\nnest_url="{gateway.origin}"\nmls_url="{gateway.origin}"\n'
                       '[ui]\nsidebar_visible=true\nmember_panel_visible=false\ntimestamp_format="%H:%M"\n')
-    env = dict(os.environ, CATMOS_MLS_DS_DID=AUDIENCE, CATMOS_MLS_DS_URL=gateway.origin)
-    env.pop("CATMOS_TEST_KEYCHAIN_FALLBACK", None)
-    args = [str(binary), "--profile", profile]
-    loopback_args = [str(loopback_binary or binary), "--profile", profile]
+    return [str(binary), "--profile", profile]
 
-    def command(cmd_args, *parts):
-        result = subprocess.run([*cmd_args, *parts], env=env, capture_output=True, text=True, timeout=60)
-        if result.returncode:
-            raise RuntimeError(f"{parts[0]} failed ({gateway.error}): {result.stderr.replace(gateway.session, '[fixture session]')[-1200:]}")
-        assert gateway.error is None, gateway.error
-        return result.stdout
 
-    # A released CAB client must refuse a private issuer before launching a consent browser.
-    cab = subprocess.run([*args, "login", "https://127.0.0.1:1"], env=env, capture_output=True, text=True, timeout=20)
-    if not cab.returncode or "expected a canonical HTTPS or loopback HTTP origin" not in cab.stderr:
-        raise RuntimeError(f"Expected direct CAB origin validation, got {cab.stderr[-300:]}")
-    print("Direct CAB private issuer refusal:", cab.stderr.strip().splitlines()[-1])
+def sign_in(args, gateway, env):
     login = subprocess.Popen([*args, "login", "--nest", HANDLE], env=env, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True)
     # Headless runners may have no default browser. The CLI prints its consent URL on that path.
@@ -191,6 +178,27 @@ def run_session(binary, gateway, loopback_binary=None):
             login.kill()
             login.wait()
         stderr_reader.join(2)
+
+
+def run_session(binary, gateway, loopback_binary=None):
+    args = new_profile(binary, gateway)
+    env = dict(os.environ, CATMOS_MLS_DS_DID=AUDIENCE, CATMOS_MLS_DS_URL=gateway.origin)
+    env.pop("CATMOS_TEST_KEYCHAIN_FALLBACK", None)
+    loopback_args = args
+
+    def command(cmd_args, *parts):
+        result = subprocess.run([*cmd_args, *parts], env=env, capture_output=True, text=True, timeout=60)
+        if result.returncode:
+            raise RuntimeError(f"{parts[0]} failed ({gateway.error}): {result.stderr.replace(gateway.session, '[fixture session]')[-1200:]}")
+        assert gateway.error is None, gateway.error
+        return result.stdout
+
+    # A released CAB client must refuse a private issuer before launching a consent browser.
+    cab = subprocess.run([*args, "login", "https://127.0.0.1:1"], env=env, capture_output=True, text=True, timeout=20)
+    if not cab.returncode or "expected a canonical HTTPS or loopback HTTP origin" not in cab.stderr:
+        raise RuntimeError(f"Expected direct CAB origin validation, got {cab.stderr[-300:]}")
+    print("Direct CAB private issuer refusal:", cab.stderr.strip().splitlines()[-1])
+    sign_in(args, gateway, env)
     assert HANDLE in command(args, "accounts")
     if loopback_binary is not None:
         # The shipped release binary must refuse plaintext loopback PDS endpoints (fixture-public-reads off).
@@ -198,13 +206,24 @@ def run_session(binary, gateway, loopback_binary=None):
         if not refusal.returncode or "invalid PDS endpoint URL" not in refusal.stderr:
             raise RuntimeError(f"Expected packaged binary to reject loopback PDS endpoint, got {refusal.stderr[-300:]}")
         print("Packaged binary loopback PDS refusal:", refusal.stderr.strip().splitlines()[-1])
+        if sys.platform == "darwin":
+            # Two ad-hoc signed executables have different Keychain identities on macOS.
+            # Each binary must reopen its own profile across processes. Sharing a key
+            # between them can block on a consent prompt on a headless runner.
+            loopback_args = new_profile(loopback_binary, gateway)
+            sign_in(loopback_args, gateway, env)
+            assert HANDLE in command(loopback_args, "accounts")
+        else:
+            loopback_args = [str(loopback_binary), *args[1:]]
     registered = command(loopback_args, "device", "register")
     assert gateway.device["deviceId"] in registered and gateway.uploads == INITIAL_REPLENISH_COUNT
     assert set(gateway.records) == {"blue.catbird.chat.declaration", "blue.catbird.chat.device"}
     assert f"Key packages: {INITIAL_REPLENISH_COUNT + 2}/" in command(loopback_args, "key-package", "status") and gateway.reads > 0
     assert gateway.device["deviceId"] in command(loopback_args, "device", "register") and gateway.uploads == INITIAL_REPLENISH_COUNT
-    print("Packaged CLI opened a fresh profile, signed in through the local gateway, enrolled an active device, "
-          "published both repository records, uploaded key packages, and signed its inventory request after restart.")
+    print("Packaged CLI signed in and reopened its local session.")
+    client = "Loopback fixture" if loopback_binary is not None else "Packaged CLI"
+    print(f"{client} enrolled an active device, published both repository records, "
+          "uploaded key packages, and signed its inventory request after restart.")
 
 
 if __name__ == "__main__":
