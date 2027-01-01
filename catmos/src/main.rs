@@ -827,25 +827,19 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             svc.fetch_conversations().await?;
             let convo_id = svc.resolve_convo(&convo).await?;
             let messages = svc.fetch_messages(&convo_id, 50).await?;
-            if let Some(max_seq) =
-                catmos_core::chat::service::ChatService::max_viewed_message_seq(&messages)
-            {
+            let handle_cache = svc.handle_cache().await;
+            let viewed = write_message_history(
+                &mut std::io::stdout().lock(),
+                &messages,
+                svc.did(),
+                &handle_cache,
+            )?;
+            if let Some(max_seq) = viewed {
                 if let Err(e) = svc.advance_read_state(&convo_id, max_seq).await {
                     tracing::warn!(
                         "Failed to advance OwnerMailbox readState for {convo_id} to {max_seq}: {e}"
                     );
                 }
-            }
-            let handle_cache = svc.handle_cache().await;
-            let my_did = svc.did().to_string();
-
-            if messages.is_empty() {
-                println!("No messages.");
-                return Ok(());
-            }
-
-            for line in format_message_history_lines(&messages, &my_did, &handle_cache) {
-                println!("{line}");
             }
         }
 
@@ -1821,6 +1815,24 @@ fn format_convo_list_line(c: &catmos_core::types::Conversation) -> String {
     )
 }
 
+/// Make the history visible before awaiting the mailbox. If output fails, leave it unread.
+fn write_message_history(
+    output: &mut impl std::io::Write,
+    messages: &[catmos_core::types::Message],
+    my_did: &str,
+    handles: &std::collections::HashMap<String, String>,
+) -> std::io::Result<Option<u64>> {
+    if messages.is_empty() {
+        writeln!(output, "No messages.")?;
+    } else {
+        for line in format_message_history_lines(messages, my_did, handles) {
+            writeln!(output, "{line}")?;
+        }
+    }
+    output.flush()?;
+    Ok(catmos_core::chat::service::ChatService::max_viewed_message_seq(messages))
+}
+
 fn format_message_history_lines(
     messages: &[catmos_core::types::Message],
     my_did: &str,
@@ -2563,6 +2575,40 @@ mod tests {
         assert!(qr_lines.contains("  Target device: dev99 (Laptop, status=pending_approval)"));
         assert!(!qr_lines.contains('\x1b'));
         assert!(!qr_lines.contains('\u{202E}'));
+    }
+
+    #[test]
+    fn cli_messages_flushes_before_returning_a_read_position() {
+        struct ClosedPipe;
+        impl std::io::Write for ClosedPipe {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let mut msg: catmos_core::types::Message = serde_json::from_value(serde_json::json!({
+            "id": "m1", "convo_id": "c1", "sender_did": "did:plc:alice",
+            "content": "Unknown", "epoch": 1, "seq": 9, "created_at": "2026-12-14T00:00:00Z"
+        }))
+        .unwrap();
+        msg.content = MessageContent::Text("hello".to_string());
+        let messages = [msg];
+        let handles = std::collections::HashMap::new();
+        let mut output = std::io::BufWriter::new(Vec::new());
+        let viewed = write_message_history(&mut output, &messages, "did:plc:me", &handles).unwrap();
+        assert_eq!(viewed, Some(9));
+        assert!(std::str::from_utf8(output.get_ref())
+            .unwrap()
+            .contains("hello"));
+        let failure = write_message_history(&mut ClosedPipe, &messages, "did:plc:me", &handles);
+        assert_eq!(failure.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            write_message_history(&mut output, &[], "did:plc:me", &handles).unwrap(),
+            None
+        );
     }
 
     #[test]
