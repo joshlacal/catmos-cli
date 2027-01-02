@@ -48,8 +48,10 @@ jobs:
         run: cargo build --locked --release -p catmos --features catmos-core/vendored-openssl
       - name: Package and test the extracted executable
         run: python scripts/package-native.py package
-      - name: Verify CLI confidential assertion exchange against the local Petrel servers
-        run: cargo test --release --locked -p catmos-core --features vendored-openssl --lib auth::cab::cab_tests::portable_cab_login_reopens_and_signs_pds_request -- --exact
+      - name: Verify CLI confidential assertion exchange and loopback enrollment against local test servers
+        run: |
+          cargo test --release --locked -p catmos-core --features vendored-openssl --lib auth::cab::cab_tests::portable_cab_login_reopens_and_signs_pds_request -- --exact
+          cargo test --release --locked -p catmos-core --features vendored-openssl --lib unified_client::tests::loopback_enrollment_and_signed_inventory_roundtrip -- --exact
       - name: Verify persistent packaged session and signed device inventory
         shell: bash
         run: |

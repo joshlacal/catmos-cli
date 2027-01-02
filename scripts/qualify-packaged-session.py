@@ -193,10 +193,13 @@ def run_session(binary, gateway, loopback_binary=None):
         stderr_reader.join(2)
     assert HANDLE in command(args, "accounts")
     if loopback_binary is not None:
-        # The shipped release binary must refuse plaintext loopback PDS endpoints (fixture-public-reads off).
+        # The shipped release binary must refuse plaintext loopback PDS endpoints (fixture-public-reads off)
+        # without mutating gateway state.
         refusal = subprocess.run([*args, "device", "register"], env=env, capture_output=True, text=True, timeout=60)
         if not refusal.returncode or "invalid PDS endpoint URL" not in refusal.stderr:
             raise RuntimeError(f"Expected packaged binary to reject loopback PDS endpoint, got {refusal.stderr[-300:]}")
+        assert gateway.error is None, gateway.error
+        assert gateway.device is None and gateway.uploads == 0 and not gateway.records
         print("Packaged binary loopback PDS refusal:", refusal.stderr.strip().splitlines()[-1])
     registered = command(loopback_args, "device", "register")
     assert gateway.device["deviceId"] in registered and gateway.uploads == INITIAL_REPLENISH_COUNT

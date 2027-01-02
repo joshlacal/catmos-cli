@@ -65,7 +65,7 @@ openmls = { version = "=0.10.0-rc.1", git = "https://github.com/joshlacal/openml
 openmls_libcrux_crypto = { version = "=0.5.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83" }
 tls_codec = "0.5.0"
 # Unit tests open catbird-mls's explicit offline archive harness (`open_offline_archive_for_test`).
-catbird-mls = { workspace = true, features = ["test-utils"] }
+catbird-mls = { workspace = true, features = ["test-utils", "fixture-public-reads"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

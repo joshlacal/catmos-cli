@@ -1,0 +1,79 @@
+name: CI
+
+# Dependency security audit and locked sibling checks for catmos-cli:
+#   1. Blocking `cargo-audit` against `.cargo/audit.toml` (also runs daily on schedule).
+#   2. Locked sibling provenance/pin verification (`scripts/package-native.py checkout`
+#      and `scripts/check-canonical-sibling-deps.sh`).
+# Full Linux Rust verification (`cargo fmt`, `cargo clippy`, `cargo test`) and
+# native packaging/qualification are handled separately (coordinated with #30 and #31)
+# to avoid duplicating Linux verification jobs.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '47 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Dependency security audit (cargo-audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CARGO_AUDIT_VERSION: '0.23.0'
+      CARGO_AUDIT_SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install checksum-verified cargo-audit
+        run: |
+          set -euo pipefail
+          name="cargo-audit-x86_64-unknown-linux-musl-v$CARGO_AUDIT_VERSION"
+          curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/cargo-audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$CARGO_AUDIT_VERSION/$name.tgz"
+          echo "$CARGO_AUDIT_SHA256  $RUNNER_TEMP/cargo-audit.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
+      - name: Run cargo-audit against .cargo/audit.toml
+        run: cargo-audit audit --file Cargo.lock
+
+  locked-siblings:
+    name: Locked sibling checks
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: catmos-cli
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: catmos-cli
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Check out and verify locked siblings
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/package-native.py checkout
+
+      - name: Verify canonical sibling dependencies
+        run: |
+          bash scripts/check-canonical-sibling-deps.sh
+          bash scripts/test/check-canonical-sibling-deps-test.sh
