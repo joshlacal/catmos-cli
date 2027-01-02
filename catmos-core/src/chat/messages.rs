@@ -5,7 +5,13 @@ use tracing::warn;
 
 use super::service::ChatService;
 use crate::error::{CatmosError, Result};
+use crate::sanitize::sanitize_single_line;
 use crate::types::{Conversation, Message, MessageContent};
+
+/// A backup error can quote text from a server, so make it safe for a terminal or a log line.
+fn backup_error_text(error: &impl std::fmt::Display) -> String {
+    sanitize_single_line(&error.to_string())
+}
 
 /// A message the chat service accepted, and how the encrypted backup that followed ended.
 #[derive(Debug)]
@@ -61,8 +67,9 @@ impl ChatService {
             };
             on_accepted(&message);
             let backup_error = sdk.flush_labyrinth_queue().err().map(|error| {
+                let error = backup_error_text(&error);
                 warn!(%error, "message sent; encrypted backup is not finished");
-                error.to_string()
+                error
             });
             Ok::<_, catbird_mls::MLSError>(SentMessage {
                 message,
@@ -275,5 +282,11 @@ mod tests {
             parse_message_content("plain unformatted text"),
             MessageContent::Text("plain unformatted text".to_string())
         );
+    }
+
+    #[test]
+    fn a_backup_error_cannot_carry_terminal_control_sequences() {
+        let hostile = "503 \x1b[2J\x1b]0;owned\x07unavailable\r\nSent";
+        assert_eq!(backup_error_text(&hostile), "503 unavailable Sent");
     }
 }
