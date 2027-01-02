@@ -900,12 +900,20 @@ fn handle_chat_key(
             let svc = Arc::clone(&app.service);
             let tx = event_tx.clone();
             tokio::spawn(async move {
-                match svc.send_message(&convo_id, &text).await {
-                    Ok(msg) => {
-                        let _ = tx.send(AppEvent::MessageSent {
-                            convo_id: msg.convo_id,
-                            seq: msg.seq,
-                        });
+                let accepted = tx.clone();
+                let sent = svc.send_message_confirming(&convo_id, &text, move |msg| {
+                    let _ = accepted.send(AppEvent::MessageSent {
+                        convo_id: msg.convo_id.clone(),
+                        seq: msg.seq,
+                    });
+                });
+                match sent.await {
+                    Ok(sent) => {
+                        if let Some(error) = sent.backup_error {
+                            let _ = tx.send(AppEvent::Error(format!(
+                                "sent · encrypted backup not finished: {error}"
+                            )));
+                        }
                     }
                     Err(e) => {
                         let _ = tx.send(AppEvent::SendFailed(format!("{e}")));

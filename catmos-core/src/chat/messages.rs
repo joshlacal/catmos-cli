@@ -5,11 +5,42 @@ use tracing::warn;
 
 use super::service::ChatService;
 use crate::error::{CatmosError, Result};
+use crate::sanitize::sanitize_single_line;
 use crate::types::{Conversation, Message, MessageContent};
+
+/// A backup error can quote text from a server, so make it safe for a terminal or a log line.
+fn backup_error_text(error: &impl std::fmt::Display) -> String {
+    sanitize_single_line(&error.to_string())
+}
+
+/// A message the chat service accepted, and how the encrypted backup that followed ended.
+#[derive(Debug)]
+pub struct SentMessage {
+    pub message: Message,
+    /// Why the backup did not finish; `None` when it did.
+    pub backup_error: Option<String>,
+}
 
 impl ChatService {
     /// Encrypt and send a text message to a conversation via unified `CatbirdMlsClient`.
     pub async fn send_message(&self, convo_id: &str, text: &str) -> Result<Message> {
+        self.send_message_confirming(convo_id, text, |_| {})
+            .await
+            .map(|sent| sent.message)
+    }
+
+    /// Send a text message, calling `on_accepted` as soon as the chat service has accepted it
+    /// and the local transaction has finished.
+    ///
+    /// Returns only after the encrypted backup has also been attempted. A backup failure does
+    /// not make the send an error, because retrying would send the message twice; it is
+    /// returned in [`SentMessage::backup_error`].
+    pub async fn send_message_confirming(
+        &self,
+        convo_id: &str,
+        text: &str,
+        on_accepted: impl FnOnce(&Message) + Send + 'static,
+    ) -> Result<SentMessage> {
         let unified = self.require_unified_client().await?;
         self.refresh_unified_bearer(&unified).await;
         let canonical_id = self
@@ -20,26 +51,34 @@ impl ChatService {
         let sdk = std::sync::Arc::clone(unified.sdk());
         let cid = canonical_id.clone();
         let mid = msg_id.clone();
-        let row = tokio::task::spawn_blocking(move || {
-            let sent = sdk.send_message(&cid, &mid, &text_owned)?;
-            let _ = sdk.flush_labyrinth_queue();
-            Ok::<_, catbird_mls::MLSError>(sent)
+        let requested_id = convo_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let row = sdk.send_message(&cid, &mid, &text_owned)?;
+            let created_at =
+                chrono::DateTime::from_timestamp_millis(row.created_at_ms).unwrap_or_else(Utc::now);
+            let message = Message {
+                id: row.message_id,
+                convo_id: requested_id,
+                sender_did: Some(row.sender_did),
+                content: parse_message_content(&row.plaintext_json),
+                epoch: row.epoch.max(0) as u64,
+                seq: row.seq.max(0) as u64,
+                created_at,
+            };
+            on_accepted(&message);
+            let backup_error = sdk.flush_labyrinth_queue().err().map(|error| {
+                let error = backup_error_text(&error);
+                warn!(%error, "message sent; encrypted backup is not finished");
+                error
+            });
+            Ok::<_, catbird_mls::MLSError>(SentMessage {
+                message,
+                backup_error,
+            })
         })
         .await
         .map_err(|e| CatmosError::Other(format!("join unified send_message: {e}")))?
-        .map_err(|e| CatmosError::Other(e.to_string()))?;
-
-        let created_at =
-            chrono::DateTime::from_timestamp_millis(row.created_at_ms).unwrap_or_else(Utc::now);
-        Ok(Message {
-            id: row.message_id,
-            convo_id: convo_id.to_string(),
-            sender_did: Some(row.sender_did),
-            content: parse_message_content(&row.plaintext_json),
-            epoch: row.epoch.max(0) as u64,
-            seq: row.seq.max(0) as u64,
-            created_at,
-        })
+        .map_err(|e| CatmosError::Other(e.to_string()))
     }
 
     pub async fn send_typing(&self, convo_id: &str, is_typing: bool) -> Result<()> {
@@ -203,7 +242,7 @@ pub(crate) fn parse_message_content(plaintext: &str) -> MessageContent {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_message_content;
+    use super::{backup_error_text, parse_message_content};
     use crate::types::{MessageContent, ReactionAction};
 
     #[test]
@@ -243,5 +282,11 @@ mod tests {
             parse_message_content("plain unformatted text"),
             MessageContent::Text("plain unformatted text".to_string())
         );
+    }
+
+    #[test]
+    fn a_backup_error_cannot_carry_terminal_control_sequences() {
+        let hostile = "503 \x1b[2J\x1b]0;owned\x07unavailable\r\nSent";
+        assert_eq!(backup_error_text(&hostile), "503 unavailable Sent");
     }
 }
