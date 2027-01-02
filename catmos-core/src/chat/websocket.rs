@@ -147,11 +147,57 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The server pings every 30s, so this long without any frame means the
 /// connection is gone.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Time allowed to flush a WebSocket `Pong` frame before treating the socket as dead.
+const PONG_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A connection that lasted this long resets the reconnect backoff.
 const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Disposition of a single incoming WebSocket frame.
+#[derive(Debug)]
+enum FrameDisposition {
+    Emit(WsEvent),
+    Ignore,
+    Reconnect,
+}
+
+enum ParsedWireFrame {
+    Message(SubscriptionMessage),
+    Legacy(WsEvent),
+    InfoOrUnknownOp,
+    Error,
+    Unrecognized,
+}
+
+/// Return true if a `CatbirdMlsClient::apply_realtime_event_frame` error indicates
+/// the subscription stream/cursor/ticket itself is invalid and requires closing the
+/// WebSocket to reconnect with a freshly minted ticket.
+///
+/// Conversation-scoped failures (`MLSError::SyncIncomplete`) and transient per-entry
+/// errors must keep the WebSocket open so a single broken conversation never triggers
+/// an infinite reconnect loop.
+fn should_reconnect_after_realtime_error(err: &catbird_mls::MLSError) -> bool {
+    match err {
+        catbird_mls::MLSError::ContextClosed => true,
+        catbird_mls::MLSError::InvalidState(msg) => {
+            msg.starts_with("SubscriptionStreamError:")
+                || matches!(
+                    msg.as_str(),
+                    "CursorExpired"
+                        | "InvalidCursor"
+                        | "InvalidTicket"
+                        | "InventoryIncomplete"
+                        | "InventorySessionExpired"
+                        | "InventorySessionMismatch"
+                        | "ProtocolUpgradeRequired"
+                        | "DeviceBindingMismatch"
+                )
+        }
+        _ => false,
+    }
+}
 
 impl ChatService {
     /// Subscribe to real-time events via WebSocket.
@@ -162,11 +208,18 @@ impl ChatService {
     /// until the receiver is dropped. Fails only if chat is not enabled.
     pub async fn subscribe(&self) -> Result<mpsc::UnboundedReceiver<WsEvent>> {
         self.require_unified_client().await?;
-        let service = self.clone();
-        Ok(subscribe_with(move || {
-            let service = service.clone();
-            async move { service.mint_subscription_url().await }
-        }))
+        let mint_service = self.clone();
+        let frame_service = self.clone();
+        Ok(subscribe_with_handler(
+            move || {
+                let service = mint_service.clone();
+                async move { service.mint_subscription_url().await }
+            },
+            move |data| {
+                let service = frame_service.clone();
+                async move { service.process_subscription_frame(data).await }
+            },
+        ))
     }
 
     /// Get a WebSocket URL carrying a fresh ticket from the shared chat SDK.
@@ -188,16 +241,152 @@ impl ChatService {
             .map(str::to_owned)
             .ok_or_else(|| CatmosError::WebSocket("subscription ticket has no wsUrl".into()))
     }
+
+    /// Apply a raw WebSocket frame through `CatbirdMlsClient::apply_realtime_event_frame`
+    /// so inline messages/commits decrypt into SQLCipher, stream cursors advance, and
+    /// `op == -1` stream errors clear stale cached inventory sessions before reconnecting.
+    async fn process_subscription_frame(&self, data: Vec<u8>) -> FrameDisposition {
+        if data.is_empty() {
+            return FrameDisposition::Ignore;
+        }
+        match parse_wire_frame(&data) {
+            ParsedWireFrame::Error => {
+                if let Some(unified) = self.unified_client().await {
+                    let sdk = Arc::clone(unified.sdk());
+                    let _ =
+                        tokio::task::spawn_blocking(move || sdk.apply_realtime_event_frame(&data))
+                            .await;
+                }
+                FrameDisposition::Reconnect
+            }
+            ParsedWireFrame::InfoOrUnknownOp => {
+                if let Some(unified) = self.unified_client().await {
+                    let sdk = Arc::clone(unified.sdk());
+                    let _ =
+                        tokio::task::spawn_blocking(move || sdk.apply_realtime_event_frame(&data))
+                            .await;
+                }
+                FrameDisposition::Ignore
+            }
+            ParsedWireFrame::Legacy(ws_event) => FrameDisposition::Emit(ws_event),
+            ParsedWireFrame::Message(SubscriptionMessage::TypingEvent(evt)) => {
+                FrameDisposition::Emit(WsEvent::Typing {
+                    convo_id: evt.conversation_id.to_string(),
+                    sender_did: evt.actor_did.to_string(),
+                    is_typing: evt.is_typing,
+                })
+            }
+            ParsedWireFrame::Message(SubscriptionMessage::EventEnvelope(env)) => {
+                let is_quiet_cursor_only = matches!(
+                    env.payload,
+                    ProtocolEventPayload::WatermarkEvent(_)
+                        | ProtocolEventPayload::WelcomeDispositionEvent(_)
+                );
+                if let Some(unified) = self.unified_client().await {
+                    self.refresh_unified_bearer(&unified).await;
+                    let sdk = Arc::clone(unified.sdk());
+                    let raw = data;
+                    match tokio::task::spawn_blocking(move || sdk.apply_realtime_event_frame(&raw))
+                        .await
+                    {
+                        Ok(Ok(_applied)) => {}
+                        Ok(Err(err)) => {
+                            if should_reconnect_after_realtime_error(&err) {
+                                warn!(
+                                    "Realtime subscription stream error ({err}); reconnecting with fresh ticket"
+                                );
+                                return FrameDisposition::Reconnect;
+                            }
+                            warn!(
+                                "Realtime event frame apply warning (keeping WebSocket open): {err}"
+                            );
+                        }
+                        Err(join_err) => {
+                            error!("join apply_realtime_event_frame: {join_err}");
+                            return FrameDisposition::Reconnect;
+                        }
+                    }
+                    if !is_quiet_cursor_only {
+                        let _ = self.hydrate_unified_conversations(&unified).await;
+                    }
+                }
+                match convert_event(SubscriptionMessage::EventEnvelope(env)) {
+                    Some(event) => FrameDisposition::Emit(event),
+                    None => FrameDisposition::Ignore,
+                }
+            }
+            ParsedWireFrame::Unrecognized => {
+                if data.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{') {
+                    if let Some(unified) = self.unified_client().await {
+                        self.refresh_unified_bearer(&unified).await;
+                        let sdk = Arc::clone(unified.sdk());
+                        match tokio::task::spawn_blocking(move || {
+                            sdk.apply_realtime_event_frame(&data)
+                        })
+                        .await
+                        {
+                            Ok(Ok(applied)) => {
+                                if applied > 0 {
+                                    let _ = self.hydrate_unified_conversations(&unified).await;
+                                    return FrameDisposition::Emit(WsEvent::EpochAdvanced {
+                                        convo_id: String::new(),
+                                        new_epoch: 0,
+                                    });
+                                }
+                                return FrameDisposition::Ignore;
+                            }
+                            Ok(Err(err)) if should_reconnect_after_realtime_error(&err) => {
+                                warn!("Realtime JSON stream error ({err}); reconnecting");
+                                return FrameDisposition::Reconnect;
+                            }
+                            Ok(Err(err)) => {
+                                warn!("Realtime JSON frame warning: {err}");
+                                return FrameDisposition::Ignore;
+                            }
+                            Err(join_err) => {
+                                error!("join apply_realtime_event_frame: {join_err}");
+                                return FrameDisposition::Reconnect;
+                            }
+                        }
+                    }
+                }
+                FrameDisposition::Ignore
+            }
+        }
+    }
 }
 
-/// Run the subscription in a background task, calling `mint` for a new URL
-/// before every connection.
+/// Run the subscription in a background task with pure wire-level decoding,
+/// calling `mint` for a new URL before every connection.
+#[cfg(test)]
 fn subscribe_with<M, F>(mint: M) -> mpsc::UnboundedReceiver<WsEvent>
 where
     M: Fn() -> F + Send + 'static,
     F: Future<Output = Result<String>> + Send + 'static,
 {
+    subscribe_with_handler(mint, |data| async move {
+        match decode_event(&data) {
+            Ok(Some(event)) => FrameDisposition::Emit(event),
+            Ok(None) => FrameDisposition::Ignore,
+            Err(()) => FrameDisposition::Reconnect,
+        }
+    })
+}
+
+/// Run the subscription in a background task, calling `mint` for a new URL
+/// before every connection and `handle_frame` for each incoming payload frame.
+fn subscribe_with_handler<M, MF, H, HF>(
+    mint: M,
+    handle_frame: H,
+) -> mpsc::UnboundedReceiver<WsEvent>
+where
+    M: Fn() -> MF + Send + 'static,
+    MF: Future<Output = Result<String>> + Send + 'static,
+    H: Fn(Vec<u8>) -> HF + Send + Sync + 'static,
+    HF: Future<Output = FrameDisposition> + Send + 'static,
+{
     let (tx, rx) = mpsc::unbounded_channel();
+    let handle_frame = Arc::new(handle_frame);
 
     tokio::spawn(async move {
         let events = tx.clone();
@@ -209,7 +398,7 @@ where
                     Ok(stream) => {
                         info!("WebSocket connected");
                         let connected_at = Instant::now();
-                        read_events(stream, &events).await;
+                        read_events(stream, &events, handle_frame.as_ref()).await;
                         if connected_at.elapsed() >= STABLE_CONNECTION {
                             attempt = 0;
                         }
@@ -252,7 +441,11 @@ async fn connect(mint: impl Future<Output = Result<String>>) -> Result<WsStream>
 }
 
 /// Forward events from one connection until it ends.
-async fn read_events(stream: WsStream, tx: &mpsc::UnboundedSender<WsEvent>) {
+async fn read_events<H, HF>(stream: WsStream, tx: &mpsc::UnboundedSender<WsEvent>, handle_frame: &H)
+where
+    H: Fn(Vec<u8>) -> HF + Send + Sync,
+    HF: Future<Output = FrameDisposition> + Send,
+{
     let (mut write, mut read) = stream.split();
 
     loop {
@@ -271,24 +464,53 @@ async fn read_events(stream: WsStream, tx: &mpsc::UnboundedSender<WsEvent>) {
             }
         };
         match msg_result {
-            Ok(tungstenite::Message::Binary(data)) => match decode_event(&data) {
-                Ok(Some(event)) => {
+            Ok(tungstenite::Message::Binary(data)) => match handle_frame(data.to_vec()).await {
+                FrameDisposition::Emit(event) => {
                     if tx.send(event).is_err() {
                         return;
                     }
                 }
-                Ok(None) => {}
-                Err(()) => {
+                FrameDisposition::Ignore => {}
+                FrameDisposition::Reconnect => {
                     warn!("Subscription error frame; reconnecting");
+                    let _ = write.close().await;
                     return;
                 }
             },
             Ok(tungstenite::Message::Text(text)) => {
-                warn!("Received unexpected text frame, ignoring: {text}");
+                match handle_frame(text.as_bytes().to_vec()).await {
+                    FrameDisposition::Emit(event) => {
+                        if tx.send(event).is_err() {
+                            return;
+                        }
+                    }
+                    FrameDisposition::Ignore => {}
+                    FrameDisposition::Reconnect => {
+                        warn!("Subscription text error frame; reconnecting");
+                        let _ = write.close().await;
+                        return;
+                    }
+                }
             }
             Ok(tungstenite::Message::Ping(data)) => {
-                if let Err(e) = write.send(tungstenite::Message::Pong(data)).await {
-                    warn!("Failed to send pong: {e}");
+                match tokio::time::timeout(
+                    PONG_WRITE_TIMEOUT,
+                    write.send(tungstenite::Message::Pong(data)),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        warn!("Failed to send pong: {e}; reconnecting");
+                        return;
+                    }
+                    Err(_) => {
+                        warn!(
+                            "Timed out sending pong after {}s; reconnecting",
+                            PONG_WRITE_TIMEOUT.as_secs()
+                        );
+                        return;
+                    }
                 }
             }
             Ok(tungstenite::Message::Close(_)) => {
@@ -306,96 +528,112 @@ async fn read_events(stream: WsStream, tx: &mpsc::UnboundedSender<WsEvent>) {
 
 /// Convert a decoded subscription message when the terminal client handles it.
 fn convert_event(event: SubscriptionMessage) -> Option<WsEvent> {
-    Some(match event {
+    match event {
         SubscriptionMessage::EventEnvelope(env) => match env.payload {
-            ProtocolEventPayload::MessageAvailableEvent(msg_evt) => {
-                let convo_id = msg_evt.conversation_id.to_string();
-                let seq = msg_evt.seq as u64;
-                WsEvent::EpochAdvanced {
-                    convo_id,
-                    new_epoch: seq,
-                }
-            }
-            ProtocolEventPayload::ConversationChangedEvent(evt) => {
-                let convo_id = evt.conversation_id.to_string();
-                WsEvent::EpochAdvanced {
-                    convo_id,
-                    new_epoch: 0,
-                }
-            }
-            ProtocolEventPayload::ResetRequestedEvent(evt) => WsEvent::ResetRequested {
+            ProtocolEventPayload::MessageAvailableEvent(msg_evt) => Some(WsEvent::Message {
+                convo_id: msg_evt.conversation_id.to_string(),
+                plaintext: String::new(),
+                sender_did: None,
+                message_id: String::new(),
+                epoch: 0,
+                seq: msg_evt.seq.max(0) as u64,
+            }),
+            ProtocolEventPayload::ConversationChangedEvent(evt) => Some(WsEvent::EpochAdvanced {
+                convo_id: evt.conversation_id.to_string(),
+                new_epoch: 0,
+            }),
+            ProtocolEventPayload::ResetRequestedEvent(evt) => Some(WsEvent::ResetRequested {
                 convo_id: evt.conversation_id.to_string(),
                 crypto_session_id: String::new(),
                 generation: 0,
                 trigger: "reset_requested".to_string(),
                 request_event_id: evt.reset_request_id.to_string(),
                 expected_new_mls_group_id: None,
-            },
-            ProtocolEventPayload::JoinRequestEvent(evt) => WsEvent::EpochAdvanced {
+            }),
+            ProtocolEventPayload::JoinRequestEvent(evt) => Some(WsEvent::EpochAdvanced {
                 convo_id: evt.conversation_id.to_string(),
                 new_epoch: 0,
-            },
+            }),
+            ProtocolEventPayload::WatermarkEvent(_)
+            | ProtocolEventPayload::WelcomeDispositionEvent(_) => None,
             ProtocolEventPayload::ConversationClosedEvent(_)
             | ProtocolEventPayload::WelcomeAvailableEvent(_)
-            | ProtocolEventPayload::WelcomeDispositionEvent(_)
             | ProtocolEventPayload::LeafRecoveryEvent(_)
             | ProtocolEventPayload::LeaveRequestEvent(_)
-            | ProtocolEventPayload::AccessEndedEvent(_)
-            | ProtocolEventPayload::WatermarkEvent(_) => WsEvent::EpochAdvanced {
+            | ProtocolEventPayload::AccessEndedEvent(_) => Some(WsEvent::EpochAdvanced {
                 convo_id: String::new(),
                 new_epoch: 0,
-            },
+            }),
         },
-        SubscriptionMessage::TypingEvent(evt) => WsEvent::Typing {
+        SubscriptionMessage::TypingEvent(evt) => Some(WsEvent::Typing {
             convo_id: evt.conversation_id.to_string(),
             sender_did: evt.actor_did.to_string(),
             is_typing: evt.is_typing,
-        },
-    })
+        }),
+    }
 }
 
-/// Attempt to decode a raw framed binary message for event types not yet in the
-/// generated `SubscriptionMessage` enum. Returns `Some(WsEvent)` on success.
-fn decode_event(data: &[u8]) -> std::result::Result<Option<WsEvent>, ()> {
+fn parse_wire_frame(data: &[u8]) -> ParsedWireFrame {
     let (message_type, payload) = match petrel_core::decode_frame(data) {
         Ok(SubscriptionFrame::Message {
             message_type,
             payload,
             ..
         }) => (message_type, payload),
-        Ok(SubscriptionFrame::Error { .. }) => return Err(()),
-        Ok(SubscriptionFrame::UnknownOperation { .. }) => return Ok(None),
+        Ok(SubscriptionFrame::Error { .. }) => return ParsedWireFrame::Error,
+        Ok(SubscriptionFrame::UnknownOperation { .. }) => return ParsedWireFrame::InfoOrUnknownOp,
         Err(_) => {
             // Earlier servers also sent a CBOR header followed by a JSON body.
             // Retain that format without relaxing the operation or frame limit.
             if data.len() > petrel_core::MAXIMUM_FRAME_BYTES {
-                return Ok(None);
+                return ParsedWireFrame::Unrecognized;
             }
             let Ok((Value::Object(header), body)) = petrel_core::dagcbor::decode_prefix_with(
                 data,
                 petrel_core::dagcbor::Limits::STANDARD,
             ) else {
-                return Ok(None);
+                return ParsedWireFrame::Unrecognized;
             };
             if header.get("op") != Some(&Value::Integer(1)) {
-                return Ok(None);
+                return ParsedWireFrame::Unrecognized;
             }
             let Some(t) = header.get("t").and_then(Value::as_str) else {
-                return Ok(None);
+                return ParsedWireFrame::Unrecognized;
             };
             let Ok(Value::Object(mut payload)) = Value::from_json_data_model(body) else {
-                return Ok(None);
+                return ParsedWireFrame::Unrecognized;
             };
             payload.insert("$type".into(), Value::String(t.to_owned()));
             (t.to_owned(), Value::Object(payload))
         }
     };
-    Ok(match message_type.as_str() {
-        "#groupResetEvent" | "#resetRequestedEvent" => decode_legacy_event(&message_type, &payload),
-        _ => SubscriptionMessage::from_value(payload)
-            .ok()
-            .and_then(convert_event),
-    })
+    match message_type.as_str() {
+        "blue.catbird.chat.defs#info" | "blue.catbird.chat.subscribeEvents#info" | "#info" => {
+            ParsedWireFrame::InfoOrUnknownOp
+        }
+        "#groupResetEvent" | "#resetRequestedEvent" => {
+            match decode_legacy_event(&message_type, &payload) {
+                Some(ws_event) => ParsedWireFrame::Legacy(ws_event),
+                None => ParsedWireFrame::Unrecognized,
+            }
+        }
+        _ => match SubscriptionMessage::from_value(payload) {
+            Ok(msg) => ParsedWireFrame::Message(msg),
+            Err(_) => ParsedWireFrame::Unrecognized,
+        },
+    }
+}
+
+/// Attempt to decode a raw framed binary message for event types not yet in the
+/// generated `SubscriptionMessage` enum. Returns `Some(WsEvent)` on success.
+#[cfg(test)]
+fn decode_event(data: &[u8]) -> std::result::Result<Option<WsEvent>, ()> {
+    match parse_wire_frame(data) {
+        ParsedWireFrame::Error => Err(()),
+        ParsedWireFrame::InfoOrUnknownOp | ParsedWireFrame::Unrecognized => Ok(None),
+        ParsedWireFrame::Legacy(ev) => Ok(Some(ev)),
+        ParsedWireFrame::Message(msg) => Ok(convert_event(msg)),
+    }
 }
 
 fn decode_legacy_event(message_type: &str, payload: &Value) -> Option<WsEvent> {
@@ -835,5 +1073,155 @@ mod tests {
             }
             other => panic!("decode must be pure, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn watermark_event_advances_quietly_without_emitting_epoch_advanced() {
+        let event = frame(
+            "blue.catbird.chat.defs#eventEnvelope",
+            &serde_json::json!({
+                "previousCursor": "cur-wm-0",
+                "cursor": "cur-wm-1",
+                "createdAt": "2026-12-02T12:00:00.000Z",
+                "payload": {
+                    "$type": "blue.catbird.chat.defs#watermarkEvent",
+                    "emittedAt": "2026-12-02T12:00:00.000Z"
+                }
+            }),
+        );
+        assert!(
+            matches!(decode_event(&event), Ok(None)),
+            "idle watermarkEvent must not emit a bogus EpochAdvanced reload"
+        );
+    }
+
+    #[test]
+    fn message_available_event_emits_ws_message_with_convo_and_seq() {
+        let convo_id = "11111111-1111-4111-8111-111111111111";
+        let event = frame(
+            "blue.catbird.chat.defs#eventEnvelope",
+            &serde_json::json!({
+                "previousCursor": "cur-msg-0",
+                "cursor": "cur-msg-1",
+                "createdAt": "2026-12-02T12:00:00.000Z",
+                "payload": {
+                    "$type": "blue.catbird.chat.defs#messageAvailableEvent",
+                    "conversationId": convo_id,
+                    "sequencerDid": "did:web:chat.catbird.blue",
+                    "seq": 42
+                }
+            }),
+        );
+        match decode_event(&event) {
+            Ok(Some(WsEvent::Message {
+                convo_id: decoded_cid,
+                seq,
+                ..
+            })) => {
+                assert_eq!(decoded_cid, convo_id);
+                assert_eq!(seq, 42);
+            }
+            other => panic!("expected Ok(Some(WsEvent::Message)), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn should_reconnect_after_realtime_error_keeps_socket_open_for_conversation_sync_incomplete() {
+        assert!(!should_reconnect_after_realtime_error(
+            &catbird_mls::MLSError::SyncIncomplete {
+                applied: 0,
+                failures: Vec::new(),
+            }
+        ));
+        assert!(should_reconnect_after_realtime_error(
+            &catbird_mls::MLSError::InvalidState(
+                "SubscriptionStreamError:CursorExpired:cursor fell behind retention".to_string()
+            )
+        ));
+        assert!(should_reconnect_after_realtime_error(
+            &catbird_mls::MLSError::ContextClosed
+        ));
+    }
+
+    #[tokio::test]
+    async fn process_subscription_frame_confirms_sdk_stream_and_reconnects_on_stream_error() {
+        use crate::auth::AuthMethod;
+        use crate::storage::{aliases::AliasStore, config::Config, db::Database};
+
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let tmp = tempfile::tempdir().unwrap();
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let db = Database::open(
+            &tmp.path().join("catmos-live-ws.db"),
+            "test-sqlcipher-key-0123456789abcdef",
+        )
+        .await
+        .unwrap();
+        let service = ChatService::new(
+            AuthMethod::OAuth {
+                did: did.to_string(),
+                nest_url: "https://swan.place".to_string(),
+                session_cookie: "mock-session-bearer".to_string(),
+            },
+            None,
+            Arc::new(db),
+            Config::default(),
+            Arc::new(tokio::sync::RwLock::new(AliasStore::default())),
+        );
+        let unified = Arc::new(
+            crate::CliUnifiedMlsClient::open_live_for_testing(
+                tmp.path().join("unified-live-ws"),
+                did,
+                true,
+            )
+            .unwrap(),
+        );
+        unified.enroll_with_fixture_grant().unwrap();
+        service.set_unified_client(Arc::clone(&unified)).await;
+
+        // Initial two ticket mints consume the 2-mint unconfirmed cached session budget.
+        let _ = service.mint_subscription_url().await.unwrap();
+        let _ = service.mint_subscription_url().await.unwrap();
+
+        // Applying a valid WatermarkEvent through `process_subscription_frame` confirms stream
+        // activity inside `CatbirdMlsClient` without emitting a bogus UI reload event.
+        let watermark = frame(
+            "blue.catbird.chat.defs#eventEnvelope",
+            &serde_json::json!({
+                "previousCursor": "cur-0",
+                "cursor": "cur-1",
+                "createdAt": "2026-12-02T12:00:00.000Z",
+                "payload": {
+                    "$type": "blue.catbird.chat.defs#watermarkEvent",
+                    "emittedAt": "2026-12-02T12:00:00.000Z"
+                }
+            }),
+        );
+        assert!(matches!(
+            service.process_subscription_frame(watermark).await,
+            FrameDisposition::Ignore
+        ));
+
+        // An `op == -1` CursorExpired error frame clears the cached inventory session via
+        // `CatbirdMlsClient::apply_realtime_event_frame` and signals `FrameDisposition::Reconnect`.
+        let mut err_frame = serde_ipld_dagcbor::ser::to_vec(&serde_json::json!({ "op": -1 }))
+            .expect("encode error header");
+        err_frame.extend(
+            serde_ipld_dagcbor::ser::to_vec(&serde_json::json!({
+                "error": "CursorExpired",
+                "message": "cursor expired"
+            }))
+            .expect("encode error body"),
+        );
+        assert!(matches!(
+            service.process_subscription_frame(err_frame).await,
+            FrameDisposition::Reconnect
+        ));
+
+        // Next mint succeeds by running a fresh sync session.
+        let refreshed_url = url::Url::parse(&service.mint_subscription_url().await.unwrap())
+            .expect("parse refreshed ws url");
+        assert_eq!(refreshed_url.scheme(), "wss");
+        service.db.close().await;
     }
 }
