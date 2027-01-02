@@ -242,7 +242,7 @@ pub(crate) fn parse_message_content(plaintext: &str) -> MessageContent {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_message_content;
+    use super::{backup_error_text, parse_message_content};
     use crate::types::{MessageContent, ReactionAction};
 
     #[test]
