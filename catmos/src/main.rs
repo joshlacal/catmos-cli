@@ -853,8 +853,21 @@ async fn handle_command(cmd: Commands) -> anyhow::Result<()> {
             let svc = init_service().await?;
             svc.fetch_conversations().await?;
             let convo_id = svc.resolve_convo(&convo).await?;
-            let msg = svc.send_message(&convo_id, &message).await?;
-            println!("Sent (epoch={}, seq={})", msg.epoch, msg.seq);
+            let sent = svc
+                .send_message_confirming(&convo_id, &message, |msg| {
+                    // Not `println!`: a closed pipe must not stop the backup that follows.
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stdout(),
+                        "Sent (epoch={}, seq={})",
+                        msg.epoch,
+                        msg.seq
+                    );
+                })
+                .await?;
+            if let Some(error) = sent.backup_error {
+                eprintln!("Warning: message sent, but encrypted backup is not finished: {error}");
+            }
         }
 
         Commands::Members { convo } => {

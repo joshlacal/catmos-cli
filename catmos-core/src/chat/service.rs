@@ -1827,6 +1827,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_is_confirmed_before_the_backup_flush_and_a_backup_failure_is_reported() {
+        std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+        let db = Arc::new(
+            Database::open(
+                &tmp.path().join("catmos.db"),
+                "test-sqlcipher-key-0123456789abcdef",
+            )
+            .await
+            .expect("open db"),
+        );
+        let service = ChatService::new(
+            AuthMethod::OAuth {
+                did: did.to_string(),
+                nest_url: "https://swan.place".to_string(),
+                session_cookie: "mock-session-bearer".to_string(),
+            },
+            None,
+            db,
+            Config::default(),
+            Arc::new(RwLock::new(AliasStore::default())),
+        );
+        let unified = Arc::new(
+            crate::CliUnifiedMlsClient::open_for_testing(tmp.path().join("unified"), did, true)
+                .expect("open unified client"),
+        );
+        unified.enroll_with_fixture_grant().expect("enroll");
+        service.set_unified_client(Arc::clone(&unified)).await;
+        let room = service
+            .create_conversation("room", &[], None)
+            .await
+            .expect("create conversation")
+            .conversation_id;
+        let queued = |sdk: &catbird_mls::CatbirdMlsClient, cid: &str| {
+            sdk.list_pending_labyrinth_queue(Some(cid), 10)
+                .expect("backup queue")
+                .len()
+        };
+
+        // Confirmed while the message still waits for backup; finished by the time we return.
+        let (seen, accepted) = std::sync::mpsc::channel();
+        let sdk = Arc::clone(unified.sdk());
+        let cid = room.clone();
+        let sent = service
+            .send_message_confirming(&room, "first", move |_| {
+                seen.send(queued(&sdk, &cid)).expect("report");
+            })
+            .await
+            .expect("send");
+        assert_eq!(accepted.try_recv().expect("confirmed once"), 1);
+        assert_eq!(sent.backup_error, None);
+        assert_eq!(queued(unified.sdk(), &room), 0);
+
+        // Closing storage right after acceptance makes the backup that follows fail.
+        let (seen, accepted) = std::sync::mpsc::channel();
+        let sdk = Arc::clone(unified.sdk());
+        let sent = service
+            .send_message_confirming(&room, "second", move |message| {
+                sdk.prepare_for_background().expect("close storage");
+                seen.send(message.id.clone()).expect("report");
+            })
+            .await
+            .expect("an accepted message stays sent when backup fails");
+        assert_eq!(
+            accepted.try_recv().expect("confirmed once"),
+            sent.message.id
+        );
+        assert!(sent.backup_error.is_some());
+        service.db.close().await;
+    }
+
+    #[tokio::test]
     async fn unified_fetch_preserves_verified_data_when_another_conversation_fails_sync() {
         std::env::set_var("CATMOS_TEST_KEYCHAIN_FALLBACK", "1");
         let tmp = tempfile::tempdir().expect("tempdir");
