@@ -29,6 +29,203 @@ use app::{short_prefix, App, Screen};
 use event::{AppEvent, EventLoop};
 use keybinds::{map_key, map_key_with_mentions, Action};
 
+/// Periodic fallback `getConversations` sync interval (seconds).
+///
+/// `mls-ds` enforces an 8-snapshots-per-15-minutes rate limit on `getConversations`,
+/// while `subscribeEvents` delivers sub-second real-time messages and membership changes.
+/// Polling every 120s (~7.5/15m) stays safely within quota while still healing any
+/// missed state if the WebSocket stream is temporarily degraded.
+pub(crate) const FALLBACK_SYNC_INTERVAL_SECS: u64 = 120;
+
+/// Uptime threshold (seconds) after which the TUI WebSocket supervisor resets
+/// its exponential retry counter.
+pub(crate) const WS_SUPERVISOR_STABLE_SECS: u64 = 60;
+
+/// Compute bounded exponential reconnect backoff (`2s, 4s, 8s, 16s, 30s, ...`)
+/// for the TUI WebSocket subscription supervisor.
+pub(crate) fn compute_ws_supervisor_backoff_secs(attempt: u32) -> u64 {
+    let clamped = attempt.clamp(1, 5);
+    std::cmp::min(2u64.saturating_pow(clamped), 30)
+}
+
+fn forward_ws_event(
+    ws_event: catmos_core::chat::WsEvent,
+    ws_tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
+) -> bool {
+    match ws_event {
+        catmos_core::chat::WsEvent::Message { convo_id, .. } => {
+            ws_tx.send(AppEvent::ChatMessage { convo_id }).is_ok()
+        }
+        catmos_core::chat::WsEvent::EpochAdvanced {
+            convo_id,
+            new_epoch,
+        } => {
+            info!(
+                "WS epoch advanced: convo={} epoch={new_epoch}",
+                short_prefix(&convo_id, 12)
+            );
+            ws_tx
+                .send(AppEvent::EpochAdvanced {
+                    convo_id,
+                    new_epoch,
+                })
+                .is_ok()
+        }
+        catmos_core::chat::WsEvent::Error(e) => {
+            error!("WebSocket error: {e}");
+            let _ = ws_tx.send(AppEvent::Error(e));
+            !ws_tx.is_closed()
+        }
+        catmos_core::chat::WsEvent::Reconnecting => {
+            info!("WebSocket reconnecting...");
+            !ws_tx.is_closed()
+        }
+        catmos_core::chat::WsEvent::TreeChanged {
+            convo_id,
+            confirmation_tag: _,
+            epoch,
+        } => {
+            info!(
+                "WS treeChanged: convo={} epoch={epoch}",
+                short_prefix(&convo_id, 12)
+            );
+            let _ = ws_tx.send(AppEvent::TreeDiverged { convo_id });
+            !ws_tx.is_closed()
+        }
+        catmos_core::chat::WsEvent::GroupReset {
+            convo_id,
+            new_group_id,
+            reset_generation,
+            ..
+        } => {
+            info!(
+                "WS group reset: convo={} new_group={} gen={reset_generation}",
+                short_prefix(&convo_id, 12),
+                short_prefix(&new_group_id, 12)
+            );
+            ws_tx
+                .send(AppEvent::GroupReset {
+                    convo_id,
+                    new_group_id,
+                    reset_generation,
+                })
+                .is_ok()
+        }
+        catmos_core::chat::WsEvent::ResetRequested {
+            convo_id,
+            crypto_session_id,
+            generation,
+            trigger,
+            request_event_id,
+            expected_new_mls_group_id,
+        } => {
+            info!(
+                phase_2_5_path = "request_only",
+                "WS reset requested: convo={} crypto_session={} gen={generation} trigger={trigger}",
+                short_prefix(&convo_id, 12),
+                short_prefix(&crypto_session_id, 12)
+            );
+            ws_tx
+                .send(AppEvent::ResetRequested {
+                    convo_id,
+                    crypto_session_id,
+                    generation,
+                    trigger,
+                    request_event_id,
+                    expected_new_mls_group_id,
+                })
+                .is_ok()
+        }
+        _ => !ws_tx.is_closed(),
+    }
+}
+
+/// Supervise the WebSocket subscription stream for the lifetime of the TUI,
+/// retrying with bounded exponential backoff if `subscribe` initially fails
+/// or if the underlying subscription channel closes unexpectedly.
+pub(crate) async fn supervise_websocket_stream<S, SF>(
+    subscribe: S,
+    ws_tx: tokio::sync::mpsc::UnboundedSender<AppEvent>,
+) where
+    S: FnMut() -> SF,
+    SF: std::future::Future<
+        Output = catmos_core::error::Result<
+            tokio::sync::mpsc::UnboundedReceiver<catmos_core::chat::WsEvent>,
+        >,
+    >,
+{
+    supervise_websocket_stream_with_backoff(subscribe, ws_tx, |attempt| {
+        std::time::Duration::from_secs(compute_ws_supervisor_backoff_secs(attempt))
+    })
+    .await;
+}
+
+pub(crate) async fn supervise_websocket_stream_with_backoff<S, SF, B>(
+    mut subscribe: S,
+    ws_tx: tokio::sync::mpsc::UnboundedSender<AppEvent>,
+    mut backoff_for_attempt: B,
+) where
+    S: FnMut() -> SF,
+    SF: std::future::Future<
+        Output = catmos_core::error::Result<
+            tokio::sync::mpsc::UnboundedReceiver<catmos_core::chat::WsEvent>,
+        >,
+    >,
+    B: FnMut(u32) -> std::time::Duration,
+{
+    let mut attempt: u32 = 0;
+    loop {
+        if ws_tx.is_closed() {
+            return;
+        }
+        match subscribe().await {
+            Ok(mut ws_rx) => {
+                info!("WebSocket subscription active");
+                let started_at = tokio::time::Instant::now();
+                loop {
+                    tokio::select! {
+                        () = ws_tx.closed() => return,
+                        maybe_event = ws_rx.recv() => {
+                            match maybe_event {
+                                Some(ws_event) => {
+                                    if !forward_ws_event(ws_event, &ws_tx) {
+                                        return;
+                                    }
+                                }
+                                None => {
+                                    warn!("WebSocket subscription channel ended; restarting supervisor");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if started_at.elapsed() >= std::time::Duration::from_secs(WS_SUPERVISOR_STABLE_SECS)
+                {
+                    attempt = 0;
+                }
+            }
+            Err(e) => {
+                if ws_tx.is_closed() {
+                    return;
+                }
+                warn!("Failed to start WebSocket subscription: {e}");
+            }
+        }
+
+        attempt = attempt.saturating_add(1);
+        let backoff = backoff_for_attempt(attempt);
+        info!(
+            "TUI WebSocket supervisor retrying in {:?} (attempt {attempt})",
+            backoff
+        );
+        tokio::select! {
+            () = ws_tx.closed() => return,
+            () = tokio::time::sleep(backoff) => {}
+        }
+    }
+}
+
 /// Run the interactive TUI.
 pub async fn run() -> anyhow::Result<()> {
     // ── 1. Load config ─────────────────────────────────────────────────
@@ -156,131 +353,30 @@ pub async fn run() -> anyhow::Result<()> {
         });
     }
 
-    // ── 7a. Start WebSocket subscription ──────────────────────────────
-    // Call subscribe() on the current task, then hand only the receiver
-    // to the spawned task.
-    match service.subscribe().await {
-        Ok(mut ws_rx) => {
-            let ws_tx = event_tx.clone();
-            tokio::spawn(async move {
-                info!("WebSocket subscription active");
-                while let Some(ws_event) = ws_rx.recv().await {
-                    match ws_event {
-                        catmos_core::chat::WsEvent::Message { convo_id, .. } => {
-                            if ws_tx.send(AppEvent::ChatMessage { convo_id }).is_err() {
-                                break;
-                            }
-                        }
-                        catmos_core::chat::WsEvent::EpochAdvanced {
-                            convo_id,
-                            new_epoch,
-                        } => {
-                            info!(
-                                "WS epoch advanced: convo={} epoch={new_epoch}",
-                                short_prefix(&convo_id, 12)
-                            );
-                            if ws_tx
-                                .send(AppEvent::EpochAdvanced {
-                                    convo_id,
-                                    new_epoch,
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        catmos_core::chat::WsEvent::Error(e) => {
-                            error!("WebSocket error: {e}");
-                            let _ = ws_tx.send(AppEvent::Error(e));
-                        }
-                        catmos_core::chat::WsEvent::Reconnecting => {
-                            info!("WebSocket reconnecting...");
-                        }
-                        catmos_core::chat::WsEvent::TreeChanged {
-                            convo_id,
-                            confirmation_tag: _,
-                            epoch,
-                        } => {
-                            // Forward to TUI for silent repair.
-                            // The convert_event already compared tags and logged.
-                            info!(
-                                "WS treeChanged: convo={} epoch={epoch}",
-                                short_prefix(&convo_id, 12)
-                            );
-                            let _ = ws_tx.send(AppEvent::TreeDiverged { convo_id });
-                        }
-                        catmos_core::chat::WsEvent::GroupReset {
-                            convo_id,
-                            new_group_id,
-                            reset_generation,
-                            ..
-                        } => {
-                            info!(
-                                "WS group reset: convo={} new_group={} gen={reset_generation}",
-                                short_prefix(&convo_id, 12),
-                                short_prefix(&new_group_id, 12)
-                            );
-                            if ws_tx
-                                .send(AppEvent::GroupReset {
-                                    convo_id,
-                                    new_group_id,
-                                    reset_generation,
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        catmos_core::chat::WsEvent::ResetRequested {
-                            convo_id,
-                            crypto_session_id,
-                            generation,
-                            trigger,
-                            request_event_id,
-                            expected_new_mls_group_id,
-                        } => {
-                            info!(
-                                phase_2_5_path = "request_only",
-                                "WS reset requested: convo={} crypto_session={} gen={generation} trigger={trigger}",
-                                short_prefix(&convo_id, 12),
-                                short_prefix(&crypto_session_id, 12)
-                            );
-                            if ws_tx
-                                .send(AppEvent::ResetRequested {
-                                    convo_id,
-                                    crypto_session_id,
-                                    generation,
-                                    trigger,
-                                    request_event_id,
-                                    expected_new_mls_group_id,
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        _ => {
-                            // Typing, MemberJoined, MemberLeft,
-                            // Reaction — future enhancements
-                        }
-                    }
-                }
-            });
-        }
-        // subscribe() fails only when there is no chat client. Connection
-        // failures are retried inside the subscription task.
-        Err(e) => {
-            if mls_opted_in {
-                error!("Failed to start WebSocket subscription: {e}");
-            } else {
-                info!("Live updates are off: {e}");
-            }
-        }
+    // ── 7a. Start supervised WebSocket subscription ────────────────────
+    // Retries with bounded exponential backoff if initial subscribe() fails
+    // (e.g. unified client temporarily unavailable) or if the receiver closes.
+    if mls_opted_in {
+        let ws_service = Arc::clone(&service);
+        let ws_tx = event_tx.clone();
+        tokio::spawn(async move {
+            supervise_websocket_stream(
+                move || {
+                    let svc = Arc::clone(&ws_service);
+                    async move { svc.subscribe().await }
+                },
+                ws_tx,
+            )
+            .await;
+        });
+    } else {
+        info!("Live updates are off (Chat/Spaces not opted in)");
     }
 
-    // ── 7b. Background sync loop — 5s interval (spec section 6.1) ────────
-    // Includes a circuit breaker: after SYNC_CIRCUIT_BREAKER_THRESHOLD
-    // consecutive failures, applies exponential cooldown before retrying.
+    // ── 7b. Background fallback sync loop — 120s interval ────────────────
+    // Real-time WebSocket frames hydrate local SQLCipher immediately; this loop
+    // stays safely under mls-ds's 8/15m getConversations quota while healing
+    // any missed state with a circuit breaker on consecutive failures.
     let _sync_handle = {
         let svc = Arc::clone(&service);
         let tx = event_tx.clone();
@@ -290,7 +386,8 @@ pub async fn run() -> anyhow::Result<()> {
             let mut circuit_open_until: Option<std::time::Instant> = None;
 
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(FALLBACK_SYNC_INTERVAL_SECS))
+                    .await;
 
                 // Circuit breaker: skip sync while in cooldown
                 if let Some(until) = circuit_open_until {
@@ -509,11 +606,19 @@ pub(crate) fn dispatch_app_event(
             }
         }
         AppEvent::ChatMessage { convo_id } => {
-            if app
+            let is_active = app
                 .active_conversation()
-                .is_some_and(|c| c.conversation_id == convo_id || c.group_id == convo_id)
-            {
+                .is_some_and(|c| c.conversation_id == convo_id || c.group_id == convo_id);
+            if is_active {
                 app.request_message_load(event_tx, true);
+            } else {
+                let svc = Arc::clone(&app.service);
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(convos) = svc.load_local_conversations().await {
+                        let _ = tx.send(AppEvent::ConvoListUpdated(convos));
+                    }
+                });
             }
             false
         }
@@ -535,7 +640,7 @@ pub(crate) fn dispatch_app_event(
             let svc = Arc::clone(&app.service);
             let tx = event_tx.clone();
             tokio::spawn(async move {
-                if let Ok(convos) = svc.fetch_conversations().await {
+                if let Ok(convos) = svc.load_local_conversations().await {
                     let _ = tx.send(AppEvent::ConvoListUpdated(convos));
                 }
             });
@@ -2790,5 +2895,108 @@ mod tui_event_tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ws_supervisor_backoff_is_exponential_and_capped_at_30s() {
+        assert_eq!(compute_ws_supervisor_backoff_secs(0), 2);
+        assert_eq!(compute_ws_supervisor_backoff_secs(1), 2);
+        assert_eq!(compute_ws_supervisor_backoff_secs(2), 4);
+        assert_eq!(compute_ws_supervisor_backoff_secs(3), 8);
+        assert_eq!(compute_ws_supervisor_backoff_secs(4), 16);
+        assert_eq!(compute_ws_supervisor_backoff_secs(5), 30);
+        assert_eq!(compute_ws_supervisor_backoff_secs(99), 30);
+        // 15 minutes / 120s = 7.5 polls, staying safely below mls-ds's 8/15m getConversations quota.
+        const { assert!(FALLBACK_SYNC_INTERVAL_SECS >= 120) };
+    }
+
+    #[tokio::test]
+    async fn ws_supervisor_retries_initial_failures_and_stream_closures_with_exponential_backoff() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_ref = Arc::clone(&attempts);
+        let recorded_backoffs = Arc::new(std::sync::Mutex::new(Vec::<(u32, u64)>::new()));
+        let recorded_backoffs_ref = Arc::clone(&recorded_backoffs);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let supervisor = tokio::spawn(async move {
+            supervise_websocket_stream_with_backoff(
+                move || {
+                    let call = attempts_ref.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        match call {
+                            // First two attempts fail (exponential backoff: 2s, then 4s).
+                            0 | 1 => Err(catmos_core::error::CatmosError::WebSocket(
+                                "temporary startup failure".into(),
+                            )),
+                            // Third attempt succeeds, emits one message, then drops channel (backoff: 8s).
+                            2 => {
+                                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                                let _ = tx.send(catmos_core::chat::WsEvent::Message {
+                                    convo_id: "convo-1".into(),
+                                    plaintext: String::new(),
+                                    sender_did: None,
+                                    message_id: String::new(),
+                                    epoch: 1,
+                                    seq: 7,
+                                });
+                                drop(tx);
+                                Ok(rx)
+                            }
+                            // Fourth attempt succeeds and stays open until UI drops `event_rx`.
+                            _ => {
+                                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                                let _ = tx.send(catmos_core::chat::WsEvent::Message {
+                                    convo_id: "convo-2".into(),
+                                    plaintext: String::new(),
+                                    sender_did: None,
+                                    message_id: String::new(),
+                                    epoch: 1,
+                                    seq: 8,
+                                });
+                                tokio::spawn(async move {
+                                    tx.closed().await;
+                                });
+                                Ok(rx)
+                            }
+                        }
+                    }
+                },
+                event_tx,
+                move |attempt| {
+                    let prod_secs = compute_ws_supervisor_backoff_secs(attempt);
+                    recorded_backoffs_ref
+                        .lock()
+                        .unwrap()
+                        .push((attempt, prod_secs));
+                    std::time::Duration::from_millis(prod_secs * 5)
+                },
+            )
+            .await;
+        });
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), event_rx.recv())
+            .await
+            .expect("timed out waiting for first recovered message")
+            .expect("first forwarded event");
+        assert!(matches!(first, AppEvent::ChatMessage { convo_id } if convo_id == "convo-1"));
+
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), event_rx.recv())
+            .await
+            .expect("timed out waiting for second recovered message")
+            .expect("second forwarded event");
+        assert!(matches!(second, AppEvent::ChatMessage { convo_id } if convo_id == "convo-2"));
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            recorded_backoffs.lock().unwrap().as_slice(),
+            &[(1, 2), (2, 4), (3, 8)]
+        );
+
+        // Dropping UI receiver cleanly terminates the supervisor task.
+        drop(event_rx);
+        tokio::time::timeout(std::time::Duration::from_secs(2), supervisor)
+            .await
+            .expect("supervisor task should terminate on channel close")
+            .expect("supervisor exits cleanly");
     }
 }

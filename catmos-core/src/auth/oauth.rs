@@ -108,6 +108,14 @@ fn generate_browser_nonce() -> Result<String> {
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
+fn should_suppress_browser_open() -> bool {
+    parse_suppress_browser_flag(std::env::var("CATMOS_NO_BROWSER").ok().as_deref())
+}
+
+fn parse_suppress_browser_flag(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
 fn build_login_url(
     nest_url: &str,
     handle: &str,
@@ -303,11 +311,18 @@ impl OAuthAuth {
             .route("/callback", get(handle_callback))
             .with_state(state);
 
-        // Open the browser
-        tracing::info!("Opening browser for authentication...");
-        if let Err(e) = open::that(auth_url.as_str()) {
-            tracing::warn!("Failed to open browser: {e}");
+        // Open the browser unless headless mode explicitly disables GUI browser launch.
+        if should_suppress_browser_open() {
+            tracing::info!(
+                "CATMOS_NO_BROWSER enabled; printing OAuth consent URL instead of opening browser"
+            );
             eprintln!("Open this URL in your browser to log in:\n  {auth_url}");
+        } else {
+            tracing::info!("Opening browser for authentication...");
+            if let Err(e) = open::that(auth_url.as_str()) {
+                tracing::warn!("Failed to open browser: {e}");
+                eprintln!("Open this URL in your browser to log in:\n  {auth_url}");
+            }
         }
 
         // Serve the callback endpoint
@@ -855,5 +870,18 @@ mod tests {
             true,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn parse_suppress_browser_flag_honors_headless_truthy_values() {
+        assert!(!parse_suppress_browser_flag(None));
+        assert!(!parse_suppress_browser_flag(Some("")));
+        assert!(!parse_suppress_browser_flag(Some("0")));
+        assert!(!parse_suppress_browser_flag(Some("false")));
+        assert!(parse_suppress_browser_flag(Some("1")));
+        assert!(parse_suppress_browser_flag(Some(" true ")));
+        assert!(parse_suppress_browser_flag(Some("TRUE")));
+        assert!(parse_suppress_browser_flag(Some("yes")));
+        assert!(parse_suppress_browser_flag(Some("YES")));
     }
 }

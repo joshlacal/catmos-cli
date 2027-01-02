@@ -317,6 +317,17 @@ impl ChatService {
         Ok(convos)
     }
 
+    /// Read locally hydrated conversations from `CatbirdMlsClient` SQLCipher (or fallback local DB)
+    /// without issuing a network `getConversations` inventory request.
+    pub async fn load_local_conversations(&self) -> Result<Vec<Conversation>> {
+        if let Some(unified) = self.unified_client().await {
+            return self.hydrate_unified_conversations(&unified).await;
+        }
+        let cached = self.db.list_conversations().await?;
+        *self.conversations.write().await = cached.clone();
+        Ok(cached)
+    }
+
     pub(crate) async fn hydrate_unified_messages(
         &self,
         unified: &Arc<crate::CliUnifiedMlsClient>,

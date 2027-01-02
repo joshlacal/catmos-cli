@@ -50,6 +50,10 @@ impl HttpClientProfile {
             Self::Xrpc | Self::UnifiedTransport => Duration::from_secs(30),
         }
     }
+
+    pub(crate) const fn pool_idle_timeout(self) -> Duration {
+        Duration::from_secs(60)
+    }
 }
 
 /// Explicit response body size caps for different endpoint classes.
@@ -96,6 +100,7 @@ pub(crate) fn build_http_client(profile: HttpClientProfile) -> Result<reqwest::C
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(profile.connect_timeout())
         .timeout(profile.request_timeout())
+        .pool_idle_timeout(profile.pool_idle_timeout())
         .build()
         .map_err(|e| CatmosError::Network(format!("failed to build hardened HTTP client: {e}")))
 }
@@ -417,5 +422,19 @@ mod tests {
         assert_eq!(val["ok"], true);
 
         server.abort();
+    }
+
+    #[test]
+    fn http_client_profiles_define_bounded_connect_request_and_pool_idle_timeouts() {
+        for profile in [
+            HttpClientProfile::AuthControl,
+            HttpClientProfile::Xrpc,
+            HttpClientProfile::UnifiedTransport,
+        ] {
+            assert!(profile.connect_timeout() <= Duration::from_secs(10));
+            assert!(profile.request_timeout() <= Duration::from_secs(30));
+            assert_eq!(profile.pool_idle_timeout(), Duration::from_secs(60));
+            assert!(build_http_client(profile).is_ok());
+        }
     }
 }
